@@ -6,12 +6,15 @@ use crate::model::{AppEntry, InputSource, KeyEventInfo, PermissionStatus};
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(any(target_os = "windows", test))]
+mod windows_helpers;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod linux;
 
 #[derive(Debug, Clone)]
 pub enum PlatformEvent {
     AppActivated(AppEntry),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     InputSourceChanged(Option<String>),
     KeyPressed(KeyEventInfo),
     IdleTick,

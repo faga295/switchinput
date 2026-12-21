@@ -1,15 +1,27 @@
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, HDC, HGDIOBJ, ReleaseDC,
+};
+use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -24,19 +36,720 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
     VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RWIN,
 };
+use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, HHOOK, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    CallNextHookEx, DestroyIcon, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumWindows,
+    GetForegroundWindow, GetIconInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, HICON,
+    ICONINFO, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostThreadMessageW, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP,
     WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::model::{AppEntry, InputSource, KeyEventInfo, PermissionStatus, derive_short_label};
+use crate::platform::windows_helpers::{
+    bgra_icon_to_rgba, canonical_windows_app_id, encode_rgba_png, extract_squirrel_process_start,
+    fnv1a64, is_excluded_windows_exe, is_excluded_windows_shortcut_name, parse_icon_location,
+    parse_lnk_bytes, windows_path_to_file_uri,
+};
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent};
 
 const IMC_GETCONVERSIONMODE: u32 = 0x0001;
+const MAX_LNK_FILE_BYTES: u64 = 256 * 1024;
+const MAX_START_MENU_DEPTH: usize = 4;
+
+static ICON_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ICON_URI_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+fn icon_uri_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    ICON_URI_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn to_wide_null(value: &str) -> Vec<u16> {
+    OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let wide = to_wide_null(raw);
+    let required = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), ptr::null_mut(), 0) };
+    if required == 0 || required > 32_768 {
+        return raw.to_owned();
+    }
+    let mut buffer = vec![0u16; required as usize];
+    let written =
+        unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buffer.as_mut_ptr(), required) };
+    if written == 0 || written > required {
+        return raw.to_owned();
+    }
+    let slice_len = (written as usize).saturating_sub(1);
+    OsString::from_wide(&buffer[..slice_len])
+        .to_string_lossy()
+        .into_owned()
+}
+
+struct IconGuard(HICON);
+impl Drop for IconGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DestroyIcon(self.0) };
+        }
+    }
+}
+
+struct GdiObjGuard(HGDIOBJ);
+impl Drop for GdiObjGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DeleteObject(self.0) };
+        }
+    }
+}
+
+struct ScreenDcGuard(HDC);
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ReleaseDC(ptr::null_mut(), self.0) };
+        }
+    }
+}
+
+struct RegKeyGuard(HKEY);
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+}
+
+fn extract_icon_png(icon_path: &str, icon_index: i32) -> Option<Vec<u8>> {
+    let trimmed = icon_path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).exists() {
+        return None;
+    }
+    let wide = to_wide_null(trimmed);
+    let mut hicon: HICON = ptr::null_mut();
+    let mut icon_id: u32 = 0;
+    let extracted = unsafe {
+        PrivateExtractIconsW(wide.as_ptr(), icon_index, 64, 64, &mut hicon, &mut icon_id, 1, 0)
+    };
+    if (extracted == 0 || extracted == u32::MAX || hicon.is_null()) && icon_index == 0 {
+        let mut shfi = SHFILEINFOW::default();
+        let ok = unsafe {
+            SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut shfi,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        if ok != 0 && !shfi.hIcon.is_null() {
+            hicon = shfi.hIcon;
+        }
+    }
+    if hicon.is_null() {
+        return None;
+    }
+    let icon_guard = IconGuard(hicon);
+
+    let mut icon_info = ICONINFO::default();
+    if unsafe { GetIconInfo(icon_guard.0, &mut icon_info) } == 0 {
+        return None;
+    }
+    let _color_guard = GdiObjGuard(icon_info.hbmColor as HGDIOBJ);
+    let _mask_guard = GdiObjGuard(icon_info.hbmMask as HGDIOBJ);
+    if icon_info.hbmColor.is_null() {
+        return None;
+    }
+
+    let mut bmp = BITMAP::default();
+    let got_obj = unsafe {
+        GetObjectW(
+            icon_info.hbmColor as HGDIOBJ,
+            std::mem::size_of::<BITMAP>() as i32,
+            (&mut bmp as *mut BITMAP).cast(),
+        )
+    };
+    if got_obj <= 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 || bmp.bmWidth > 512 || bmp.bmHeight > 512 {
+        return None;
+    }
+
+    let width = bmp.bmWidth as usize;
+    let height = bmp.bmHeight as usize;
+    let hdc = unsafe { GetDC(ptr::null_mut()) };
+    if hdc.is_null() {
+        return None;
+    }
+    let dc_guard = ScreenDcGuard(hdc);
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = width as i32;
+    bmi.bmiHeader.biHeight = -(height as i32);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let byte_len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut color_bgra = vec![0u8; byte_len];
+    let lines = unsafe {
+        GetDIBits(
+            dc_guard.0,
+            icon_info.hbmColor,
+            0,
+            height as u32,
+            color_bgra.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return None;
+    }
+
+    let has_alpha = color_bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let mask_bgra = if !has_alpha && !icon_info.hbmMask.is_null() {
+        let mut mask_bmi = BITMAPINFO::default();
+        mask_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        mask_bmi.bmiHeader.biWidth = width as i32;
+        mask_bmi.bmiHeader.biHeight = -(height as i32);
+        mask_bmi.bmiHeader.biPlanes = 1;
+        mask_bmi.bmiHeader.biBitCount = 32;
+        mask_bmi.bmiHeader.biCompression = BI_RGB;
+        let mut buf = vec![0u8; byte_len];
+        let mask_lines = unsafe {
+            GetDIBits(
+                dc_guard.0,
+                icon_info.hbmMask,
+                0,
+                height as u32,
+                buf.as_mut_ptr().cast(),
+                &mut mask_bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        (mask_lines > 0).then_some(buf)
+    } else {
+        None
+    };
+
+    let rgba = bgra_icon_to_rgba(width, height, &color_bgra, mask_bgra.as_deref())?;
+    encode_rgba_png(width as u32, height as u32, &rgba)
+}
+
+fn write_cached_png(cache_dir: &Path, icon_path: &Path, hash: u64, png_bytes: &[u8]) -> bool {
+    if fs::create_dir_all(cache_dir).is_err() {
+        return false;
+    }
+    let temp_path = cache_dir.join(format!(
+        "{hash:016x}@2x-{}-{}.tmp",
+        std::process::id(),
+        ICON_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&temp_path, png_bytes).is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return false;
+    }
+    if fs::rename(&temp_path, icon_path).is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return fs::metadata(icon_path)
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false);
+    }
+    true
+}
+
+fn cache_app_icon_uri_in_dir(
+    cache_dir: &Path,
+    app_id: &str,
+    icon_source: &str,
+    icon_index: i32,
+) -> Option<String> {
+    if app_id.trim().is_empty() || icon_source.trim().is_empty() {
+        return None;
+    }
+    let key = format!("{app_id}\0{icon_source}\0{icon_index}");
+    let hash = fnv1a64(key.as_bytes());
+    let icon_path = cache_dir.join(format!("{hash:016x}@2x.png"));
+    if fs::metadata(&icon_path)
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false)
+    {
+        return Some(windows_path_to_file_uri(&icon_path));
+    }
+    let png_bytes = extract_icon_png(icon_source, icon_index)?;
+    if png_bytes.is_empty() {
+        return None;
+    }
+    if !write_cached_png(cache_dir, &icon_path, hash, &png_bytes) {
+        return None;
+    }
+    Some(windows_path_to_file_uri(&icon_path))
+}
+
+fn cache_app_icon_uri(app_id: &str, icon_source: &str, icon_index: i32) -> Option<String> {
+    let mem_key = format!("{app_id}\0{}\0{icon_index}", icon_source.to_lowercase());
+    if let Ok(cache) = icon_uri_cache().lock()
+        && let Some(cached) = cache.get(&mem_key)
+    {
+        return cached.clone();
+    }
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SwitchInput")
+        .join("icons");
+    let result = cache_app_icon_uri_in_dir(&cache_dir, app_id, icon_source, icon_index);
+    if let Ok(mut cache) = icon_uri_cache().lock() {
+        cache.insert(mem_key, result.clone());
+    }
+    result
+}
+
+fn reg_open_read(root: HKEY, subkey: &str) -> Option<RegKeyGuard> {
+    let wide = to_wide_null(subkey);
+    let mut handle: HKEY = ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut handle) };
+    if status == ERROR_SUCCESS && !handle.is_null() {
+        Some(RegKeyGuard(handle))
+    } else {
+        None
+    }
+}
+
+fn reg_query_string(hkey: HKEY, value_name: Option<&str>) -> Option<String> {
+    let name_wide = value_name.map(to_wide_null);
+    let name_ptr = name_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+    let mut value_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            ptr::null(),
+            &mut value_type,
+            ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS
+        || byte_len == 0
+        || byte_len > 65_536
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; byte_len as usize];
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            ptr::null(),
+            &mut value_type,
+            buf.as_mut_ptr(),
+            &mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let units: Vec<u16> = buf[..byte_len as usize]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    if units.is_empty() {
+        return None;
+    }
+    let text = OsString::from_wide(&units).to_string_lossy().into_owned();
+    let resolved = if value_type == REG_EXPAND_SZ {
+        expand_env_vars(&text)
+    } else {
+        text
+    };
+    let trimmed = resolved.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn reg_query_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
+    let name_wide = to_wide_null(value_name);
+    let mut value_type: u32 = 0;
+    let mut bytes = [0u8; 4];
+    let mut byte_len = bytes.len() as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_wide.as_ptr(),
+            ptr::null(),
+            &mut value_type,
+            bytes.as_mut_ptr(),
+            &mut byte_len,
+        )
+    };
+    if status == ERROR_SUCCESS && value_type == REG_DWORD && byte_len == 4 {
+        Some(u32::from_le_bytes(bytes))
+    } else {
+        None
+    }
+}
+
+fn reg_enum_subkeys(hkey: HKEY) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut index: u32 = 0;
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let mut name_len = buffer.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                buffer.as_mut_ptr(),
+                &mut name_len,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_SUCCESS && name_len > 0 {
+            let name = OsString::from_wide(&buffer[..name_len as usize])
+                .to_string_lossy()
+                .into_owned();
+            names.push(name);
+        } else if status != ERROR_SUCCESS {
+            break;
+        }
+        index = index.saturating_add(1);
+    }
+    names
+}
+
+fn resolve_squirrel_target(update_exe: &Path, arguments: &str) -> Option<PathBuf> {
+    let process_name = extract_squirrel_process_start(arguments)?;
+    let parent = update_exe.parent()?;
+    let direct = parent.join(&process_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut version_dirs: Vec<PathBuf> = fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.to_ascii_lowercase().starts_with("app-"))
+        })
+        .collect();
+    version_dirs.sort();
+    for dir in version_dirs.into_iter().rev() {
+        let candidate = dir.join(&process_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn merge_windows_app(
+    apps: &mut BTreeMap<String, (AppEntry, bool)>,
+    incoming: AppEntry,
+    incoming_friendly: bool,
+) {
+    match apps.get_mut(&incoming.id) {
+        Some((existing, existing_friendly)) => {
+            existing.is_running |= incoming.is_running;
+            existing.use_count = existing.use_count.max(incoming.use_count);
+            existing.last_used_ms = existing.last_used_ms.max(incoming.last_used_ms);
+            if incoming_friendly && !*existing_friendly && !incoming.name.trim().is_empty() {
+                existing.name = incoming.name;
+                *existing_friendly = true;
+            }
+            if existing.icon_uri.is_none() && incoming.icon_uri.is_some() {
+                existing.icon_uri = incoming.icon_uri;
+            }
+        }
+        None => {
+            apps.insert(incoming.id.clone(), (incoming, incoming_friendly));
+        }
+    }
+}
+
+fn scan_start_menu_dir(
+    dir: &Path,
+    depth: usize,
+    apps: &mut BTreeMap<String, (AppEntry, bool)>,
+) {
+    if depth > MAX_START_MENU_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            scan_start_menu_dir(&path, depth + 1, apps);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let is_lnk = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+        if !is_lnk {
+            continue;
+        }
+        let Some(display_name) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(|stem| stem.trim().to_owned())
+        else {
+            continue;
+        };
+        if is_excluded_windows_shortcut_name(&display_name) {
+            continue;
+        }
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_LNK_FILE_BYTES) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Some(parsed) = parse_lnk_bytes(&bytes) else {
+            continue;
+        };
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(target) = parsed.target_path.as_deref() {
+            candidates.push(PathBuf::from(expand_env_vars(target)));
+        }
+        if let Some(env_target) = parsed.env_target_path.as_deref() {
+            candidates.push(PathBuf::from(expand_env_vars(env_target)));
+        }
+        if let Some(relative) = parsed.relative_path.as_deref()
+            && let Some(parent) = path.parent()
+        {
+            candidates.push(parent.join(relative));
+        }
+
+        let mut resolved_exe: Option<PathBuf> = None;
+        for candidate in candidates {
+            if !candidate.is_file() {
+                continue;
+            }
+            let is_update = candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("update.exe"));
+            if is_update {
+                if let Some(args) = parsed.arguments.as_deref()
+                    && let Some(real_exe) = resolve_squirrel_target(&candidate, args)
+                {
+                    resolved_exe = Some(real_exe);
+                    break;
+                }
+                continue;
+            }
+            resolved_exe = Some(candidate);
+            break;
+        }
+        let Some(exe_path) = resolved_exe else {
+            continue;
+        };
+        let exe_str = exe_path.to_string_lossy().into_owned();
+        if is_excluded_windows_exe(&exe_str) {
+            continue;
+        }
+        let Some(app_id) = canonical_windows_app_id(&exe_str) else {
+            continue;
+        };
+
+        let icon_uri = parsed
+            .icon_location
+            .as_deref()
+            .map(expand_env_vars)
+            .and_then(|loc| parse_icon_location(&loc))
+            .and_then(|(loc_path, loc_idx)| {
+                let idx = if loc_idx != 0 {
+                    loc_idx
+                } else {
+                    parsed.icon_index
+                };
+                cache_app_icon_uri(&app_id, &loc_path, idx)
+            })
+            .or_else(|| cache_app_icon_uri(&app_id, &exe_str, 0));
+
+        merge_windows_app(
+            apps,
+            AppEntry {
+                id: app_id,
+                name: display_name,
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri,
+                is_running: false,
+            },
+            true,
+        );
+    }
+}
+
+fn collect_start_menu_apps(apps: &mut BTreeMap<String, (AppEntry, bool)>) {
+    let mut dirs_to_scan = Vec::new();
+    if let Ok(program_data) = std::env::var("ProgramData") {
+        dirs_to_scan.push(
+            PathBuf::from(program_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Ok(app_data) = std::env::var("APPDATA") {
+        dirs_to_scan.push(
+            PathBuf::from(app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    for dir in dirs_to_scan {
+        if dir.is_dir() {
+            scan_start_menu_dir(&dir, 0, apps);
+        }
+    }
+}
+
+fn collect_registry_app_paths(apps: &mut BTreeMap<String, (AppEntry, bool)>) {
+    let subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let Some(parent) = reg_open_read(root, subkey) else {
+            continue;
+        };
+        for child_name in reg_enum_subkeys(parent.0) {
+            let Some(child) = reg_open_read(parent.0, &child_name) else {
+                continue;
+            };
+            let Some(raw_exe) = reg_query_string(child.0, None) else {
+                continue;
+            };
+            let Some((exe_path, _)) = parse_icon_location(&expand_env_vars(&raw_exe)) else {
+                continue;
+            };
+            if is_excluded_windows_exe(&exe_path) || !Path::new(&exe_path).is_file() {
+                continue;
+            }
+            let Some(app_id) = canonical_windows_app_id(&exe_path) else {
+                continue;
+            };
+            let fallback_name = Path::new(&exe_path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&app_id)
+                .to_owned();
+            let icon_uri = cache_app_icon_uri(&app_id, &exe_path, 0);
+            merge_windows_app(
+                apps,
+                AppEntry {
+                    id: app_id,
+                    name: fallback_name,
+                    use_count: 0,
+                    last_used_ms: 0,
+                    icon_uri,
+                    is_running: false,
+                },
+                false,
+            );
+        }
+    }
+}
+
+fn collect_registry_uninstall_apps(apps: &mut BTreeMap<String, (AppEntry, bool)>) {
+    let roots_and_keys = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+    for (root, subkey) in roots_and_keys {
+        let Some(parent) = reg_open_read(root, subkey) else {
+            continue;
+        };
+        for child_name in reg_enum_subkeys(parent.0) {
+            let Some(child) = reg_open_read(parent.0, &child_name) else {
+                continue;
+            };
+            if reg_query_dword(child.0, "SystemComponent") == Some(1) {
+                continue;
+            }
+            let Some(display_name) = reg_query_string(child.0, Some("DisplayName")) else {
+                continue;
+            };
+            if is_excluded_windows_shortcut_name(&display_name) {
+                continue;
+            }
+            let Some(display_icon) = reg_query_string(child.0, Some("DisplayIcon")) else {
+                continue;
+            };
+            let Some((icon_path, icon_index)) =
+                parse_icon_location(&expand_env_vars(&display_icon))
+            else {
+                continue;
+            };
+            if is_excluded_windows_exe(&icon_path) || !Path::new(&icon_path).is_file() {
+                continue;
+            }
+            let Some(app_id) = canonical_windows_app_id(&icon_path) else {
+                continue;
+            };
+            let icon_uri = cache_app_icon_uri(&app_id, &icon_path, icon_index)
+                .or_else(|| cache_app_icon_uri(&app_id, &icon_path, 0));
+            merge_windows_app(
+                apps,
+                AppEntry {
+                    id: app_id,
+                    name: display_name,
+                    use_count: 0,
+                    last_used_ms: 0,
+                    icon_uri,
+                    is_running: false,
+                },
+                true,
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 struct KeyRepeatTracker {
@@ -152,7 +865,7 @@ fn query_ime_native_mode(hwnd: HWND) -> Option<bool> {
     Some((mode as u32 & IME_CMODE_NATIVE) != 0)
 }
 
-fn app_entry_from_pid(pid: u32) -> Option<AppEntry> {
+fn app_entry_from_pid(pid: u32, with_icon: bool) -> Option<AppEntry> {
     if pid == 0 {
         return None;
     }
@@ -170,32 +883,38 @@ fn app_entry_from_pid(pid: u32) -> Option<AppEntry> {
     let full_path = OsString::from_wide(&buffer[..size as usize])
         .to_string_lossy()
         .into_owned();
-    let normalized = full_path
+    let clean_path = full_path
         .strip_prefix(r"\\?\")
         .unwrap_or(&full_path)
-        .to_lowercase();
+        .to_owned();
+    let normalized = canonical_windows_app_id(&clean_path)?;
     let name = Path::new(&full_path)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(&normalized)
         .to_owned();
+    let icon_uri = if with_icon {
+        cache_app_icon_uri(&normalized, &clean_path, 0)
+    } else {
+        None
+    };
     Some(AppEntry {
         id: normalized,
         name,
         use_count: 0,
         last_used_ms: 0,
-        icon_uri: None,
+        icon_uri,
         is_running: true,
     })
 }
 
-fn app_entry_from_hwnd(hwnd: HWND) -> Option<AppEntry> {
+fn app_entry_from_hwnd(hwnd: HWND, with_icon: bool) -> Option<AppEntry> {
     if hwnd.is_null() {
         return None;
     }
     let mut pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    app_entry_from_pid(pid)
+    app_entry_from_pid(pid, with_icon)
 }
 
 fn is_windows_char_vk(vk: u32) -> bool {
@@ -238,7 +957,7 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     clear_pressed_keys();
-    if let Some(app) = app_entry_from_hwnd(hwnd)
+    if let Some(app) = app_entry_from_hwnd(hwnd, false)
         && let Ok(guard) = hook_tx_slot().lock()
         && let Some(tx) = guard.as_ref()
     {
@@ -441,36 +1160,44 @@ impl PlatformBackend for WindowsBackend {
 
     fn frontmost_app(&self) -> Option<AppEntry> {
         let hwnd = unsafe { GetForegroundWindow() };
-        app_entry_from_hwnd(hwnd)
+        app_entry_from_hwnd(hwnd, true)
     }
 
     fn self_app_id(&self) -> Option<String> {
         let pid = unsafe { GetCurrentProcessId() };
-        app_entry_from_pid(pid).map(|entry| entry.id)
+        app_entry_from_pid(pid, false).map(|entry| entry.id)
     }
 
     fn list_installed_apps(&self) -> Vec<AppEntry> {
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
             if unsafe { IsWindowVisible(hwnd) } != 0 {
-                if let Some(mut entry) = app_entry_from_hwnd(hwnd) {
+                if let Some(mut entry) = app_entry_from_hwnd(hwnd, true) {
+                    if is_excluded_windows_exe(&entry.id) {
+                        return 1;
+                    }
                     entry.use_count = 1;
-                    let map = unsafe { &mut *(lparam as *mut BTreeMap<String, AppEntry>) };
-                    map.entry(entry.id.clone()).or_insert(entry);
+                    let map = unsafe { &mut *(lparam as *mut BTreeMap<String, (AppEntry, bool)>) };
+                    merge_windows_app(map, entry, false);
                 }
             }
             1
         }
 
-        let mut apps: BTreeMap<String, AppEntry> = BTreeMap::new();
+        let mut apps: BTreeMap<String, (AppEntry, bool)> = BTreeMap::new();
         unsafe {
             EnumWindows(
                 Some(enum_proc),
-                (&mut apps as *mut BTreeMap<String, AppEntry>) as LPARAM,
+                (&mut apps as *mut BTreeMap<String, (AppEntry, bool)>) as LPARAM,
             );
         }
+        collect_start_menu_apps(&mut apps);
+        collect_registry_app_paths(&mut apps);
+        collect_registry_uninstall_apps(&mut apps);
+
         let self_id = self.self_app_id();
         let mut list: Vec<AppEntry> = apps
             .into_values()
+            .map(|(entry, _)| entry)
             .filter(|entry| self_id.as_deref() != Some(entry.id.as_str()))
             .collect();
         list.sort_by(|left, right| {
@@ -520,6 +1247,12 @@ impl PlatformBackend for WindowsBackend {
             .spawn(move || {
                 while !worker_stop.load(Ordering::Relaxed) {
                     match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                        Ok(PlatformEvent::AppActivated(mut app)) => {
+                            if app.icon_uri.is_none() {
+                                app.icon_uri = cache_app_icon_uri(&app.id, &app.id, 0);
+                            }
+                            worker_cb(PlatformEvent::AppActivated(app));
+                        }
                         Ok(event) => worker_cb(event),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             worker_cb(PlatformEvent::IdleTick);
@@ -767,5 +1500,60 @@ mod tests {
             assert!(!backend.is_monitoring());
             assert!(!backend.has_key_listener());
         }
+    }
+
+    #[test]
+    fn extracts_and_caches_real_windows_exe_icon_png() {
+        let exe_path = [
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .expect("standard Windows executable should exist");
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "switchinput-win-icon-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let app_id = canonical_windows_app_id(exe_path).expect("valid app id");
+        let uri = cache_app_icon_uri_in_dir(&temp_dir, &app_id, exe_path, 0)
+            .expect("should extract and cache Windows exe icon");
+        assert!(uri.starts_with("file:///"), "unexpected URI: {uri}");
+        assert!(uri.ends_with("@2x.png"), "unexpected URI: {uri}");
+
+        let mut png_files: Vec<PathBuf> = fs::read_dir(&temp_dir)
+            .expect("cache dir should exist")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("png"))
+            .collect();
+        assert_eq!(png_files.len(), 1);
+        let png_bytes = fs::read(png_files.pop().unwrap()).expect("should read cached PNG");
+        assert!(png_bytes.len() > 64);
+        assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn list_installed_apps_discovers_windows_apps_with_icons() {
+        let backend = WindowsBackend::new();
+        let self_id = backend.self_app_id();
+        let apps = backend.list_installed_apps();
+        assert!(!apps.is_empty(), "should discover installed Windows apps");
+        assert!(
+            apps.iter()
+                .all(|app| self_id.as_deref() != Some(app.id.as_str())),
+            "should exclude self app"
+        );
+        assert!(
+            apps.iter().any(|app| app
+                .icon_uri
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with("file:///") && uri.ends_with("@2x.png"))),
+            "at least one discovered Windows app should have a cached PNG icon_uri"
+        );
     }
 }
