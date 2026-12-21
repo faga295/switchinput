@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::Ime::{
-    IMC_GETCONVERSIONMODE, IMC_SETCONVERSIONMODE, IME_CMODE_ALPHANUMERIC, IME_CMODE_NATIVE,
+    IMC_SETCONVERSIONMODE, IME_CMODE_ALPHANUMERIC, IME_CMODE_NATIVE,
     ImmGetDefaultIMEWnd,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -29,16 +29,49 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowThreadProcessId, HHOOK, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_QUIT,
+    WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::model::{AppEntry, InputSource, KeyEventInfo, PermissionStatus, derive_short_label};
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent};
 
+const IMC_GETCONVERSIONMODE: u32 = 0x0001;
+
+#[derive(Default)]
+struct KeyRepeatTracker {
+    pressed: HashSet<u32>,
+}
+
+impl KeyRepeatTracker {
+    fn on_key_down(&mut self, vk: u32) -> bool {
+        !self.pressed.insert(vk)
+    }
+
+    fn on_key_up(&mut self, vk: u32) {
+        self.pressed.remove(&vk);
+    }
+
+    fn clear(&mut self) {
+        self.pressed.clear();
+    }
+}
+
 static HOOK_EVENT_TX: OnceLock<Mutex<Option<mpsc::Sender<PlatformEvent>>>> = OnceLock::new();
+static PRESSED_KEYS: OnceLock<Mutex<KeyRepeatTracker>> = OnceLock::new();
 
 fn hook_tx_slot() -> &'static Mutex<Option<mpsc::Sender<PlatformEvent>>> {
     HOOK_EVENT_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn pressed_keys_slot() -> &'static Mutex<KeyRepeatTracker> {
+    PRESSED_KEYS.get_or_init(|| Mutex::new(KeyRepeatTracker::default()))
+}
+
+fn clear_pressed_keys() {
+    if let Ok(mut tracker) = pressed_keys_slot().lock() {
+        tracker.clear();
+    }
 }
 
 fn is_cjk_lang_id(lang_id: u16) -> bool {
@@ -62,17 +95,35 @@ fn format_hkl_hex(hkl: HKL) -> String {
     format!("{:08X}", hkl as usize as u32)
 }
 
-fn parse_input_id(input_id: &str) -> Option<(HKL, Option<bool>)> {
+fn parse_input_id(input_id: &str) -> Option<(String, Option<bool>)> {
     let rest = input_id.strip_prefix("hkl:")?;
     let mut parts = rest.split(':');
     let hex = parts.next()?;
+    if hex.is_empty() || hex.len() > 8 {
+        return None;
+    }
     let raw = u32::from_str_radix(hex, 16).ok()?;
     let mode = match parts.next() {
+        None => None,
         Some("native") => Some(true),
         Some("alnum") => Some(false),
-        _ => None,
+        Some(_) => return None,
     };
-    Some((raw as usize as HKL, mode))
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((format!("{raw:08X}"), mode))
+}
+
+fn installed_hkls() -> Vec<HKL> {
+    let count = unsafe { GetKeyboardLayoutList(0, ptr::null_mut()) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut hkls: Vec<HKL> = vec![ptr::null_mut(); count as usize];
+    let actual = unsafe { GetKeyboardLayoutList(count, hkls.as_mut_ptr()) };
+    hkls.truncate(actual.max(0) as usize);
+    hkls
 }
 
 fn query_ime_native_mode(hwnd: HWND) -> Option<bool> {
@@ -148,21 +199,25 @@ fn app_entry_from_hwnd(hwnd: HWND) -> Option<AppEntry> {
 }
 
 fn is_windows_char_vk(vk: u32) -> bool {
+    if matches!(vk, 0x30..=0x39 | 0x41..=0x5A) {
+        return true;
+    }
+    let Ok(key) = u16::try_from(vk) else {
+        return false;
+    };
     matches!(
-        vk,
-        0x30..=0x39
-            | 0x41..=0x5A
-            | x if x == VK_OEM_1 as u32
-                || x == VK_OEM_PLUS as u32
-                || x == VK_OEM_COMMA as u32
-                || x == VK_OEM_MINUS as u32
-                || x == VK_OEM_PERIOD as u32
-                || x == VK_OEM_2 as u32
-                || x == VK_OEM_3 as u32
-                || x == VK_OEM_4 as u32
-                || x == VK_OEM_5 as u32
-                || x == VK_OEM_6 as u32
-                || x == VK_OEM_7 as u32
+        key,
+        VK_OEM_1
+            | VK_OEM_PLUS
+            | VK_OEM_COMMA
+            | VK_OEM_MINUS
+            | VK_OEM_PERIOD
+            | VK_OEM_2
+            | VK_OEM_3
+            | VK_OEM_4
+            | VK_OEM_5
+            | VK_OEM_6
+            | VK_OEM_7
     )
 }
 
@@ -182,6 +237,7 @@ unsafe extern "system" fn win_event_proc(
     if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
+    clear_pressed_keys();
     if let Some(app) = app_entry_from_hwnd(hwnd)
         && let Ok(guard) = hook_tx_slot().lock()
         && let Some(tx) = guard.as_ref()
@@ -195,24 +251,37 @@ unsafe extern "system" fn low_level_keyboard_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && wparam as u32 == WM_KEYDOWN && lparam != 0 {
+    if code >= 0 && lparam != 0 {
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let injected = (info.flags & LLKHF_INJECTED) != 0;
-        if !injected && is_windows_char_vk(info.vkCode) {
-            let has_ctrl = key_down(VK_CONTROL);
-            let has_alt = key_down(VK_MENU);
-            let has_win = key_down(VK_LWIN) || key_down(VK_RWIN);
-            if !has_ctrl && !has_alt && !has_win {
-                if let Ok(guard) = hook_tx_slot().lock()
-                    && let Some(tx) = guard.as_ref()
-                {
-                    let _ = tx.send(PlatformEvent::KeyPressed(KeyEventInfo {
-                        is_char_key: true,
-                        has_cmd: has_win,
-                        has_ctrl,
-                        has_alt,
-                        is_autorepeat: false,
-                    }));
+        let message = wparam as u32;
+        if message == WM_KEYUP || message == WM_SYSKEYUP {
+            if let Ok(mut tracker) = pressed_keys_slot().lock() {
+                tracker.on_key_up(info.vkCode);
+            }
+        } else if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+            let injected = (info.flags & LLKHF_INJECTED) != 0;
+            if !injected && is_windows_char_vk(info.vkCode) {
+                let is_autorepeat = pressed_keys_slot()
+                    .lock()
+                    .map(|mut tracker| tracker.on_key_down(info.vkCode))
+                    .unwrap_or(false);
+                if !is_autorepeat {
+                    let has_ctrl = key_down(VK_CONTROL);
+                    let has_alt = key_down(VK_MENU);
+                    let has_win = key_down(VK_LWIN) || key_down(VK_RWIN);
+                    if !has_ctrl && !has_alt && !has_win {
+                        if let Ok(guard) = hook_tx_slot().lock()
+                            && let Some(tx) = guard.as_ref()
+                        {
+                            let _ = tx.send(PlatformEvent::KeyPressed(KeyEventInfo {
+                                is_char_key: true,
+                                has_cmd: has_win,
+                                has_ctrl,
+                                has_alt,
+                                is_autorepeat: false,
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -229,6 +298,7 @@ struct MonitorHandles {
 
 pub struct WindowsBackend {
     monitoring: AtomicBool,
+    key_listener_active: Arc<AtomicBool>,
     handles: Mutex<Option<MonitorHandles>>,
 }
 
@@ -236,6 +306,7 @@ impl WindowsBackend {
     pub fn new() -> Self {
         Self {
             monitoring: AtomicBool::new(false),
+            key_listener_active: Arc::new(AtomicBool::new(false)),
             handles: Mutex::new(None),
         }
     }
@@ -244,13 +315,7 @@ impl WindowsBackend {
 impl PlatformBackend for WindowsBackend {
     fn list_input_sources(&self) -> Vec<InputSource> {
         let current_id = self.current_input_source_id();
-        let count = unsafe { GetKeyboardLayoutList(0, ptr::null_mut()) };
-        if count <= 0 {
-            return Vec::new();
-        }
-        let mut hkls: Vec<HKL> = vec![ptr::null_mut(); count as usize];
-        let actual = unsafe { GetKeyboardLayoutList(count, hkls.as_mut_ptr()) };
-        hkls.truncate(actual.max(0) as usize);
+        let hkls = installed_hkls();
 
         let mut results = Vec::new();
         for hkl in hkls {
@@ -317,17 +382,39 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn select_input_source(&self, input_id: &str) -> Result<(), String> {
-        let Some((hkl, native_mode)) = parse_input_id(input_id) else {
+        let Some((target_hex, native_mode)) = parse_input_id(input_id) else {
             return Err(format!("Invalid Windows input source ID: {input_id}"));
+        };
+        let Some(hkl) = installed_hkls()
+            .into_iter()
+            .find(|candidate| format_hkl_hex(*candidate) == target_hex)
+        else {
+            return Err(format!("Windows input source is not installed: {input_id}"));
         };
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.is_null() {
             return Err("No active window detected".to_owned());
         }
-        unsafe {
-            PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl as isize);
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
+        let current_hkl = unsafe { GetKeyboardLayout(tid) };
+        let layout_changed = current_hkl != hkl;
+        if layout_changed {
+            let posted = unsafe { PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl as isize) };
+            if posted == 0 {
+                return Err(format!(
+                    "Failed to post WM_INPUTLANGCHANGEREQUEST for {input_id}"
+                ));
+            }
         }
         if let Some(native) = native_mode {
+            if layout_changed {
+                for _ in 0..8 {
+                    if unsafe { GetKeyboardLayout(tid) } == hkl {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             let ime_wnd = unsafe { ImmGetDefaultIMEWnd(hwnd) };
             if !ime_wnd.is_null() {
                 let target_mode = if native {
@@ -417,6 +504,9 @@ impl PlatformBackend for WindowsBackend {
             return Ok(());
         }
 
+        clear_pressed_keys();
+        self.key_listener_active.store(false, Ordering::SeqCst);
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<PlatformEvent>();
         if let Ok(mut slot) = hook_tx_slot().lock() {
@@ -438,13 +528,19 @@ impl PlatformBackend for WindowsBackend {
                     }
                 }
             })
-            .map_err(|err| format!("Failed to start event worker thread: {err}"))?;
+            .map_err(|err| {
+                if let Ok(mut slot) = hook_tx_slot().lock() {
+                    *slot = None;
+                }
+                format!("Failed to start event worker thread: {err}")
+            })?;
 
         let hook_thread_id = Arc::new(AtomicU32::new(0));
         let tid_slot = Arc::clone(&hook_thread_id);
         let hook_stop = Arc::clone(&stop_flag);
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
-        let hook_thread = thread::Builder::new()
+        let key_listener_flag = Arc::clone(&self.key_listener_active);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, bool), String>>(1);
+        let hook_thread = match thread::Builder::new()
             .name("switchinput-win-hooks".into())
             .spawn(move || {
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -453,9 +549,9 @@ impl PlatformBackend for WindowsBackend {
                 }
                 let tid = unsafe { GetCurrentThreadId() };
                 tid_slot.store(tid, Ordering::SeqCst);
-                let _ = ready_tx.send(tid);
 
                 if hook_stop.load(Ordering::SeqCst) {
+                    let _ = ready_tx.send(Err("Monitoring stopped during startup".to_owned()));
                     return;
                 }
 
@@ -474,6 +570,18 @@ impl PlatformBackend for WindowsBackend {
                 let kb_hook: HHOOK = unsafe {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
                 };
+                let has_win_event = !win_event_hook.is_null();
+                let has_kb_hook = !kb_hook.is_null();
+                if !has_win_event && !has_kb_hook {
+                    key_listener_flag.store(false, Ordering::SeqCst);
+                    let _ = ready_tx.send(Err(
+                        "Failed to install Windows foreground and keyboard hooks".to_owned(),
+                    ));
+                    return;
+                }
+
+                key_listener_flag.store(has_kb_hook, Ordering::SeqCst);
+                let _ = ready_tx.send(Ok((tid, has_kb_hook)));
 
                 while !hook_stop.load(Ordering::SeqCst)
                     && unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0
@@ -484,6 +592,7 @@ impl PlatformBackend for WindowsBackend {
                     }
                 }
 
+                key_listener_flag.store(false, Ordering::SeqCst);
                 if !kb_hook.is_null() {
                     unsafe { UnhookWindowsHookEx(kb_hook) };
                 }
@@ -491,8 +600,45 @@ impl PlatformBackend for WindowsBackend {
                     unsafe { UnhookWinEvent(win_event_hook) };
                 }
             })
-            .map_err(|err| format!("Failed to start Windows hook thread: {err}"))?;
-        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                if let Ok(mut slot) = hook_tx_slot().lock() {
+                    *slot = None;
+                }
+                let _ = worker_thread.join();
+                return Err(format!("Failed to start Windows hook thread: {err}"));
+            }
+        };
+
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok((_tid, _has_kb))) => {}
+            Ok(Err(err)) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                self.key_listener_active.store(false, Ordering::SeqCst);
+                if let Ok(mut slot) = hook_tx_slot().lock() {
+                    *slot = None;
+                }
+                let _ = hook_thread.join();
+                let _ = worker_thread.join();
+                return Err(err);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                self.key_listener_active.store(false, Ordering::SeqCst);
+                if let Ok(mut slot) = hook_tx_slot().lock() {
+                    *slot = None;
+                }
+                let tid = hook_thread_id.load(Ordering::SeqCst);
+                if tid != 0 {
+                    unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+                }
+                let _ = hook_thread.join();
+                let _ = worker_thread.join();
+                return Err("Timed out waiting for Windows hook thread startup".to_owned());
+            }
+        }
 
         *guard = Some(MonitorHandles {
             hook_thread_id,
@@ -506,6 +652,8 @@ impl PlatformBackend for WindowsBackend {
 
     fn stop_monitoring(&self) {
         self.monitoring.store(false, Ordering::SeqCst);
+        self.key_listener_active.store(false, Ordering::SeqCst);
+        clear_pressed_keys();
         if let Ok(mut slot) = hook_tx_slot().lock() {
             *slot = None;
         }
@@ -529,10 +677,95 @@ impl PlatformBackend for WindowsBackend {
     fn is_monitoring(&self) -> bool {
         self.monitoring.load(Ordering::SeqCst)
     }
+
+    fn has_key_listener(&self) -> bool {
+        self.monitoring.load(Ordering::SeqCst)
+            && self.key_listener_active.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for WindowsBackend {
     fn drop(&mut self) {
         self.stop_monitoring();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_windows_char_vk_covers_alphanumeric_and_oem_only() {
+        assert!(is_windows_char_vk(0x30));
+        assert!(is_windows_char_vk(0x39));
+        assert!(is_windows_char_vk(0x41));
+        assert!(is_windows_char_vk(0x5A));
+        assert!(is_windows_char_vk(VK_OEM_1 as u32));
+        assert!(is_windows_char_vk(VK_OEM_PLUS as u32));
+        assert!(is_windows_char_vk(VK_OEM_7 as u32));
+
+        assert!(!is_windows_char_vk(0x08));
+        assert!(!is_windows_char_vk(0x09));
+        assert!(!is_windows_char_vk(0x0D));
+        assert!(!is_windows_char_vk(0x10));
+        assert!(!is_windows_char_vk(0x20));
+        assert!(!is_windows_char_vk(0x1_0000));
+    }
+
+    #[test]
+    fn parse_input_id_validates_format_and_mode() {
+        assert_eq!(
+            parse_input_id("hkl:04090409"),
+            Some(("04090409".to_owned(), None))
+        );
+        assert_eq!(
+            parse_input_id("hkl:f0c00804:native"),
+            Some(("F0C00804".to_owned(), Some(true)))
+        );
+        assert_eq!(
+            parse_input_id("hkl:08040804:alnum"),
+            Some(("08040804".to_owned(), Some(false)))
+        );
+        assert_eq!(parse_input_id("invalid"), None);
+        assert_eq!(parse_input_id("hkl:"), None);
+        assert_eq!(parse_input_id("hkl:123456789"), None);
+        assert_eq!(parse_input_id("hkl:08040804:bogus"), None);
+        assert_eq!(parse_input_id("hkl:08040804:native:extra"), None);
+    }
+
+    #[test]
+    fn key_repeat_tracker_filters_autorepeat_until_key_up_or_clear() {
+        let mut tracker = KeyRepeatTracker::default();
+        assert!(!tracker.on_key_down(0x41));
+        assert!(tracker.on_key_down(0x41));
+        assert!(tracker.on_key_down(0x41));
+        assert!(!tracker.on_key_down(0x42));
+        tracker.on_key_up(0x41);
+        assert!(!tracker.on_key_down(0x41));
+        tracker.clear();
+        assert!(!tracker.on_key_down(0x41));
+        assert!(!tracker.on_key_down(0x42));
+    }
+
+    #[test]
+    fn select_input_source_rejects_malformed_and_uninstalled_ids() {
+        let backend = WindowsBackend::new();
+        assert!(backend.select_input_source("not-an-hkl").is_err());
+        assert!(backend.select_input_source("hkl:00000000").is_err());
+    }
+
+    #[test]
+    fn rapid_start_stop_monitoring_cycles_do_not_deadlock() {
+        let backend = WindowsBackend::new();
+        let callback: EventCallback = Arc::new(|_| {});
+        for _ in 0..20 {
+            backend
+                .start_monitoring(Arc::clone(&callback))
+                .expect("Windows monitoring should start cleanly");
+            assert!(backend.is_monitoring());
+            backend.stop_monitoring();
+            assert!(!backend.is_monitoring());
+            assert!(!backend.has_key_listener());
+        }
     }
 }
