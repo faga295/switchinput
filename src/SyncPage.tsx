@@ -1,0 +1,759 @@
+import { Text, View, platform, signal } from "nsh";
+import { Button, Input, ScrollArea, Separator } from "nsh-shadcn";
+import type {
+  AppSnapshot,
+  SaveSyncConfigRequest,
+  SwitchInputController,
+  SyncBackendKind,
+} from "./types";
+
+export interface SyncPageProps {
+  controller: SwitchInputController;
+  snapshot: () => AppSnapshot;
+  onSnapshotChange: (next: AppSnapshot) => void;
+}
+
+const BACKEND_ORDER: SyncBackendKind[] = ["webdav", "s3", "github", "azure"];
+
+const BACKEND_META: Record<
+  SyncBackendKind,
+  { label: string; title: string }
+> = {
+  webdav: { label: "WebDAV", title: "WebDAV 同步" },
+  s3: { label: "S3", title: "S3 同步" },
+  github: { label: "GitHub", title: "GitHub 同步" },
+  azure: { label: "Azure Blob", title: "Azure Blob 同步" },
+};
+
+const MONO_FONT = platform.os === "windows" ? "Consolas" : "Menlo";
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function formatClock(timestamp: number | null): string {
+  const date = timestamp ? new Date(timestamp) : new Date();
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function normalizePreviewFolder(folder: string): string {
+  return folder.trim().replace(/^\/+|\/+$/g, "");
+}
+
+export function SyncPage(props: SyncPageProps) {
+  const initialSync = props.snapshot().sync;
+  const initialSettings = initialSync.settings;
+  const selectedBackend = signal<SyncBackendKind>(
+    initialSync.active_backend ?? "github",
+  );
+  const localError = signal<string | null>(null);
+
+  const webdavUrl = signal(initialSettings.webdav.url);
+  const webdavUsername = signal(initialSettings.webdav.username);
+  const webdavFolder = signal(initialSettings.webdav.folder);
+  const webdavSecret = signal("");
+
+  const s3Endpoint = signal(initialSettings.s3.endpoint);
+  const s3Bucket = signal(initialSettings.s3.bucket);
+  const s3Region = signal(initialSettings.s3.region);
+  const s3AccessKey = signal(initialSettings.s3.access_key_id);
+  const s3Folder = signal(initialSettings.s3.folder);
+  const s3Secret = signal("");
+
+  const githubRepo = signal(initialSettings.github.repo);
+  const githubBranch = signal(initialSettings.github.branch);
+  const githubFolder = signal(initialSettings.github.folder);
+  const githubSecret = signal("");
+
+  const azureUrl = signal(initialSettings.azure.container_url);
+  const azureFolder = signal(initialSettings.azure.folder);
+  const azureSecret = signal("");
+
+  const sync = () => props.snapshot().sync;
+
+  const platformName = () => {
+    const value = sync().platform;
+    return value && value !== "unknown" ? value : "macos";
+  };
+
+  const platformLabel = () => {
+    const value = platformName();
+    if (value === "macos") return "macOS";
+    if (value === "windows") return "Windows";
+    return value;
+  };
+
+  const isEnabled = () => sync().active_backend !== null;
+
+  const isCurrentBackend = (backend: SyncBackendKind) =>
+    sync().active_backend === backend;
+
+  const title = () => BACKEND_META[selectedBackend()].title;
+
+  const statusDotColor = () => {
+    const state = sync().state;
+    if (state === "error") return "#dc2626";
+    if (state === "idle") return "#a1a1aa";
+    return "#171717";
+  };
+
+  const statusSubtitle = () => {
+    const snapshot = sync();
+    if (!snapshot.active_backend) {
+      return "未开启 · 绑定后按当前系统自动同步";
+    }
+    if (snapshot.state === "syncing") return "自动同步中…";
+    if (snapshot.state === "error") return "同步异常";
+    const target = snapshot.target_summary
+      ? ` · ${snapshot.target_summary}`
+      : "";
+    return `${formatClock(snapshot.last_synced_ms)} 已自动同步${target}`;
+  };
+
+  const remotePath = () => {
+    const backend = selectedBackend();
+    const raw =
+      backend === "github"
+        ? githubFolder()
+        : backend === "webdav"
+          ? webdavFolder()
+          : backend === "s3"
+            ? s3Folder()
+            : azureFolder();
+    const folder = normalizePreviewFolder(raw);
+    const suffix = `switchinput/${platformName()}.json`;
+    return folder ? `${folder}/${suffix}` : suffix;
+  };
+
+  const secretPlaceholder = (
+    backend: SyncBackendKind,
+    fallback: string,
+  ) => {
+    return sync().secrets_present[backend]
+      ? "已保存 · 输入新的即可替换"
+      : fallback;
+  };
+
+  const clearSecret = (backend: SyncBackendKind) => {
+    if (backend === "webdav") webdavSecret.set("");
+    if (backend === "s3") s3Secret.set("");
+    if (backend === "github") githubSecret.set("");
+    if (backend === "azure") azureSecret.set("");
+  };
+
+  const selectBackend = (backend: SyncBackendKind) => {
+    if (selectedBackend() !== backend) {
+      clearSecret(selectedBackend());
+      selectedBackend.set(backend);
+      localError.set(null);
+    }
+  };
+
+  const validate = (backend: SyncBackendKind): string | null => {
+    if (backend === "github") {
+      if (!/^[^/\s]+\/[^/\s]+$/.test(githubRepo().trim())) {
+        return "仓库格式应为 owner/repo。";
+      }
+      if (!sync().secrets_present.github && !githubSecret().trim()) {
+        return "请填入具备 Contents 读写权限的细粒度 GitHub 令牌。";
+      }
+    }
+    if (backend === "webdav") {
+      if (!/^https?:\/\/.+/.test(webdavUrl().trim())) {
+        return "请输入有效的 WebDAV 地址（https://...）。";
+      }
+      if (!sync().secrets_present.webdav && !webdavSecret().trim()) {
+        return "请输入 WebDAV 密码或应用专用密码。";
+      }
+    }
+    if (backend === "s3") {
+      const endpoint = s3Endpoint().trim();
+      if (endpoint && !/^https?:\/\/.+/.test(endpoint)) {
+        return "Endpoint 需以 https:// 或 http:// 开头。";
+      }
+      if (!s3Bucket().trim() || !s3AccessKey().trim()) {
+        return "请填写存储桶与 Access Key。";
+      }
+      if (!sync().secrets_present.s3 && !s3Secret().trim()) {
+        return "请填写 Secret Key。";
+      }
+    }
+    if (backend === "azure") {
+      if (!/^https?:\/\/.+/.test(azureUrl().trim())) {
+        return "请输入 Azure Blob 容器地址（https://...）。";
+      }
+      if (!sync().secrets_present.azure && !azureSecret().trim()) {
+        return "请填写带读写权限的 SAS 令牌。";
+      }
+    }
+    return null;
+  };
+
+  const handleSave = () => {
+    const backend = selectedBackend();
+    const issue = validate(backend);
+    if (issue) {
+      localError.set(issue);
+      return;
+    }
+
+    let request: SaveSyncConfigRequest;
+    if (backend === "github") {
+      request = {
+        backend,
+        github: {
+          repo: githubRepo().trim(),
+          branch: githubBranch().trim(),
+          folder: githubFolder().trim(),
+        },
+        secret: githubSecret().trim() || null,
+      };
+    } else if (backend === "webdav") {
+      request = {
+        backend,
+        webdav: {
+          url: webdavUrl().trim(),
+          username: webdavUsername().trim(),
+          folder: webdavFolder().trim(),
+        },
+        secret: webdavSecret().trim() || null,
+      };
+    } else if (backend === "s3") {
+      request = {
+        backend,
+        s3: {
+          endpoint: s3Endpoint().trim(),
+          bucket: s3Bucket().trim(),
+          region: s3Region().trim(),
+          access_key_id: s3AccessKey().trim(),
+          folder: s3Folder().trim(),
+        },
+        secret: s3Secret().trim() || null,
+      };
+    } else {
+      request = {
+        backend,
+        azure: {
+          container_url: azureUrl().trim(),
+          folder: azureFolder().trim(),
+        },
+        secret: azureSecret().trim() || null,
+      };
+    }
+
+    const next = props.controller.saveSyncConfig(request);
+    localError.set(null);
+    clearSecret(backend);
+    props.onSnapshotChange(next);
+  };
+
+  const handleDisable = () => {
+    const next = props.controller.disableSync();
+    localError.set(null);
+    props.onSnapshotChange(next);
+  };
+
+  const errorMessage = () => localError() ?? sync().last_error;
+
+  const saveLabel = () => {
+    const backend = selectedBackend();
+    return isCurrentBackend(backend)
+      ? "保存配置"
+      : `启用 ${BACKEND_META[backend].label} 自动同步`;
+  };
+
+  const inputClass =
+    "h-[30px] px-2 py-0 text-[12px] rounded-md border-neutral-200 bg-white shadow-none focus-visible:border-neutral-900 focus-visible:ring-0";
+
+  const inputStyle = {
+    height: 30,
+    fontSize: 12,
+    fontFamily: MONO_FONT,
+    color: "#171717",
+  };
+
+  const formRow = (label: string, control: any, help?: any) => (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "flex-start",
+        gap: 11,
+      }}
+    >
+      <View
+        style={{
+          width: 74,
+          alignItems: "flex-end",
+          paddingTop: 6,
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 12,
+            color: "#52525b",
+            numberOfLines: 1,
+          }}
+        >
+          {label}
+        </Text>
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+        {control}
+        {help}
+      </View>
+    </View>
+  );
+
+  const helpText = (text: string) => (
+    <Text style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}>
+      {text}
+    </Text>
+  );
+
+  const pathHelp = (suffix: string) => (
+    <View style={{ gap: 2 }}>
+      <Text style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}>
+        {`保存在下方路径，仅同步 ${platformLabel()} 规则${suffix}`}
+      </Text>
+      <Text
+        testID="sync-remote-path"
+        style={{
+          fontSize: 11,
+          color: "#52525b",
+          fontFamily: MONO_FONT,
+          lineHeight: 16,
+        }}
+      >
+        {remotePath()}
+      </Text>
+    </View>
+  );
+
+  const renderGithubFields = () => (
+    <View style={{ gap: 12 }}>
+      {formRow(
+        "仓库",
+        <Input
+          testID="sync-github-repo"
+          value={githubRepo()}
+          placeholder="owner/repo"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => githubRepo.set(value)}
+        />,
+        helpText("已有的私有 GitHub 仓库，格式为 owner/repo。"),
+      )}
+      {formRow(
+        "分支",
+        <Input
+          testID="sync-github-branch"
+          value={githubBranch()}
+          placeholder="main"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => githubBranch.set(value)}
+        />,
+        helpText("留空使用默认分支；空仓库首次同步自动初始化。"),
+      )}
+      {formRow(
+        "文件夹",
+        <Input
+          testID="sync-github-folder"
+          value={githubFolder()}
+          placeholder="可不填"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => githubFolder.set(value)}
+        />,
+        pathHelp("。"),
+      )}
+      {formRow(
+        "GitHub 令牌",
+        <Input
+          testID="sync-github-secret"
+          type="password"
+          value={githubSecret()}
+          placeholder={secretPlaceholder("github", "github_pat_...")}
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => githubSecret.set(value)}
+        />,
+        helpText("细粒度 Token，授予 Contents 读写权限。仅存本机系统密钥链。"),
+      )}
+    </View>
+  );
+
+  const renderWebdavFields = () => (
+    <View style={{ gap: 12 }}>
+      {formRow(
+        "服务地址",
+        <Input
+          testID="sync-webdav-url"
+          value={webdavUrl()}
+          placeholder="https://dav.example.com/dav/"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => webdavUrl.set(value)}
+        />,
+        helpText("支持坚果云、Nextcloud、群晖等标准 WebDAV，首次自动建目录。"),
+      )}
+      {formRow(
+        "账号",
+        <Input
+          testID="sync-webdav-username"
+          value={webdavUsername()}
+          placeholder="user@example.com"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => webdavUsername.set(value)}
+        />,
+      )}
+      {formRow(
+        "密码",
+        <Input
+          testID="sync-webdav-secret"
+          type="password"
+          value={webdavSecret()}
+          placeholder={secretPlaceholder("webdav", "应用专用密码")}
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => webdavSecret.set(value)}
+        />,
+        helpText("仅保存在本机系统密钥链；基于 ETag 条件写入防多设备覆盖。"),
+      )}
+      {formRow(
+        "文件夹",
+        <Input
+          testID="sync-webdav-folder"
+          value={webdavFolder()}
+          placeholder="可不填"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => webdavFolder.set(value)}
+        />,
+        pathHelp("，不与另一系统混用。"),
+      )}
+    </View>
+  );
+
+  const renderS3Fields = () => (
+    <View style={{ gap: 12 }}>
+      {formRow(
+        "Endpoint",
+        <Input
+          testID="sync-s3-endpoint"
+          value={s3Endpoint()}
+          placeholder="https://s3.amazonaws.com 或 R2/MinIO 地址"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => s3Endpoint.set(value)}
+        />,
+        helpText("兼容 AWS S3、Cloudflare R2、MinIO、阿里云 OSS（SigV4 签名）。"),
+      )}
+      {formRow(
+        "存储桶",
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          <Input
+            testID="sync-s3-bucket"
+            value={s3Bucket()}
+            placeholder="Bucket 名称"
+            class={`flex-1 ${inputClass}`}
+            style={{ ...inputStyle, flex: 1 }}
+            onChange={({ value }) => s3Bucket.set(value)}
+          />
+          <Input
+            testID="sync-s3-region"
+            value={s3Region()}
+            placeholder="Region (如 auto)"
+            class={`flex-1 ${inputClass}`}
+            style={{ ...inputStyle, flex: 1 }}
+            onChange={({ value }) => s3Region.set(value)}
+          />
+        </View>,
+      )}
+      {formRow(
+        "Access Key",
+        <Input
+          testID="sync-s3-access-key"
+          value={s3AccessKey()}
+          placeholder="Access Key ID"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => s3AccessKey.set(value)}
+        />,
+      )}
+      {formRow(
+        "Secret Key",
+        <Input
+          testID="sync-s3-secret"
+          type="password"
+          value={s3Secret()}
+          placeholder={secretPlaceholder("s3", "Secret Access Key")}
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => s3Secret.set(value)}
+        />,
+        helpText("仅保存在本机系统密钥链。"),
+      )}
+      {formRow(
+        "前缀目录",
+        <Input
+          testID="sync-s3-folder"
+          value={s3Folder()}
+          placeholder="可不填"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => s3Folder.set(value)}
+        />,
+        pathHelp("，按当前系统隔离。"),
+      )}
+    </View>
+  );
+
+  const renderAzureFields = () => (
+    <View style={{ gap: 12 }}>
+      {formRow(
+        "容器地址",
+        <Input
+          testID="sync-azure-url"
+          value={azureUrl()}
+          placeholder="https://<account>.blob.core.windows.net/<container>"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => azureUrl.set(value)}
+        />,
+        helpText("已有的私有 Azure Blob Container URL。"),
+      )}
+      {formRow(
+        "SAS 令牌",
+        <Input
+          testID="sync-azure-secret"
+          type="password"
+          value={azureSecret()}
+          placeholder={secretPlaceholder("azure", "sp=racwd&st=...")}
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => azureSecret.set(value)}
+        />,
+        helpText("授予 Read/Add/Create/Write 权限的 SAS Token，仅存本机系统密钥链。"),
+      )}
+      {formRow(
+        "文件夹",
+        <Input
+          testID="sync-azure-folder"
+          value={azureFolder()}
+          placeholder="可不填"
+          class={inputClass}
+          style={inputStyle}
+          onChange={({ value }) => azureFolder.set(value)}
+        />,
+        pathHelp("，基于 ETag 自动合并。"),
+      )}
+    </View>
+  );
+
+  return (
+    <View
+      testID="sync-page"
+      style={{
+        flex: 1,
+        flexDirection: "column",
+        backgroundColor: "#ffffff",
+      }}
+    >
+      <View
+        testID="sync-header"
+        style={{
+          flexDirection: "row",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 10,
+          paddingHorizontal: 18,
+          paddingTop: 13,
+          paddingBottom: 11,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text
+            testID="sync-status-title"
+            style={{
+              fontSize: 14,
+              fontWeight: "600",
+              color: "#171717",
+              lineHeight: 18,
+              numberOfLines: 1,
+            }}
+          >
+            {title()}
+          </Text>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              minWidth: 0,
+            }}
+          >
+            <View
+              testID="sync-status-dot"
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: statusDotColor(),
+                flexShrink: 0,
+              }}
+            />
+            <Text
+              testID="sync-status-subtitle"
+              style={{
+                fontSize: 11,
+                color: sync().state === "error" ? "#b91c1c" : "#737373",
+                numberOfLines: 1,
+                flex: 1,
+              }}
+            >
+              {statusSubtitle()}
+            </Text>
+          </View>
+        </View>
+        {isEnabled() ? (
+          <Button
+            testID="sync-disable-btn"
+            variant="ghost"
+            size="xs"
+            class="h-7 px-2 text-xs font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 cursor-default"
+            style={{ cursor: "default" }}
+            label="关闭"
+            onPress={handleDisable}
+          />
+        ) : null}
+      </View>
+      <Separator />
+
+      <ScrollArea class="flex-1">
+        <View
+          style={{
+            paddingHorizontal: 18,
+            paddingTop: 14,
+            paddingBottom: 16,
+            gap: 12,
+          }}
+        >
+          {errorMessage() ? (
+            <View
+              testID="sync-error-banner"
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 7,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderRadius: 8,
+                backgroundColor: "#fef2f2",
+                borderWidth: 1,
+                borderColor: "#fecaca",
+              }}
+            >
+              <Text
+                style={{
+                  flex: 1,
+                  fontSize: 11.5,
+                  lineHeight: 16,
+                  color: "#991b1b",
+                }}
+              >
+                {errorMessage()}
+              </Text>
+            </View>
+          ) : null}
+
+          {formRow(
+            "同步到",
+            <View style={{ gap: 4 }}>
+              <View
+                testID="sync-backend-segmented"
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  padding: 2,
+                  gap: 2,
+                  borderRadius: 8,
+                  backgroundColor: "#f0f0f2",
+                  alignSelf: "flex-start",
+                }}
+              >
+                {BACKEND_ORDER.map((backend) => {
+                  const selected = () => selectedBackend() === backend;
+                  return (
+                    <Button
+                      testID={`sync-backend-${backend}`}
+                      variant="ghost"
+                      size="xs"
+                      class={
+                        selected()
+                          ? "h-6 px-2 rounded-md bg-white text-neutral-900 font-medium shadow-sm hover:bg-white cursor-default"
+                          : "h-6 px-2 rounded-md bg-transparent text-neutral-600 hover:bg-white/70 hover:text-neutral-900 cursor-default"
+                      }
+                      style={{ cursor: "default" }}
+                      label={`${BACKEND_META[backend].label}${isCurrentBackend(backend) ? " · 使用中" : ""}`}
+                      onPress={() => selectBackend(backend)}
+                    />
+                  );
+                })}
+              </View>
+              <Text style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}>
+                {isCurrentBackend(selectedBackend())
+                  ? `当前正自动同步到这里（按 ${platformLabel()} 分文件隔离）。`
+                  : `切换到 ${BACKEND_META[selectedBackend()].label} 并保存后，将自动迁移并开启后台同步。`}
+              </Text>
+            </View>,
+          )}
+
+          {selectedBackend() === "github"
+            ? renderGithubFields()
+            : selectedBackend() === "webdav"
+              ? renderWebdavFields()
+              : selectedBackend() === "s3"
+                ? renderS3Fields()
+                : renderAzureFields()}
+        </View>
+      </ScrollArea>
+
+      <Separator />
+      <View
+        testID="sync-footer"
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingHorizontal: 18,
+          paddingVertical: 10,
+          backgroundColor: "#fafafa",
+        }}
+      >
+        <Text
+          style={{
+            flex: 1,
+            fontSize: 11,
+            color: "#737373",
+            numberOfLines: 1,
+          }}
+        >
+          改规则自动推送 · 启动与聚焦静默拉取
+        </Text>
+        <Button
+          testID="sync-save-btn"
+          variant="default"
+          size="xs"
+          class="h-7 px-3 text-xs font-medium rounded-md cursor-default"
+          style={{ cursor: "default" }}
+          label={saveLabel()}
+          onPress={handleSave}
+        />
+      </View>
+    </View>
+  );
+}
