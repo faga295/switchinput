@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::model::{InputSource, derive_short_label};
+
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -687,4 +689,199 @@ mod tests {
         );
         assert_eq!(canonical_windows_app_id("   "), None);
     }
+
+    #[test]
+    fn builds_deduplicated_windows_input_sources_without_duplicate_en() {
+        let dual = build_windows_input_sources(
+            &[0x0804_0804, 0x0409_0409, 0x0804_0804],
+            Some("hkl:08040804:native"),
+        );
+        assert_eq!(dual.len(), 2);
+        assert_eq!(dual[0].id, "hkl:08040804:native");
+        assert_eq!(dual[0].short_label, "中");
+        assert!(dual[0].is_current);
+        assert_eq!(dual[1].id, "hkl:04090409");
+        assert_eq!(dual[1].short_label, "EN");
+        assert!(!dual[1].is_current);
+
+        assert_eq!(
+            resolve_windows_current_input_id(0x0804_0804, Some(false), &[0x0804_0804, 0x0409_0409]),
+            "hkl:04090409"
+        );
+
+        let cjk_only = build_windows_input_sources(&[0x0804_0804], Some("hkl:08040804:alnum"));
+        assert_eq!(cjk_only.len(), 2);
+        assert_eq!(cjk_only[0].id, "hkl:08040804:native");
+        assert_eq!(cjk_only[0].short_label, "中");
+        assert_eq!(cjk_only[1].id, "hkl:08040804:alnum");
+        assert_eq!(cjk_only[1].short_label, "EN");
+        assert!(cjk_only[1].is_current);
+
+        assert_eq!(
+            resolve_windows_current_input_id(0x0804_0804, Some(false), &[0x0804_0804]),
+            "hkl:08040804:alnum"
+        );
+
+        let multi_en = build_windows_input_sources(&[0x0804_0804, 0x0409_0409, 0x0809_0809], None);
+        assert_eq!(
+            multi_en
+                .iter()
+                .map(|s| s.short_label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["中", "US", "UK"]
+        );
+    }
 }
+pub fn is_cjk_lang_id(lang_id: u16) -> bool {
+    matches!(lang_id, 0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x0411 | 0x0412)
+}
+
+pub fn lang_display_name(lang_id: u16) -> String {
+    match lang_id {
+        0x0409 => "English (US)".to_owned(),
+        0x0809 => "English (UK)".to_owned(),
+        0x0804 => "Chinese (Simplified)".to_owned(),
+        0x0404 => "Chinese (Traditional)".to_owned(),
+        0x0C04 => "Chinese (Hong Kong)".to_owned(),
+        0x1004 => "Chinese (Singapore)".to_owned(),
+        0x0411 => "Japanese".to_owned(),
+        0x0412 => "Korean".to_owned(),
+        other => format!("Layout 0x{other:04X}"),
+    }
+}
+
+fn windows_short_label(lang_id: u16, id: &str, name: &str, english_layout_count: usize) -> String {
+    if id.ends_with(":alnum") {
+        return "EN".to_owned();
+    }
+    match lang_id {
+        0x0804 | 0x0404 | 0x0C04 | 0x1004 => "中".to_owned(),
+        0x0411 => "日".to_owned(),
+        0x0412 => "韩".to_owned(),
+        0x0409 => {
+            if english_layout_count > 1 {
+                "US".to_owned()
+            } else {
+                "EN".to_owned()
+            }
+        }
+        0x0809 => {
+            if english_layout_count > 1 {
+                "UK".to_owned()
+            } else {
+                "EN".to_owned()
+            }
+        }
+        _ => derive_short_label(id, name),
+    }
+}
+
+pub fn primary_non_cjk_input_id(hkls: &[u32]) -> Option<String> {
+    let mut first_non_cjk: Option<String> = None;
+    for &raw in hkls {
+        let lang_id = (raw & 0xFFFF) as u16;
+        if is_cjk_lang_id(lang_id) {
+            continue;
+        }
+        let id = format!("hkl:{raw:08X}");
+        if lang_id == 0x0409 {
+            return Some(id);
+        }
+        if first_non_cjk.is_none() {
+            first_non_cjk = Some(id);
+        }
+    }
+    first_non_cjk
+}
+
+pub fn resolve_windows_current_input_id(
+    active_hkl: u32,
+    native_mode: Option<bool>,
+    installed_hkls: &[u32],
+) -> String {
+    let hex = format!("{active_hkl:08X}");
+    let lang_id = (active_hkl & 0xFFFF) as u16;
+    if is_cjk_lang_id(lang_id) {
+        if native_mode.unwrap_or(true) {
+            format!("hkl:{hex}:native")
+        } else if let Some(non_cjk) = primary_non_cjk_input_id(installed_hkls) {
+            non_cjk
+        } else {
+            format!("hkl:{hex}:alnum")
+        }
+    } else {
+        format!("hkl:{hex}")
+    }
+}
+
+pub fn build_windows_input_sources(
+    installed_hkls: &[u32],
+    current_id: Option<&str>,
+) -> Vec<InputSource> {
+    let mut unique_hkls = Vec::new();
+    for &raw in installed_hkls {
+        if raw != 0 && !unique_hkls.contains(&raw) {
+            unique_hkls.push(raw);
+        }
+    }
+
+    let has_non_cjk = unique_hkls
+        .iter()
+        .any(|&raw| !is_cjk_lang_id((raw & 0xFFFF) as u16));
+    let english_layout_count = unique_hkls
+        .iter()
+        .filter(|&&raw| matches!((raw & 0xFFFF) as u16, 0x0409 | 0x0809))
+        .count();
+
+    let mut results = Vec::new();
+    let mut added_cjk_alnum = false;
+    for raw in unique_hkls {
+        let hex = format!("{raw:08X}");
+        let lang_id = (raw & 0xFFFF) as u16;
+        let base_name = lang_display_name(lang_id);
+        if is_cjk_lang_id(lang_id) {
+            let native_id = format!("hkl:{hex}:native");
+            let native_name = if has_non_cjk {
+                base_name.clone()
+            } else {
+                format!("{base_name} · Chinese/IME")
+            };
+            let short_label =
+                windows_short_label(lang_id, &native_id, &native_name, english_layout_count);
+            results.push(InputSource {
+                is_current: current_id == Some(native_id.as_str()),
+                short_label,
+                id: native_id,
+                name: native_name,
+                icon_uri: None,
+            });
+
+            if !has_non_cjk && !added_cjk_alnum {
+                added_cjk_alnum = true;
+                let alnum_id = format!("hkl:{hex}:alnum");
+                let alnum_name = format!("{base_name} · English Mode");
+                let short_label =
+                    windows_short_label(lang_id, &alnum_id, &alnum_name, english_layout_count);
+                results.push(InputSource {
+                    is_current: current_id == Some(alnum_id.as_str()),
+                    short_label,
+                    id: alnum_id,
+                    name: alnum_name,
+                    icon_uri: None,
+                });
+            }
+        } else {
+            let id = format!("hkl:{hex}");
+            let short_label = windows_short_label(lang_id, &id, &base_name, english_layout_count);
+            results.push(InputSource {
+                is_current: current_id == Some(id.as_str()),
+                short_label,
+                id,
+                name: base_name,
+                icon_uri: None,
+            });
+        }
+    }
+    results
+}
+

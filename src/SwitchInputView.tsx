@@ -57,6 +57,9 @@ function badgeGlyph(sourceId: string | null, shortLabel: string | null): string 
   ) {
     return "U.S.";
   }
+  if (label === "中文" || label === "汉语") {
+    return "中";
+  }
   if (label) return label;
   return sourceId ? fallbackShortLabel(sourceId) : "IME";
 }
@@ -271,6 +274,8 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                   : isRecommended()
                     ? "Frequent"
                     : "Unset";
+              const glyph = badgeGlyph(source.id, source.short_label);
+              const isSingleChar = [...glyph].length === 1;
               return (
                 <Button
                   testID={`input-tile-${rowId}-${source.id}`}
@@ -295,10 +300,11 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                     <View
                       testID={`input-badge-${rowId}-${source.id}`}
                       style={{
-                        minWidth: 18,
-                        height: 18,
-                        paddingHorizontal: 4,
-                        borderRadius: 4.5,
+                        width: isSingleChar ? 20 : undefined,
+                        minWidth: 20,
+                        height: 20,
+                        paddingHorizontal: isSingleChar ? 0 : 4,
+                        borderRadius: 5,
                         backgroundColor: iconFill(),
                         alignItems: "center",
                         justifyContent: "center",
@@ -306,13 +312,14 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                     >
                       <Text
                         style={{
-                          fontSize: 11,
+                          fontSize: isSingleChar ? 11 : 10,
+                          lineHeight: isSingleChar ? 13 : 12,
                           fontWeight: "700",
                           color: "#ffffff",
                           numberOfLines: 1,
                         }}
                       >
-                        {badgeGlyph(source.id, source.short_label)}
+                        {glyph}
                       </Text>
                     </View>
                   )}

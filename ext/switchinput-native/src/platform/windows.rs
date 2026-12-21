@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::Ime::{
-    IMC_SETCONVERSIONMODE, IME_CMODE_ALPHANUMERIC, IME_CMODE_NATIVE,
+    IMC_SETCONVERSIONMODE, IMC_SETOPENSTATUS, IME_CMODE_ALPHANUMERIC, IME_CMODE_NATIVE,
     ImmGetDefaultIMEWnd,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,23 +39,25 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DestroyIcon, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumWindows,
-    GetForegroundWindow, GetIconInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, HICON,
-    ICONINFO, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, PostThreadMessageW, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP,
-    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetIconInfo, GetMessageW,
+    GetWindowThreadProcessId, HHOOK, HICON, ICONINFO, IsWindowVisible, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+    PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL,
+    WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::model::{AppEntry, InputSource, KeyEventInfo, PermissionStatus, derive_short_label};
+use crate::model::{AppEntry, InputSource, KeyEventInfo, PermissionStatus};
 use crate::platform::windows_helpers::{
-    bgra_icon_to_rgba, canonical_windows_app_id, encode_rgba_png, extract_squirrel_process_start,
-    fnv1a64, is_excluded_windows_exe, is_excluded_windows_shortcut_name, parse_icon_location,
-    parse_lnk_bytes, windows_path_to_file_uri,
+    bgra_icon_to_rgba, build_windows_input_sources, canonical_windows_app_id, encode_rgba_png,
+    extract_squirrel_process_start, fnv1a64, is_excluded_windows_exe,
+    is_excluded_windows_shortcut_name, parse_icon_location, parse_lnk_bytes,
+    resolve_windows_current_input_id, windows_path_to_file_uri,
 };
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent};
 
 const IMC_GETCONVERSIONMODE: u32 = 0x0001;
+const IMC_GETOPENSTATUS: u32 = 0x0005;
 const MAX_LNK_FILE_BYTES: u64 = 256 * 1024;
 const MAX_START_MENU_DEPTH: usize = 4;
 
@@ -787,23 +789,6 @@ fn clear_pressed_keys() {
     }
 }
 
-fn is_cjk_lang_id(lang_id: u16) -> bool {
-    matches!(lang_id, 0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x0411 | 0x0412)
-}
-
-fn lang_display_name(lang_id: u16) -> String {
-    match lang_id {
-        0x0409 => "English (US)".to_owned(),
-        0x0809 => "English (UK)".to_owned(),
-        0x0804 => "Chinese (Simplified)".to_owned(),
-        0x0404 => "Chinese (Traditional)".to_owned(),
-        0x0C04 => "Chinese (Hong Kong)".to_owned(),
-        0x0411 => "Japanese".to_owned(),
-        0x0412 => "Korean".to_owned(),
-        other => format!("Layout 0x{other:04X}"),
-    }
-}
-
 fn format_hkl_hex(hkl: HKL) -> String {
     format!("{:08X}", hkl as usize as u32)
 }
@@ -839,30 +824,70 @@ fn installed_hkls() -> Vec<HKL> {
     hkls
 }
 
-fn query_ime_native_mode(hwnd: HWND) -> Option<bool> {
-    if hwnd.is_null() {
+fn focused_hwnd_for_thread(tid: u32) -> Option<HWND> {
+    if tid == 0 {
         return None;
     }
-    let ime_wnd = unsafe { ImmGetDefaultIMEWnd(hwnd) };
-    if ime_wnd.is_null() {
-        return None;
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..GUITHREADINFO::default()
+    };
+    let ok = unsafe { GetGUIThreadInfo(tid, &mut info) };
+    if ok != 0 && !info.hwndFocus.is_null() {
+        Some(info.hwndFocus)
+    } else {
+        None
     }
-    let mut mode: usize = 0;
+}
+
+fn ime_windows_for_foreground(hwnd: HWND, tid: u32) -> Vec<HWND> {
+    let mut targets = Vec::new();
+    if let Some(focus_hwnd) = focused_hwnd_for_thread(tid) {
+        let focus_ime = unsafe { ImmGetDefaultIMEWnd(focus_hwnd) };
+        if !focus_ime.is_null() {
+            targets.push(focus_ime);
+        }
+    }
+    if !hwnd.is_null() {
+        let top_ime = unsafe { ImmGetDefaultIMEWnd(hwnd) };
+        if !top_ime.is_null() && !targets.contains(&top_ime) {
+            targets.push(top_ime);
+        }
+    }
+    targets
+}
+
+fn send_ime_control(ime_wnd: HWND, cmd: u32, value: isize) -> Option<usize> {
+    let mut result: usize = 0;
     let ok = unsafe {
         SendMessageTimeoutW(
             ime_wnd,
             WM_IME_CONTROL,
-            IMC_GETCONVERSIONMODE as WPARAM,
-            0,
+            cmd as WPARAM,
+            value,
             SMTO_ABORTIFHUNG,
             150,
-            &mut mode,
+            &mut result,
         )
     };
-    if ok == 0 {
+    (ok != 0).then_some(result)
+}
+
+fn query_ime_native_mode(hwnd: HWND, tid: u32) -> Option<bool> {
+    if hwnd.is_null() {
         return None;
     }
-    Some((mode as u32 & IME_CMODE_NATIVE) != 0)
+    for ime_wnd in ime_windows_for_foreground(hwnd, tid) {
+        if let Some(open_status) = send_ime_control(ime_wnd, IMC_GETOPENSTATUS, 0)
+            && open_status == 0
+        {
+            return Some(false);
+        }
+        if let Some(mode) = send_ime_control(ime_wnd, IMC_GETCONVERSIONMODE, 0) {
+            return Some((mode as u32 & IME_CMODE_NATIVE) != 0);
+        }
+    }
+    None
 }
 
 fn app_entry_from_pid(pid: u32, with_icon: bool) -> Option<AppEntry> {
@@ -1034,45 +1059,11 @@ impl WindowsBackend {
 impl PlatformBackend for WindowsBackend {
     fn list_input_sources(&self) -> Vec<InputSource> {
         let current_id = self.current_input_source_id();
-        let hkls = installed_hkls();
-
-        let mut results = Vec::new();
-        for hkl in hkls {
-            let hex = format_hkl_hex(hkl);
-            let lang_id = (hkl as usize & 0xFFFF) as u16;
-            let base_name = lang_display_name(lang_id);
-            if is_cjk_lang_id(lang_id) {
-                let native_id = format!("hkl:{hex}:native");
-                let native_name = format!("{base_name} · Chinese/IME");
-                results.push(InputSource {
-                    is_current: current_id.as_deref() == Some(native_id.as_str()),
-                    short_label: derive_short_label(&native_id, &native_name),
-                    id: native_id,
-                    name: native_name,
-                    icon_uri: None,
-                });
-
-                let alnum_id = format!("hkl:{hex}:alnum");
-                let alnum_name = format!("{base_name} · English Mode");
-                results.push(InputSource {
-                    is_current: current_id.as_deref() == Some(alnum_id.as_str()),
-                    short_label: derive_short_label(&alnum_id, &alnum_name),
-                    id: alnum_id,
-                    name: alnum_name,
-                    icon_uri: None,
-                });
-            } else {
-                let id = format!("hkl:{hex}");
-                results.push(InputSource {
-                    is_current: current_id.as_deref() == Some(id.as_str()),
-                    short_label: derive_short_label(&id, &base_name),
-                    id,
-                    name: base_name,
-                    icon_uri: None,
-                });
-            }
-        }
-        results
+        let raw_hkls: Vec<u32> = installed_hkls()
+            .into_iter()
+            .map(|hkl| hkl as usize as u32)
+            .collect();
+        build_windows_input_sources(&raw_hkls, current_id.as_deref())
     }
 
     fn current_input_source_id(&self) -> Option<String> {
@@ -1086,18 +1077,16 @@ impl PlatformBackend for WindowsBackend {
         if hkl.is_null() {
             return None;
         }
-        let hex = format_hkl_hex(hkl);
-        let lang_id = (hkl as usize & 0xFFFF) as u16;
-        if is_cjk_lang_id(lang_id) {
-            let native = query_ime_native_mode(hwnd).unwrap_or(true);
-            Some(if native {
-                format!("hkl:{hex}:native")
-            } else {
-                format!("hkl:{hex}:alnum")
-            })
-        } else {
-            Some(format!("hkl:{hex}"))
-        }
+        let raw_hkls: Vec<u32> = installed_hkls()
+            .into_iter()
+            .map(|candidate| candidate as usize as u32)
+            .collect();
+        let native = query_ime_native_mode(hwnd, tid);
+        Some(resolve_windows_current_input_id(
+            hkl as usize as u32,
+            native,
+            &raw_hkls,
+        ))
     }
 
     fn select_input_source(&self, input_id: &str) -> Result<(), String> {
@@ -1124,35 +1113,51 @@ impl PlatformBackend for WindowsBackend {
                     "Failed to post WM_INPUTLANGCHANGEREQUEST for {input_id}"
                 ));
             }
+            for _ in 0..20 {
+                if unsafe { GetKeyboardLayout(tid) } == hkl {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if unsafe { GetKeyboardLayout(tid) } != hkl {
+                return Err(format!(
+                    "Windows keyboard layout did not switch to {input_id}"
+                ));
+            }
         }
         if let Some(native) = native_mode {
-            if layout_changed {
-                for _ in 0..8 {
-                    if unsafe { GetKeyboardLayout(tid) } == hkl {
-                        break;
+            let target_mode = if native {
+                IME_CMODE_NATIVE as isize
+            } else {
+                IME_CMODE_ALPHANUMERIC as isize
+            };
+            for attempt in 0..8 {
+                let ime_wnds = ime_windows_for_foreground(hwnd, tid);
+                if ime_wnds.is_empty() {
+                    break;
+                }
+                for ime_wnd in ime_wnds {
+                    if native {
+                        let _ = send_ime_control(ime_wnd, IMC_SETOPENSTATUS, 1);
+                        let _ = send_ime_control(ime_wnd, IMC_SETCONVERSIONMODE, target_mode);
+                    } else {
+                        let _ = send_ime_control(ime_wnd, IMC_SETCONVERSIONMODE, target_mode);
+                        if attempt >= 4 {
+                            let _ = send_ime_control(ime_wnd, IMC_SETOPENSTATUS, 0);
+                        }
                     }
-                    thread::sleep(Duration::from_millis(10));
                 }
+                if query_ime_native_mode(hwnd, tid) == Some(native) {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(25));
             }
-            let ime_wnd = unsafe { ImmGetDefaultIMEWnd(hwnd) };
-            if !ime_wnd.is_null() {
-                let target_mode = if native {
-                    IME_CMODE_NATIVE as isize
-                } else {
-                    IME_CMODE_ALPHANUMERIC as isize
-                };
-                let mut unused: usize = 0;
-                unsafe {
-                    SendMessageTimeoutW(
-                        ime_wnd,
-                        WM_IME_CONTROL,
-                        IMC_SETCONVERSIONMODE as WPARAM,
-                        target_mode,
-                        SMTO_ABORTIFHUNG,
-                        150,
-                        &mut unused,
-                    );
-                }
+            if let Some(actual_native) = query_ime_native_mode(hwnd, tid)
+                && actual_native != native
+            {
+                return Err(format!(
+                    "Windows IME conversion mode did not switch to {input_id}"
+                ));
             }
         }
         Ok(())

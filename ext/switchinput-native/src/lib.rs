@@ -390,12 +390,20 @@ impl BridgeInner {
                 if let Some(input_id) = target_input {
                     match backend_ref.select_input_source(&input_id) {
                         Ok(()) => {
+                            let actual = backend_ref
+                                .current_input_source_id()
+                                .or(Some(input_id));
                             if let Ok(mut engine) = engine_ref.lock() {
-                                engine.set_current_input_id(Some(input_id));
+                                engine.set_current_input_id(actual);
+                                engine.set_last_error(None);
                             }
                         }
                         Err(err) => {
+                            let actual = backend_ref.current_input_source_id();
                             if let Ok(mut engine) = engine_ref.lock() {
+                                if actual.is_some() {
+                                    engine.set_current_input_id(actual);
+                                }
                                 engine.set_last_error(Some(err));
                             }
                         }
