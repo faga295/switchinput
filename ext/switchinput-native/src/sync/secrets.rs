@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
-use std::process::Command;
+use std::io::Write;
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use crate::model::{SyncBackendKind, SyncSecretsPresence};
@@ -115,32 +117,101 @@ impl SecretStore for OsSecretStore {
 const MAC_SERVICE: &str = "com.switchinput.sync";
 
 #[cfg(target_os = "macos")]
+fn validate_macos_account_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key
+            .chars()
+            .any(|ch| matches!(ch, '"' | '\\' | '\r' | '\n' | '\0'))
+    {
+        return Err("Invalid macOS Keychain account key".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let text = std::str::from_utf8(pair).ok()?;
+        let byte = u8::from_str_radix(text, 16).ok()?;
+        bytes.push(byte);
+    }
+    Some(bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_security_password_output(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        let Some(rest) = line.strip_prefix("password: ") else {
+            continue;
+        };
+        if let Some(hex_rest) = rest.strip_prefix("0x") {
+            let hex = hex_rest.split_whitespace().next()?;
+            let bytes = decode_hex(hex)?;
+            let decoded = String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+            return (!decoded.is_empty()).then_some(decoded);
+        }
+        if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+            let value = &rest[1..rest.len() - 1];
+            return (!value.is_empty()).then(|| value.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn get_os_secret(key: &str) -> Result<Option<String>, String> {
+    validate_macos_account_key(key)?;
     let output = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", MAC_SERVICE, "-a", key, "-w"])
+        .args(["find-generic-password", "-s", MAC_SERVICE, "-a", key, "-g"])
         .output()
         .map_err(|err| format!("Failed to query macOS Keychain: {err}"))?;
     if !output.status.success() {
         return Ok(None);
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim_end().to_owned();
-    Ok((!value.is_empty()).then_some(value))
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_macos_security_password_output(&stderr))
 }
 
 #[cfg(target_os = "macos")]
 fn set_os_secret(key: &str, value: &str) -> Result<(), String> {
-    let output = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            MAC_SERVICE,
-            "-a",
-            key,
-            "-w",
-            value,
-        ])
-        .output()
+    validate_macos_account_key(key)?;
+    let command_line = if value.is_empty() {
+        format!("add-generic-password -U -s \"{MAC_SERVICE}\" -a \"{key}\" -w \"\"\n")
+    } else {
+        format!(
+            "add-generic-password -U -s \"{MAC_SERVICE}\" -a \"{key}\" -X {}\n",
+            encode_hex(value.as_bytes())
+        )
+    };
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("Failed to save macOS Keychain secret: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(command_line.as_bytes())
+            .map_err(|err| format!("Failed to send macOS Keychain secret: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
         .map_err(|err| format!("Failed to save macOS Keychain secret: {err}"))?;
     if output.status.success() {
         Ok(())
@@ -351,5 +422,103 @@ mod tests {
         assert!(!presence.webdav);
         store.delete(SECRET_KEY_GITHUB).unwrap();
         assert_eq!(store.get(SECRET_KEY_GITHUB).unwrap(), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_security_password_output_parses_plain_hex_and_utf8() {
+        assert_eq!(
+            parse_macos_security_password_output("keychain: \"login\"\npassword: \"simple-token\""),
+            Some("simple-token".to_owned())
+        );
+        assert_eq!(
+            parse_macos_security_password_output(
+                "password: \"0123456789abcdef0123456789abcdef\""
+            ),
+            Some("0123456789abcdef0123456789abcdef".to_owned())
+        );
+        assert_eq!(
+            parse_macos_security_password_output("password: \"abc\"def\"ghi\""),
+            Some("abc\"def\"ghi".to_owned())
+        );
+        assert_eq!(
+            parse_macos_security_password_output(
+                "password: 0xE5AF86E7A0812D313233  \"\\345\\257\\206\\347\\240\\201-123\""
+            ),
+            Some("密码-123".to_owned())
+        );
+        assert_eq!(parse_macos_security_password_output("password: \"\""), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_os_secret_roundtrip_does_not_expose_secret_in_argv() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        struct CleanupGuard(String);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = delete_os_secret(&self.0);
+            }
+        }
+
+        let account = format!("switchinput_test_c4_{}", std::process::id());
+        let _guard = CleanupGuard(account.clone());
+        let store = OsSecretStore::new();
+        let probe_secret = "SWITCHINPUT_TEST_SECRET_ARGV_GUARD_9f8e7d6c";
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let leaked = Arc::new(Mutex::new(None::<String>));
+        let stop_watch = Arc::clone(&stop);
+        let leaked_watch = Arc::clone(&leaked);
+        let account_watch = account.clone();
+        let watcher = thread::spawn(move || {
+            while !stop_watch.load(Ordering::Relaxed) {
+                if let Ok(output) = Command::new("/bin/ps")
+                    .args(["-axo", "pid,command"])
+                    .output()
+                {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    for line in stdout.lines() {
+                        if line.contains("/usr/bin/security")
+                            && (line.contains(probe_secret) || line.contains(&account_watch))
+                        {
+                            if let Ok(mut slot) = leaked_watch.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(line.trim().to_owned());
+                            }
+                            stop_watch.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        for _ in 0..8 {
+            store
+                .set(&account, probe_secret)
+                .expect("save macOS secret via stdin");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = watcher.join();
+        assert_eq!(
+            leaked.lock().unwrap().clone(),
+            None,
+            "secret or account must not appear in security process argv"
+        );
+        assert_eq!(store.get(&account).unwrap().as_deref(), Some(probe_secret));
+
+        for sample in [
+            "0123456789abcdef0123456789abcdef",
+            "ghp_AbC!@# ?=&/+\"'\\",
+            "密码-测试-123",
+        ] {
+            store.set(&account, sample).expect("save sample secret");
+            assert_eq!(store.get(&account).unwrap().as_deref(), Some(sample));
+        }
     }
 }

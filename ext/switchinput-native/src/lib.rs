@@ -448,16 +448,11 @@ impl BridgeInner {
     }
 
     fn save_sync_config(&self, request: SaveSyncConfigRequest) {
-        if let Some(secret) = request
+        let new_secret = request
             .secret
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            && let Err(err) = self.sync.set_secret(request.backend, secret)
-        {
-            self.sync.set_error(Some(err));
-            return;
-        }
+            .filter(|value| !value.is_empty());
 
         let previous_settings = self
             .engine
@@ -479,21 +474,25 @@ impl BridgeInner {
         }
         candidate.active_backend = Some(request.backend);
 
-        match self.sync.validate_settings(&candidate) {
+        match self
+            .sync
+            .validate_settings_with_secret(&candidate, new_secret)
+        {
             Ok(()) => {
+                if let Some(secret) = new_secret
+                    && let Err(err) = self.sync.set_secret(request.backend, secret)
+                {
+                    self.sync.set_error(Some(err));
+                    return;
+                }
                 if let Ok(mut engine) = self.engine.lock() {
                     engine.update_sync_settings(candidate);
+                    self.sync.invalidate_inflight();
                 }
                 self.persist_config();
                 self.sync.reconfigure();
             }
             Err(message) => {
-                let mut saved = candidate;
-                saved.active_backend = previous_settings.active_backend;
-                if let Ok(mut engine) = self.engine.lock() {
-                    engine.update_sync_settings(saved);
-                }
-                self.persist_config();
                 self.sync.set_error(Some(message));
             }
         }
@@ -794,6 +793,7 @@ impl SwitchInputBridge {
             let mut settings = engine.sync_settings();
             settings.active_backend = None;
             engine.update_sync_settings(settings);
+            self.inner.sync.invalidate_inflight();
         }
         self.inner.persist_config();
         self.inner.sync.disable();
@@ -1314,7 +1314,8 @@ mod tests {
                 .unwrap_or_default()
                 .contains("owner/repo")
         );
-        assert!(failed.sync.secrets_present.github);
+        assert!(!failed.sync.secrets_present.github);
+        assert!(failed.sync.settings.github.repo.is_empty());
 
         let github = serde_json::json!({
             "backend": "github",
@@ -1367,7 +1368,7 @@ mod tests {
             rejected.sync.active_backend,
             Some(SyncBackendKind::Github)
         );
-        assert_eq!(rejected.sync.settings.s3.bucket, "bucket");
+        assert!(rejected.sync.settings.s3.bucket.is_empty());
         assert!(!rejected.sync.secrets_present.s3);
         assert!(
             rejected
@@ -1420,5 +1421,172 @@ mod tests {
         assert_eq!(disabled.sync.last_synced_ms, None);
         assert_eq!(disabled.sync.settings.s3.bucket, "bucket");
         assert!(disabled.sync.secrets_present.s3);
+    }
+
+    fn make_isolated_sync_bridge(path: std::path::PathBuf) -> (BridgeInner, Arc<MemorySecretStore>) {
+        let _ = std::fs::remove_file(&path);
+        let storage = ConfigStorage::new(path);
+        let backend: Arc<dyn PlatformBackend> = Arc::new(DemoBackend::new());
+        let self_id = backend.self_app_id();
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            self_id,
+        )));
+        let platform = backend.permission_status().platform;
+        let secrets = Arc::new(MemorySecretStore::new());
+        let secrets_dyn: Arc<dyn SecretStore> = secrets.clone();
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            Some(storage.clone()),
+            platform,
+            secrets_dyn,
+            true,
+        );
+        let bridge = BridgeInner {
+            engine,
+            backend,
+            storage: Some(storage),
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        };
+        (bridge, secrets)
+    }
+
+    #[test]
+    fn save_sync_config_rejects_invalid_updates_without_clobbering_secret_or_active_settings() {
+        use crate::model::{AzureBlobConfig, GitHubConfig, SyncBackendKind};
+        use crate::sync::{SecretStore, backend_secret_key};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("switchinput-c2-test-{unique}.json"));
+        let (bridge, secrets) = make_isolated_sync_bridge(path.clone());
+
+        bridge.save_sync_config(SaveSyncConfigRequest {
+            backend: SyncBackendKind::Github,
+            webdav: None,
+            s3: None,
+            github: Some(GitHubConfig {
+                repo: "octo/rules".to_owned(),
+                branch: "main".to_owned(),
+                folder: String::new(),
+            }),
+            azure: None,
+            secret: Some("ghp_good_secret".to_owned()),
+        });
+        bridge.save_sync_config(SaveSyncConfigRequest {
+            backend: SyncBackendKind::Github,
+            webdav: None,
+            s3: None,
+            github: Some(GitHubConfig {
+                repo: "broken".to_owned(),
+                branch: "main".to_owned(),
+                folder: String::new(),
+            }),
+            azure: None,
+            secret: Some("ghp_clobbered_secret".to_owned()),
+        });
+
+        let gh_settings = bridge.engine.lock().unwrap().sync_settings();
+        assert_eq!(gh_settings.active_backend, Some(SyncBackendKind::Github));
+        assert_eq!(gh_settings.github.repo, "octo/rules");
+        assert_eq!(
+            secrets
+                .get(backend_secret_key(SyncBackendKind::Github))
+                .unwrap()
+                .as_deref(),
+            Some("ghp_good_secret")
+        );
+        let disk = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(!disk.contains("\"broken\""));
+
+        bridge.save_sync_config(SaveSyncConfigRequest {
+            backend: SyncBackendKind::Azure,
+            webdav: None,
+            s3: None,
+            github: None,
+            azure: Some(AzureBlobConfig {
+                container_url: "https://acct.blob.core.windows.net/c".to_owned(),
+                folder: String::new(),
+            }),
+            secret: Some("sv=2024&sig=valid".to_owned()),
+        });
+        bridge.save_sync_config(SaveSyncConfigRequest {
+            backend: SyncBackendKind::Azure,
+            webdav: None,
+            s3: None,
+            github: None,
+            azure: Some(AzureBlobConfig {
+                container_url: "https://acct.blob.core.windows.net/c".to_owned(),
+                folder: String::new(),
+            }),
+            secret: Some("?".to_owned()),
+        });
+        assert_eq!(
+            secrets
+                .get(backend_secret_key(SyncBackendKind::Azure))
+                .unwrap()
+                .as_deref(),
+            Some("sv=2024&sig=valid")
+        );
+
+        bridge.save_sync_config(SaveSyncConfigRequest {
+            backend: SyncBackendKind::Azure,
+            webdav: None,
+            s3: None,
+            github: None,
+            azure: Some(AzureBlobConfig {
+                container_url: "https://acct.blob.core.windows.net/c".to_owned(),
+                folder: "team".to_owned(),
+            }),
+            secret: None,
+        });
+        let (state, _, err, presence) = bridge.sync.runtime_status();
+        assert_eq!(state, crate::model::SyncRuntimeState::Synced);
+        assert_eq!(err, None);
+        assert!(presence.azure);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_sync_config_rejects_azure_url_with_sas_query_without_persisting_secret() {
+        use crate::engine::target_summary;
+        use crate::model::{AzureBlobConfig, SyncBackendKind, SyncRuntimeState};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("switchinput-c7-test-{unique}.json"));
+        let (bridge, _secrets) = make_isolated_sync_bridge(path.clone());
+
+        bridge.save_sync_config(SaveSyncConfigRequest {
+            backend: SyncBackendKind::Azure,
+            webdav: None,
+            s3: None,
+            github: None,
+            azure: Some(AzureBlobConfig {
+                container_url: "https://acct.blob.core.windows.net/container?sv=2024&sig=TOPSECRET_SAS"
+                    .to_owned(),
+                folder: String::new(),
+            }),
+            secret: Some("sv=2024&sig=TOPSECRET_SAS".to_owned()),
+        });
+
+        let settings = bridge.engine.lock().unwrap().sync_settings();
+        let (state, _, err, presence) = bridge.sync.runtime_status();
+        assert_eq!(state, SyncRuntimeState::Error);
+        assert_eq!(settings.active_backend, None);
+        assert!(!presence.azure);
+        assert!(err.as_deref().unwrap_or_default().contains("SAS"));
+        assert_eq!(target_summary(&settings), None);
+        let persisted = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(!persisted.contains("TOPSECRET_SAS"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

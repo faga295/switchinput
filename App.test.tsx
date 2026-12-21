@@ -534,3 +534,21 @@ test("returns to the app list with the back button and with the sync trigger", a
   expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
   expect(app.shows("id:apply-recommended-btn")).toBe(true);
 });
+
+test("rejects Azure container URL containing a SAS query string without enabling sync", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.press("id:sync-backend-azure");
+  await app.type(
+    "id:sync-azure-url",
+    "https://acct.blob.core.windows.net/container?sv=2024&sig=TOPSECRET",
+  );
+  await app.type("id:sync-azure-secret", "sv=2024&sig=TOPSECRET");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(app.texts().some((text) => text.includes("容器地址不要包含"))).toBe(true);
+  expect(app.shows("id:sync-disable-btn")).toBe(false);
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+});

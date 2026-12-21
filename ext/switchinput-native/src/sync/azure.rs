@@ -1,7 +1,7 @@
 use crate::model::AzureBlobConfig;
 use crate::sync::backend::{
-    RemoteFetch, SyncBackend, SyncError, encode_path, http_request, remote_relative_path,
-    status_error,
+    PutCondition, RemoteFetch, SyncBackend, SyncError, encode_path, http_request,
+    normalize_http_base_url, remote_relative_path, status_error,
 };
 
 pub struct AzureBlobBackend {
@@ -17,20 +17,24 @@ impl AzureBlobBackend {
         platform: &str,
         sas_token: &str,
     ) -> Result<Self, SyncError> {
-        let url = config.container_url.trim().trim_end_matches('/');
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(SyncError::InvalidConfig(
-                "Azure Blob container URL must start with http:// or https://".to_owned(),
-            ));
-        }
+        let container_url = normalize_http_base_url(
+            &config.container_url,
+            "Azure Blob container URL",
+            "Azure Blob container URL must not include a query string or SAS token; enter the SAS token in the SAS token field",
+        )?;
         let token = sas_token.trim().trim_start_matches('?');
         if token.is_empty() {
             return Err(SyncError::InvalidConfig(
                 "Azure SAS token is required".to_owned(),
             ));
         }
+        if token.chars().any(char::is_whitespace) {
+            return Err(SyncError::InvalidConfig(
+                "Azure SAS token must not contain whitespace".to_owned(),
+            ));
+        }
         Ok(Self {
-            container_url: url.to_owned(),
+            container_url,
             sas_token: token.to_owned(),
             folder: config.folder.trim().to_owned(),
             platform: platform.to_owned(),
@@ -97,12 +101,36 @@ mod tests {
                 version: Some("\"az-2\"".into()),
             }
         );
-        backend.put(b"{}", Some("\"az-2\"")).expect("update blob");
+        backend
+            .put(b"{}", PutCondition::IfVersion("\"az-2\""))
+            .expect("update blob");
         assert!(matches!(
-            backend.put(b"{}", None),
+            backend.put(b"{}", PutCondition::CreateOnly),
             Err(SyncError::Conflict(_))
         ));
         assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn rejects_container_url_with_query_or_fragment() {
+        let with_query = AzureBlobConfig {
+            container_url: "https://acct.blob.core.windows.net/container?sv=2024&sig=TOPSECRET"
+                .to_owned(),
+            folder: String::new(),
+        };
+        assert!(matches!(
+            AzureBlobBackend::new(&with_query, "macos", "sv=2024&sig=TOPSECRET"),
+            Err(SyncError::InvalidConfig(_))
+        ));
+
+        let with_fragment = AzureBlobConfig {
+            container_url: "https://acct.blob.core.windows.net/container#frag".to_owned(),
+            folder: String::new(),
+        };
+        assert!(matches!(
+            AzureBlobBackend::new(&with_fragment, "macos", "sv=2024&sig=TOPSECRET"),
+            Err(SyncError::InvalidConfig(_))
+        ));
     }
 }
 
@@ -128,15 +156,17 @@ impl SyncBackend for AzureBlobBackend {
         }
     }
 
-    fn put(&self, body: &[u8], expected_version: Option<&str>) -> Result<(), SyncError> {
+    fn put(&self, body: &[u8], condition: PutCondition<'_>) -> Result<(), SyncError> {
         let mut headers = vec![
             ("x-ms-blob-type", "BlockBlob".to_owned()),
             ("Content-Type", "application/json".to_owned()),
         ];
-        if let Some(version) = expected_version {
-            headers.push(("If-Match", version.to_owned()));
-        } else {
-            headers.push(("If-None-Match", "*".to_owned()));
+        match condition {
+            PutCondition::CreateOnly => headers.push(("If-None-Match", "*".to_owned())),
+            PutCondition::IfVersion(version) => {
+                headers.push(("If-Match", version.to_owned()));
+            }
+            PutCondition::OverwriteExisting => {}
         }
         let response = http_request("PUT", &self.file_url(), &headers, Some(body))?;
         if (200..300).contains(&response.status) {

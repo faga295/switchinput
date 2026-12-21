@@ -5,6 +5,7 @@ mod s3;
 mod secrets;
 mod webdav;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -16,7 +17,7 @@ use crate::model::{
 };
 use crate::storage::ConfigStorage;
 
-pub use backend::{RemoteFetch, SyncBackend, SyncError};
+pub use backend::{PutCondition, RemoteFetch, SyncBackend, SyncError};
 pub use secrets::{MemorySecretStore, OsSecretStore, SecretStore, backend_secret_key};
 
 use azure::AzureBlobBackend;
@@ -46,6 +47,110 @@ struct SyncRuntime {
 struct SharedSync {
     runtime: Mutex<SyncRuntime>,
     etag: Mutex<Option<String>>,
+    generation: AtomicU64,
+    dirty_seq: AtomicU64,
+    synced_seq: AtomicU64,
+}
+
+impl SharedSync {
+    fn new(secrets_present: SyncSecretsPresence) -> Self {
+        Self {
+            runtime: Mutex::new(SyncRuntime {
+                state: SyncRuntimeState::Idle,
+                last_synced_ms: None,
+                last_error: None,
+                secrets_present,
+            }),
+            etag: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            dirty_seq: AtomicU64::new(0),
+            synced_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn advance_generation(&self) -> u64 {
+        let next = self
+            .generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        if let Ok(mut guard) = self.etag.lock() {
+            *guard = None;
+        }
+        next
+    }
+
+    fn mark_local_dirty(&self) -> u64 {
+        self.dirty_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn ensure_dirty_for_push(&self) -> u64 {
+        loop {
+            let dirty = self.dirty_seq.load(Ordering::SeqCst);
+            let synced = self.synced_seq.load(Ordering::SeqCst);
+            if dirty > synced {
+                return dirty;
+            }
+            let target = synced.saturating_add(1);
+            if self
+                .dirty_seq
+                .compare_exchange(dirty, target, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return target;
+            }
+        }
+    }
+
+    fn has_pending_push(&self) -> bool {
+        self.dirty_seq.load(Ordering::SeqCst) > self.synced_seq.load(Ordering::SeqCst)
+    }
+
+    fn mark_synced_through(&self, seq: u64) {
+        self.synced_seq.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    fn clear_pending_push(&self) {
+        let dirty = self.dirty_seq.load(Ordering::SeqCst);
+        self.synced_seq.fetch_max(dirty, Ordering::SeqCst);
+    }
+}
+
+struct CycleGuard<'a> {
+    shared: &'a SharedSync,
+    expected_generation: u64,
+    expected_settings: &'a SyncSettings,
+}
+
+impl<'a> CycleGuard<'a> {
+    fn is_generation_current(&self) -> bool {
+        self.shared.generation() == self.expected_generation
+    }
+
+    fn is_current_with_engine(&self, engine: &SwitchEngine) -> bool {
+        self.is_generation_current() && engine.sync_settings() == *self.expected_settings
+    }
+
+    fn is_current(&self, engine: &Arc<Mutex<SwitchEngine>>) -> bool {
+        if !self.is_generation_current() {
+            return false;
+        }
+        engine
+            .lock()
+            .map(|guard| guard.sync_settings() == *self.expected_settings)
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncOutcome {
+    Completed { local_changed: bool, wrote: bool },
+    Aborted,
 }
 
 fn now_ms() -> u64 {
@@ -67,42 +172,48 @@ fn build_backend(
         .get(backend_secret_key(kind))
         .map_err(SyncError::Network)?
         .unwrap_or_default();
+    build_backend_with_secret(settings, platform, &secret)
+}
+
+fn build_backend_with_secret(
+    settings: &SyncSettings,
+    platform: &str,
+    secret: &str,
+) -> Result<Arc<dyn SyncBackend>, SyncError> {
+    let kind = settings.active_backend.ok_or_else(|| {
+        SyncError::InvalidConfig("No sync backend is enabled".to_owned())
+    })?;
     let backend: Arc<dyn SyncBackend> = match kind {
         SyncBackendKind::Github => Arc::new(GitHubBackend::new(
             &settings.github,
             platform,
-            &secret,
+            secret,
         )?),
         SyncBackendKind::Webdav => Arc::new(WebDavBackend::new(
             &settings.webdav,
             platform,
-            &secret,
+            secret,
         )?),
         SyncBackendKind::S3 => {
-            Arc::new(S3Backend::new(&settings.s3, platform, &secret)?)
+            Arc::new(S3Backend::new(&settings.s3, platform, secret)?)
         }
         SyncBackendKind::Azure => Arc::new(AzureBlobBackend::new(
             &settings.azure,
             platform,
-            &secret,
+            secret,
         )?),
     };
     Ok(backend)
 }
 
-fn persist_engine_config(
-    engine: &Arc<Mutex<SwitchEngine>>,
-    storage: &Option<ConfigStorage>,
-) -> Result<(), SyncError> {
-    let Some(storage) = storage else {
-        return Ok(());
-    };
-    let config = engine
-        .lock()
-        .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?
-        .config()
-        .clone();
-    storage.save(&config).map_err(SyncError::Network)
+fn cycle_still_current(guard: Option<&CycleGuard<'_>>, engine: &Arc<Mutex<SwitchEngine>>) -> bool {
+    guard.map(|guard| guard.is_current(engine)).unwrap_or(true)
+}
+
+fn cycle_still_current_locked(guard: Option<&CycleGuard<'_>>, engine: &SwitchEngine) -> bool {
+    guard
+        .map(|guard| guard.is_current_with_engine(engine))
+        .unwrap_or(true)
 }
 
 fn sync_once_with_backend(
@@ -112,9 +223,13 @@ fn sync_once_with_backend(
     backend: &Arc<dyn SyncBackend>,
     etag: &Mutex<Option<String>>,
     push_local: bool,
-) -> Result<(bool, bool), SyncError> {
+    guard: Option<&CycleGuard<'_>>,
+) -> Result<SyncOutcome, SyncError> {
     let mut last_conflict: Option<String> = None;
     for _attempt in 0..MAX_SYNC_ATTEMPTS {
+        if !cycle_still_current(guard, engine) {
+            return Ok(SyncOutcome::Aborted);
+        }
         let current_etag = etag
             .lock()
             .ok()
@@ -122,6 +237,9 @@ fn sync_once_with_backend(
         let fetched = match backend.fetch(current_etag.as_deref()) {
             Ok(result) => result,
             Err(SyncError::Conflict(message)) => {
+                if !cycle_still_current(guard, engine) {
+                    return Ok(SyncOutcome::Aborted);
+                }
                 if let Ok(mut guard) = etag.lock() {
                     *guard = None;
                 }
@@ -130,29 +248,56 @@ fn sync_once_with_backend(
             }
             Err(err) => return Err(err),
         };
+        if !cycle_still_current(guard, engine) {
+            return Ok(SyncOutcome::Aborted);
+        }
 
         match fetched {
             RemoteFetch::NotModified => {
                 if !push_local {
-                    return Ok((false, false));
+                    return Ok(SyncOutcome::Completed {
+                        local_changed: false,
+                        wrote: false,
+                    });
                 }
-                let document = engine
-                    .lock()
-                    .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?
-                    .export_sync_document(platform);
+                let document = {
+                    let locked = engine
+                        .lock()
+                        .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?;
+                    if !cycle_still_current_locked(guard, &locked) {
+                        return Ok(SyncOutcome::Aborted);
+                    }
+                    locked.export_sync_document(platform)
+                };
                 let bytes = serde_json::to_vec_pretty(&document).map_err(|err| {
                     SyncError::Network(format!("Failed to serialize sync document: {err}"))
                 })?;
-                match backend.put(&bytes, current_etag.as_deref()) {
+                if !cycle_still_current(guard, engine) {
+                    return Ok(SyncOutcome::Aborted);
+                }
+                let condition = match current_etag.as_deref() {
+                    Some(version) => PutCondition::IfVersion(version),
+                    None => PutCondition::OverwriteExisting,
+                };
+                match backend.put(&bytes, condition) {
                     Ok(()) => {
-                        if let Ok(mut guard) = etag.lock() {
-                            *guard = None;
+                        if !cycle_still_current(guard, engine) {
+                            return Ok(SyncOutcome::Aborted);
                         }
-                        return Ok((false, true));
+                        if let Ok(mut etag_guard) = etag.lock() {
+                            *etag_guard = None;
+                        }
+                        return Ok(SyncOutcome::Completed {
+                            local_changed: false,
+                            wrote: true,
+                        });
                     }
                     Err(SyncError::Conflict(message)) => {
-                        if let Ok(mut guard) = etag.lock() {
-                            *guard = None;
+                        if !cycle_still_current(guard, engine) {
+                            return Ok(SyncOutcome::Aborted);
+                        }
+                        if let Ok(mut etag_guard) = etag.lock() {
+                            *etag_guard = None;
                         }
                         last_conflict = Some(message);
                         continue;
@@ -164,37 +309,67 @@ fn sync_once_with_backend(
                 let remote: SyncDocument = serde_json::from_slice(&body).map_err(|err| {
                     SyncError::Network(format!("Invalid remote sync document: {err}"))
                 })?;
-                let (local_changed, remote_needs_push) = engine
-                    .lock()
-                    .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?
-                    .merge_sync_document(&remote, platform, now_ms())
-                    .map_err(SyncError::Network)?;
-                if local_changed {
-                    persist_engine_config(engine, storage)?;
-                }
-                if !remote_needs_push {
-                    if let Ok(mut guard) = etag.lock() {
-                        *guard = version;
+                let (local_changed, remote_needs_push, document_to_push) = {
+                    let mut locked = engine
+                        .lock()
+                        .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?;
+                    if !cycle_still_current_locked(guard, &locked) {
+                        return Ok(SyncOutcome::Aborted);
                     }
-                    return Ok((local_changed, false));
+                    let (local_changed, remote_needs_push) = locked
+                        .merge_sync_document(&remote, platform, now_ms())
+                        .map_err(SyncError::Network)?;
+                    if local_changed
+                        && let Some(storage) = storage
+                    {
+                        storage.save(locked.config()).map_err(SyncError::Network)?;
+                    }
+                    let document_to_push =
+                        remote_needs_push.then(|| locked.export_sync_document(platform));
+                    (local_changed, remote_needs_push, document_to_push)
+                };
+                if !remote_needs_push {
+                    if !cycle_still_current(guard, engine) {
+                        return Ok(SyncOutcome::Aborted);
+                    }
+                    if let Ok(mut etag_guard) = etag.lock() {
+                        *etag_guard = version;
+                    }
+                    return Ok(SyncOutcome::Completed {
+                        local_changed,
+                        wrote: false,
+                    });
                 }
-                let document = engine
-                    .lock()
-                    .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?
-                    .export_sync_document(platform);
+                let document = document_to_push.expect("document exported when remote needs push");
                 let bytes = serde_json::to_vec_pretty(&document).map_err(|err| {
                     SyncError::Network(format!("Failed to serialize sync document: {err}"))
                 })?;
-                match backend.put(&bytes, version.as_deref()) {
+                if !cycle_still_current(guard, engine) {
+                    return Ok(SyncOutcome::Aborted);
+                }
+                let condition = match version.as_deref() {
+                    Some(version) => PutCondition::IfVersion(version),
+                    None => PutCondition::OverwriteExisting,
+                };
+                match backend.put(&bytes, condition) {
                     Ok(()) => {
-                        if let Ok(mut guard) = etag.lock() {
-                            *guard = None;
+                        if !cycle_still_current(guard, engine) {
+                            return Ok(SyncOutcome::Aborted);
                         }
-                        return Ok((local_changed, true));
+                        if let Ok(mut etag_guard) = etag.lock() {
+                            *etag_guard = None;
+                        }
+                        return Ok(SyncOutcome::Completed {
+                            local_changed,
+                            wrote: true,
+                        });
                     }
                     Err(SyncError::Conflict(message)) => {
-                        if let Ok(mut guard) = etag.lock() {
-                            *guard = None;
+                        if !cycle_still_current(guard, engine) {
+                            return Ok(SyncOutcome::Aborted);
+                        }
+                        if let Ok(mut etag_guard) = etag.lock() {
+                            *etag_guard = None;
                         }
                         last_conflict = Some(message);
                         continue;
@@ -203,23 +378,40 @@ fn sync_once_with_backend(
                 }
             }
             RemoteFetch::NotFound => {
-                let document = engine
-                    .lock()
-                    .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?
-                    .export_sync_document(platform);
+                let document = {
+                    let locked = engine
+                        .lock()
+                        .map_err(|_| SyncError::Network("Engine lock poisoned".to_owned()))?;
+                    if !cycle_still_current_locked(guard, &locked) {
+                        return Ok(SyncOutcome::Aborted);
+                    }
+                    locked.export_sync_document(platform)
+                };
                 let bytes = serde_json::to_vec_pretty(&document).map_err(|err| {
                     SyncError::Network(format!("Failed to serialize sync document: {err}"))
                 })?;
-                match backend.put(&bytes, None) {
+                if !cycle_still_current(guard, engine) {
+                    return Ok(SyncOutcome::Aborted);
+                }
+                match backend.put(&bytes, PutCondition::CreateOnly) {
                     Ok(()) => {
-                        if let Ok(mut guard) = etag.lock() {
-                            *guard = None;
+                        if !cycle_still_current(guard, engine) {
+                            return Ok(SyncOutcome::Aborted);
                         }
-                        return Ok((false, true));
+                        if let Ok(mut etag_guard) = etag.lock() {
+                            *etag_guard = None;
+                        }
+                        return Ok(SyncOutcome::Completed {
+                            local_changed: false,
+                            wrote: true,
+                        });
                     }
                     Err(SyncError::Conflict(message)) => {
-                        if let Ok(mut guard) = etag.lock() {
-                            *guard = None;
+                        if !cycle_still_current(guard, engine) {
+                            return Ok(SyncOutcome::Aborted);
+                        }
+                        if let Ok(mut etag_guard) = etag.lock() {
+                            *etag_guard = None;
                         }
                         last_conflict = Some(message);
                         continue;
@@ -340,16 +532,28 @@ fn run_live_cycle(
     push_local: bool,
     silent: bool,
 ) {
+    let cycle_generation = shared.generation();
     let settings = engine
         .lock()
         .map(|engine| engine.sync_settings())
         .unwrap_or_default();
     if settings.active_backend.is_none() {
-        if !silent {
+        if !silent && shared.generation() == cycle_generation {
             clear_runtime_idle(shared, engine);
         }
         return;
     }
+    let guard = CycleGuard {
+        shared,
+        expected_generation: cycle_generation,
+        expected_settings: &settings,
+    };
+    if push_local {
+        shared.ensure_dirty_for_push();
+    }
+    let cycle_dirty_seq = shared.dirty_seq.load(Ordering::SeqCst);
+    let effective_push_local = push_local || shared.has_pending_push();
+
     let backend = match backend_cache {
         Some((cached_settings, backend)) if cached_settings == &settings => Arc::clone(backend),
         _ => match build_backend(&settings, platform, secrets.as_ref()) {
@@ -359,12 +563,14 @@ fn run_live_cycle(
             }
             Err(err) => {
                 *backend_cache = None;
-                set_runtime_error(shared, engine, err.message());
+                if guard.is_current(engine) {
+                    set_runtime_error(shared, engine, err.message());
+                }
                 return;
             }
         },
     };
-    if !silent {
+    if !silent && guard.is_current(engine) {
         set_runtime_syncing(shared, engine);
     }
     let result = sync_once_with_backend(
@@ -373,14 +579,19 @@ fn run_live_cycle(
         platform,
         &backend,
         &shared.etag,
-        push_local,
+        effective_push_local,
+        Some(&guard),
     );
-    if !active_backend_enabled(engine) {
-        clear_runtime_idle(shared, engine);
+    if !guard.is_current(engine) {
         return;
     }
     match result {
-        Ok((local_changed, wrote)) => {
+        Ok(SyncOutcome::Aborted) => {}
+        Ok(SyncOutcome::Completed {
+            local_changed,
+            wrote,
+        }) => {
+            shared.mark_synced_through(cycle_dirty_seq);
             set_runtime_success(shared, engine, local_changed || wrote);
         }
         Err(err) => set_runtime_error(shared, engine, err.message()),
@@ -456,7 +667,7 @@ fn worker_loop(
             && now >= deadline
         {
             push_deadline = None;
-            if active_backend_enabled(&engine) {
+            if active_backend_enabled(&engine) && shared.has_pending_push() {
                 run_live_cycle(
                     &engine,
                     &storage,
@@ -513,15 +724,7 @@ impl SyncCoordinator {
             secrets,
             platform,
             demo,
-            shared: Arc::new(SharedSync {
-                runtime: Mutex::new(SyncRuntime {
-                    state: SyncRuntimeState::Idle,
-                    last_synced_ms: None,
-                    last_error: None,
-                    secrets_present,
-                }),
-                etag: Mutex::new(None),
-            }),
+            shared: Arc::new(SharedSync::new(secrets_present)),
             tx: Mutex::new(None),
             handle: Mutex::new(None),
         }
@@ -541,6 +744,7 @@ impl SyncCoordinator {
         if self.demo {
             return;
         }
+        self.shared.advance_generation();
         let sender = self.tx.lock().ok().and_then(|mut guard| guard.take());
         if let Some(sender) = sender {
             let _ = sender.send(SyncCommand::Stop);
@@ -700,8 +904,13 @@ impl SyncCoordinator {
             return;
         }
         if self.settings().active_backend.is_some() {
+            self.shared.mark_local_dirty();
             self.send(SyncCommand::SchedulePush);
         }
+    }
+
+    pub fn invalidate_inflight(&self) {
+        self.shared.advance_generation();
     }
 
     pub fn reconfigure(&self) {
@@ -709,6 +918,7 @@ impl SyncCoordinator {
             self.simulate_reconfigure();
             return;
         }
+        self.shared.advance_generation();
         if self.settings().active_backend.is_none() {
             clear_runtime_idle(&self.shared, &self.engine);
             self.send(SyncCommand::Reconfigure);
@@ -719,9 +929,8 @@ impl SyncCoordinator {
     }
 
     pub fn disable(&self) {
-        if let Ok(mut guard) = self.shared.etag.lock() {
-            *guard = None;
-        }
+        self.shared.advance_generation();
+        self.shared.clear_pending_push();
         clear_runtime_idle(&self.shared, &self.engine);
         if !self.demo {
             self.send(SyncCommand::Reconfigure);
@@ -730,6 +939,26 @@ impl SyncCoordinator {
 
     pub fn validate_settings(&self, settings: &SyncSettings) -> Result<(), String> {
         build_backend(settings, &self.platform, self.secrets.as_ref())
+            .map(|_| ())
+            .map_err(|err| err.message().to_owned())
+    }
+
+    pub fn validate_settings_with_secret(
+        &self,
+        settings: &SyncSettings,
+        secret_override: Option<&str>,
+    ) -> Result<(), String> {
+        let kind = settings
+            .active_backend
+            .ok_or_else(|| "No sync backend is enabled".to_owned())?;
+        let secret = match secret_override {
+            Some(value) => value.to_owned(),
+            None => self
+                .secrets
+                .get(backend_secret_key(kind))?
+                .unwrap_or_default(),
+        };
+        build_backend_with_secret(settings, &self.platform, &secret)
             .map(|_| ())
             .map_err(|err| err.message().to_owned())
     }
@@ -809,6 +1038,7 @@ impl Drop for SyncCoordinator {
         if self.demo {
             return;
         }
+        self.shared.advance_generation();
         if let Ok(mut guard) = self.tx.lock()
             && let Some(sender) = guard.take()
         {
@@ -834,7 +1064,7 @@ mod tests {
         fetches: Mutex<VecDeque<Result<RemoteFetch, SyncError>>>,
         puts: Mutex<VecDeque<Result<(), SyncError>>>,
         fetched_versions: Mutex<Vec<Option<String>>>,
-        put_versions: Mutex<Vec<Option<String>>>,
+        put_conditions: Mutex<Vec<String>>,
     }
 
     impl SyncBackend for MockBackend {
@@ -850,11 +1080,16 @@ mod tests {
                 .unwrap_or(Ok(RemoteFetch::NotFound))
         }
 
-        fn put(&self, _body: &[u8], expected_version: Option<&str>) -> Result<(), SyncError> {
-            self.put_versions
+        fn put(&self, _body: &[u8], condition: PutCondition<'_>) -> Result<(), SyncError> {
+            let label = match condition {
+                PutCondition::CreateOnly => "create".to_owned(),
+                PutCondition::IfVersion(version) => format!("if:{version}"),
+                PutCondition::OverwriteExisting => "overwrite".to_owned(),
+            };
+            self.put_conditions
                 .lock()
                 .unwrap()
-                .push(expected_version.map(str::to_owned));
+                .push(label);
             self.puts
                 .lock()
                 .unwrap()
@@ -912,26 +1147,32 @@ mod tests {
                 Ok(()),
             ])),
             fetched_versions: Mutex::new(Vec::new()),
-            put_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
         });
         let backend: Arc<dyn SyncBackend> = mock.clone();
         let etag = Mutex::new(Some("stale-etag".to_owned()));
-        let (local_changed, wrote) = sync_once_with_backend(
+        let outcome = sync_once_with_backend(
             &engine,
             &Some(storage.clone()),
             "macos",
             &backend,
             &etag,
             false,
+            None,
         )
         .expect("conflict should retry successfully");
-        assert!(!local_changed);
-        assert!(wrote);
+        assert_eq!(
+            outcome,
+            SyncOutcome::Completed {
+                local_changed: false,
+                wrote: true,
+            }
+        );
 
         let fetched = mock.fetched_versions.lock().unwrap().clone();
         assert_eq!(fetched, vec![Some("stale-etag".into()), None]);
-        let puts = mock.put_versions.lock().unwrap().clone();
-        assert_eq!(puts, vec![Some("v1".into()), Some("v2".into())]);
+        let puts = mock.put_conditions.lock().unwrap().clone();
+        assert_eq!(puts, vec!["if:v1".to_owned(), "if:v2".to_owned()]);
         let snapshot = engine.lock().unwrap().config().clone();
         assert_eq!(snapshot.rules["app.remote"], "ime.remote");
         assert_eq!(snapshot.rules["app.local"], "ime.local");
@@ -961,7 +1202,7 @@ mod tests {
                 Err(SyncError::Conflict("three".into())),
             ])),
             fetched_versions: Mutex::new(Vec::new()),
-            put_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
         });
         let backend: Arc<dyn SyncBackend> = mock.clone();
         let etag = Mutex::new(None);
@@ -972,10 +1213,11 @@ mod tests {
             &backend,
             &etag,
             false,
+            None,
         );
         assert!(matches!(result, Err(SyncError::Conflict(_))));
         assert_eq!(mock.fetched_versions.lock().unwrap().len(), 3);
-        assert_eq!(mock.put_versions.lock().unwrap().len(), 3);
+        assert_eq!(mock.put_conditions.lock().unwrap().len(), 3);
     }
 
     #[test]
@@ -990,23 +1232,29 @@ mod tests {
             fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::NotModified)])),
             puts: Mutex::new(VecDeque::new()),
             fetched_versions: Mutex::new(Vec::new()),
-            put_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
         });
         let backend: Arc<dyn SyncBackend> = mock.clone();
         let etag = Mutex::new(Some("etag-stable".to_owned()));
 
-        let (local_changed, wrote) = sync_once_with_backend(
+        let outcome = sync_once_with_backend(
             &engine,
             &Some(storage),
             "macos",
             &backend,
             &etag,
             false,
+            None,
         )
         .expect("not modified pull");
 
-        assert!(!local_changed);
-        assert!(!wrote);
+        assert_eq!(
+            outcome,
+            SyncOutcome::Completed {
+                local_changed: false,
+                wrote: false,
+            }
+        );
         assert!(!path.exists());
         assert_eq!(engine.lock().unwrap().revision(), revision_before);
         assert_eq!(*etag.lock().unwrap(), Some("etag-stable".to_owned()));
@@ -1014,6 +1262,332 @@ mod tests {
             mock.fetched_versions.lock().unwrap().clone(),
             vec![Some("etag-stable".into())]
         );
-        assert!(mock.put_versions.lock().unwrap().is_empty());
+        assert!(mock.put_conditions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn found_without_etag_puts_without_if_none_match_star() {
+        use crate::model::WebDavConfig;
+        use crate::sync::backend::test_support::TestHttpServer;
+
+        let remote_doc = SyncDocument {
+            schema_version: 1,
+            platform: "macos".to_owned(),
+            rules: BTreeMap::new(),
+        };
+        let remote_body = serde_json::to_vec(&remote_doc).unwrap();
+        let server = TestHttpServer::start(3, move |request, _index| match request.method.as_str() {
+            "GET" => (200, vec![], remote_body.clone()),
+            "MKCOL" => (405, vec![], vec![]),
+            "PUT" => {
+                if request.header("if-none-match") == Some("*") {
+                    (412, vec![], b"file already exists".to_vec())
+                } else {
+                    (204, vec![], vec![])
+                }
+            }
+            _ => (500, vec![], vec![]),
+        });
+        let config = WebDavConfig {
+            url: server.base_url(),
+            username: "alice".to_owned(),
+            folder: String::new(),
+        };
+        let backend: Arc<dyn SyncBackend> =
+            Arc::new(WebDavBackend::new(&config, "macos", "secret").unwrap());
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            Some("com.test.self".to_owned()),
+        )));
+        engine
+            .lock()
+            .unwrap()
+            .set_rule("app.local", Some("input.us".to_owned()));
+        let etag = Mutex::new(None);
+
+        let outcome = sync_once_with_backend(&engine, &None, "macos", &backend, &etag, true, None)
+            .expect("PUT without ETag should overwrite existing file instead of sending If-None-Match: *");
+        assert_eq!(
+            outcome,
+            SyncOutcome::Completed {
+                local_changed: false,
+                wrote: true,
+            }
+        );
+        let puts: Vec<_> = server
+            .requests()
+            .into_iter()
+            .filter(|req| req.method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].header("if-none-match"), None);
+        assert_eq!(puts[0].header("if-match"), None);
+    }
+
+    #[test]
+    fn failed_push_retries_on_subsequent_silent_pull_instead_of_marking_synced() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::model::WebDavConfig;
+        use crate::sync::backend::test_support::TestHttpServer;
+
+        let remote_doc = SyncDocument {
+            schema_version: 1,
+            platform: "macos".to_owned(),
+            rules: BTreeMap::new(),
+        };
+        let remote_body = serde_json::to_vec(&remote_doc).unwrap();
+        let put_successes = Arc::new(AtomicUsize::new(0));
+        let put_successes_srv = Arc::clone(&put_successes);
+        let server = TestHttpServer::start(7, move |request, index| match index {
+            0 => (
+                200,
+                vec![("ETag".into(), "\"etag-1\"".into())],
+                remote_body.clone(),
+            ),
+            1 => (304, vec![], vec![]),
+            2 => (405, vec![], vec![]),
+            3 => (500, vec![], b"transient outage".to_vec()),
+            4 => (304, vec![], vec![]),
+            5 => (405, vec![], vec![]),
+            _ => {
+                assert_eq!(request.method, "PUT");
+                put_successes_srv.fetch_add(1, Ordering::SeqCst);
+                (204, vec![], vec![])
+            }
+        });
+
+        let mut cfg = PersistedConfig::default();
+        cfg.sync.active_backend = Some(SyncBackendKind::Webdav);
+        cfg.sync.webdav = WebDavConfig {
+            url: server.base_url(),
+            username: "alice".to_owned(),
+            folder: String::new(),
+        };
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            cfg,
+            Some("com.test.self".to_owned()),
+        )));
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        secrets
+            .set(backend_secret_key(SyncBackendKind::Webdav), "secret")
+            .unwrap();
+        let shared = SharedSync::new(SyncSecretsPresence::default());
+        let mut backend_cache = None;
+
+        run_live_cycle(
+            &engine,
+            &None,
+            &secrets,
+            "macos",
+            &shared,
+            &mut backend_cache,
+            false,
+            true,
+        );
+        assert_eq!(
+            shared.etag.lock().unwrap().as_deref(),
+            Some("\"etag-1\"")
+        );
+
+        engine
+            .lock()
+            .unwrap()
+            .set_rule("app.new", Some("input.us".to_owned()));
+        run_live_cycle(
+            &engine,
+            &None,
+            &secrets,
+            "macos",
+            &shared,
+            &mut backend_cache,
+            true,
+            false,
+        );
+        assert_eq!(shared.runtime.lock().unwrap().state, SyncRuntimeState::Error);
+        assert!(shared.has_pending_push());
+
+        run_live_cycle(
+            &engine,
+            &None,
+            &secrets,
+            "macos",
+            &shared,
+            &mut backend_cache,
+            false,
+            true,
+        );
+        assert_eq!(put_successes.load(Ordering::SeqCst), 1);
+        assert!(!shared.has_pending_push());
+        assert_eq!(
+            shared.runtime.lock().unwrap().state,
+            SyncRuntimeState::Synced
+        );
+    }
+
+    struct BarrierBackend {
+        entered_fetch: Arc<std::sync::Barrier>,
+        release_fetch: Arc<std::sync::Barrier>,
+        fetch_result: RemoteFetch,
+        put_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SyncBackend for BarrierBackend {
+        fn fetch(&self, _if_none_match: Option<&str>) -> Result<RemoteFetch, SyncError> {
+            self.entered_fetch.wait();
+            self.release_fetch.wait();
+            Ok(self.fetch_result.clone())
+        }
+
+        fn put(&self, _body: &[u8], _condition: PutCondition<'_>) -> Result<(), SyncError> {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn inflight_cycle_aborts_cleanly_on_disable_and_backend_switch() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let remote_a_doc = SyncDocument {
+            schema_version: 1,
+            platform: "macos".to_owned(),
+            rules: BTreeMap::from([(
+                "app.remote_a".to_owned(),
+                RuleRevision {
+                    input_id: Some("input.abc".to_owned()),
+                    app_name: "Remote A".to_owned(),
+                    updated_at_ms: 9_999_999_999_999,
+                    updated_by: "other-mac".to_owned(),
+                },
+            )]),
+        };
+        let remote_a_bytes = serde_json::to_vec(&remote_a_doc).unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+        let path = temp_config_path("c6-disable");
+        let _ = std::fs::remove_file(&path);
+        let storage = Some(ConfigStorage::new(path.clone()));
+        let mut cfg_a = PersistedConfig::default();
+        cfg_a.sync.active_backend = Some(SyncBackendKind::Webdav);
+        cfg_a.sync.webdav.url = "https://backend-a.example/dav".to_owned();
+        let settings_a = cfg_a.sync.clone();
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            cfg_a,
+            Some("com.test.self".to_owned()),
+        )));
+        engine
+            .lock()
+            .unwrap()
+            .set_rule("app.local", Some("input.us".to_owned()));
+        let shared = Arc::new(SharedSync::new(SyncSecretsPresence::default()));
+        let entered_a = Arc::new(Barrier::new(2));
+        let release_a = Arc::new(Barrier::new(2));
+        let put_calls_a = Arc::new(AtomicUsize::new(0));
+        let mock_a: Arc<dyn SyncBackend> = Arc::new(BarrierBackend {
+            entered_fetch: Arc::clone(&entered_a),
+            release_fetch: Arc::clone(&release_a),
+            fetch_result: RemoteFetch::Found {
+                body: remote_a_bytes.clone(),
+                version: Some("\"etag-a\"".to_owned()),
+            },
+            put_calls: Arc::clone(&put_calls_a),
+        });
+
+        let engine_t = Arc::clone(&engine);
+        let storage_t = storage.clone();
+        let secrets_t = Arc::clone(&secrets);
+        let shared_t = Arc::clone(&shared);
+        let worker_a = thread::spawn(move || {
+            let mut cache = Some((settings_a, mock_a));
+            run_live_cycle(
+                &engine_t,
+                &storage_t,
+                &secrets_t,
+                "macos",
+                &shared_t,
+                &mut cache,
+                false,
+                false,
+            );
+        });
+        entered_a.wait();
+        {
+            let mut eng = engine.lock().unwrap();
+            let mut disabled = eng.sync_settings();
+            disabled.active_backend = None;
+            eng.update_sync_settings(disabled);
+            shared.advance_generation();
+        }
+        clear_runtime_idle(&shared, &engine);
+        release_a.wait();
+        worker_a.join().unwrap();
+
+        assert_eq!(engine.lock().unwrap().config().rules.get("app.remote_a"), None);
+        assert!(!std::fs::read_to_string(&path).unwrap_or_default().contains("app.remote_a"));
+        assert_eq!(put_calls_a.load(Ordering::SeqCst), 0);
+        assert_eq!(shared.runtime.lock().unwrap().state, SyncRuntimeState::Idle);
+        let _ = std::fs::remove_file(&path);
+
+        let mut cfg_b = PersistedConfig::default();
+        cfg_b.sync.active_backend = Some(SyncBackendKind::Webdav);
+        cfg_b.sync.webdav.url = "https://backend-a.example/dav".to_owned();
+        let settings_a2 = cfg_b.sync.clone();
+        let engine_b = Arc::new(Mutex::new(SwitchEngine::new(
+            cfg_b,
+            Some("com.test.self".to_owned()),
+        )));
+        let shared_b = Arc::new(SharedSync::new(SyncSecretsPresence::default()));
+        let entered_b = Arc::new(Barrier::new(2));
+        let release_b = Arc::new(Barrier::new(2));
+        let put_calls_b = Arc::new(AtomicUsize::new(0));
+        let mock_a2: Arc<dyn SyncBackend> = Arc::new(BarrierBackend {
+            entered_fetch: Arc::clone(&entered_b),
+            release_fetch: Arc::clone(&release_b),
+            fetch_result: RemoteFetch::Found {
+                body: remote_a_bytes,
+                version: Some("\"etag-from-A\"".to_owned()),
+            },
+            put_calls: Arc::clone(&put_calls_b),
+        });
+
+        let engine_bt = Arc::clone(&engine_b);
+        let secrets_bt = Arc::clone(&secrets);
+        let shared_bt = Arc::clone(&shared_b);
+        let worker_b = thread::spawn(move || {
+            let mut cache = Some((settings_a2, mock_a2));
+            run_live_cycle(
+                &engine_bt,
+                &None,
+                &secrets_bt,
+                "macos",
+                &shared_bt,
+                &mut cache,
+                false,
+                false,
+            );
+        });
+        entered_b.wait();
+        {
+            let mut eng = engine_b.lock().unwrap();
+            let mut switched = eng.sync_settings();
+            switched.active_backend = Some(SyncBackendKind::Github);
+            switched.github.repo = "octo/backend-b".to_owned();
+            eng.update_sync_settings(switched);
+            shared_b.advance_generation();
+        }
+        set_runtime_syncing(&shared_b, &engine_b);
+        release_b.wait();
+        worker_b.join().unwrap();
+
+        assert_eq!(
+            engine_b.lock().unwrap().config().rules.get("app.remote_a"),
+            None
+        );
+        assert_eq!(*shared_b.etag.lock().unwrap(), None);
+        assert_eq!(
+            shared_b.runtime.lock().unwrap().state,
+            SyncRuntimeState::Syncing
+        );
     }
 }

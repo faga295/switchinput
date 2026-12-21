@@ -159,8 +159,12 @@ export function SyncPage(props: SyncPageProps) {
       }
     }
     if (backend === "webdav") {
-      if (!/^https?:\/\/.+/.test(webdavUrl().trim())) {
+      const url = webdavUrl().trim();
+      if (!/^https?:\/\/.+/.test(url)) {
         return "请输入有效的 WebDAV 地址（https://...）。";
+      }
+      if (url.includes("?") || url.includes("#")) {
+        return "WebDAV 地址不要包含 ? 或 # 参数。";
       }
       if (!sync().secrets_present.webdav && !webdavSecret().trim()) {
         return "请输入 WebDAV 密码或应用专用密码。";
@@ -179,10 +183,18 @@ export function SyncPage(props: SyncPageProps) {
       }
     }
     if (backend === "azure") {
-      if (!/^https?:\/\/.+/.test(azureUrl().trim())) {
+      const url = azureUrl().trim();
+      if (!/^https?:\/\/.+/.test(url)) {
         return "请输入 Azure Blob 容器地址（https://...）。";
       }
-      if (!sync().secrets_present.azure && !azureSecret().trim()) {
+      if (url.includes("?") || url.includes("#")) {
+        return "容器地址不要包含 ? 或 SAS 参数，请将 SAS 令牌填在下方输入框。";
+      }
+      const normalizedSas = azureSecret().trim().replace(/^\?+/, "");
+      if (azureSecret().trim() && !normalizedSas) {
+        return "请填写有效的 SAS 令牌。";
+      }
+      if (!sync().secrets_present.azure && !normalizedSas) {
         return "请填写带读写权限的 SAS 令牌。";
       }
     }
@@ -243,7 +255,9 @@ export function SyncPage(props: SyncPageProps) {
 
     const next = props.controller.saveSyncConfig(request);
     localError.set(null);
-    clearSecret(backend);
+    if (next.sync.state !== "error") {
+      clearSecret(backend);
+    }
     props.onSnapshotChange(next);
   };
 

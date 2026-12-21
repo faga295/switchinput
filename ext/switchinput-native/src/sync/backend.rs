@@ -12,6 +12,13 @@ pub enum RemoteFetch {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutCondition<'a> {
+    CreateOnly,
+    IfVersion(&'a str),
+    OverwriteExisting,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncError {
     Unauthorized(String),
@@ -41,7 +48,7 @@ impl std::error::Error for SyncError {}
 
 pub trait SyncBackend: Send + Sync {
     fn fetch(&self, if_none_match: Option<&str>) -> Result<RemoteFetch, SyncError>;
-    fn put(&self, body: &[u8], expected_version: Option<&str>) -> Result<(), SyncError>;
+    fn put(&self, body: &[u8], condition: PutCondition<'_>) -> Result<(), SyncError>;
 }
 
 pub fn remote_relative_path(folder: &str, platform: &str) -> String {
@@ -72,6 +79,104 @@ pub(crate) fn encode_path(path: &str) -> String {
         .map(encode_component)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn is_pchar_unencoded(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+        )
+}
+
+fn encode_base_path_segment(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut output = String::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            output.push('%');
+            output.push(bytes[index + 1] as char);
+            output.push(bytes[index + 2] as char);
+            index += 3;
+        } else if is_pchar_unencoded(byte) {
+            output.push(byte as char);
+            index += 1;
+        } else {
+            output.push_str(&format!("%{byte:02X}"));
+            index += 1;
+        }
+    }
+    output
+}
+
+pub(crate) fn normalize_http_base_url(
+    raw: &str,
+    label: &str,
+    query_error: &str,
+) -> Result<String, SyncError> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(SyncError::InvalidConfig(format!(
+            "{label} must start with http:// or https://"
+        )));
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err(SyncError::InvalidConfig(query_error.to_owned()));
+    }
+    let (authority, raw_path) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return Err(SyncError::InvalidConfig(format!("{label} has an invalid host")));
+    }
+    let authority_probe = format!("{scheme}://{authority}/");
+    let parsed_authority = authority_probe
+        .parse::<ureq::http::Uri>()
+        .map_err(|err| SyncError::InvalidConfig(format!("Invalid {label}: {err}")))?;
+    if parsed_authority.authority().is_none() || parsed_authority.host().unwrap_or("").is_empty() {
+        return Err(SyncError::InvalidConfig(format!("{label} has no host")));
+    }
+    let trimmed_path = raw_path.trim_end_matches('/');
+    let normalized = if trimmed_path.is_empty() {
+        format!("{scheme}://{authority}")
+    } else {
+        let encoded_path = trimmed_path
+            .split('/')
+            .map(encode_base_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("{scheme}://{authority}{encoded_path}")
+    };
+    normalized
+        .parse::<ureq::http::Uri>()
+        .map_err(|err| SyncError::InvalidConfig(format!("Invalid {label}: {err}")))?;
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone)]

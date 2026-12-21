@@ -3,8 +3,8 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::model::WebDavConfig;
 use crate::sync::backend::{
-    RemoteFetch, SyncBackend, SyncError, encode_path, http_request, remote_relative_path,
-    status_error,
+    PutCondition, RemoteFetch, SyncBackend, SyncError, encode_path, http_request,
+    normalize_http_base_url, remote_relative_path, status_error,
 };
 
 pub struct WebDavBackend {
@@ -21,19 +21,18 @@ impl WebDavBackend {
         platform: &str,
         password: &str,
     ) -> Result<Self, SyncError> {
-        let url = config.url.trim().trim_end_matches('/');
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(SyncError::InvalidConfig(
-                "WebDAV URL must start with http:// or https://".to_owned(),
-            ));
-        }
+        let base_url = normalize_http_base_url(
+            &config.url,
+            "WebDAV URL",
+            "WebDAV URL must not include a query string or fragment",
+        )?;
         if password.trim().is_empty() {
             return Err(SyncError::InvalidConfig(
                 "WebDAV password is required".to_owned(),
             ));
         }
         Ok(Self {
-            base_url: url.to_owned(),
+            base_url,
             username: config.username.trim().to_owned(),
             password: password.to_owned(),
             folder: config.folder.trim().to_owned(),
@@ -144,9 +143,11 @@ mod tests {
                 version: Some("\"etag-2\"".into()),
             }
         );
-        backend.put(b"{}", Some("\"etag-2\"")).expect("conditional put");
+        backend
+            .put(b"{}", PutCondition::IfVersion("\"etag-2\""))
+            .expect("conditional put");
         assert!(matches!(
-            backend.put(b"{}", Some("\"etag-2\"")),
+            backend.put(b"{}", PutCondition::IfVersion("\"etag-2\"")),
             Err(SyncError::Conflict(_))
         ));
         let requests = server.requests();
@@ -187,6 +188,41 @@ mod tests {
         assert_eq!(backend.fetch(None).unwrap(), RemoteFetch::NotFound);
         assert!(matches!(backend.fetch(None), Err(SyncError::Conflict(_))));
     }
+
+    #[test]
+    fn percent_encodes_non_ascii_and_spaces_in_base_url_without_double_encoding() {
+        let cases = [
+            (
+                "/dav/我的坚果云/",
+                "/dav/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/switchinput/macos.json",
+            ),
+            (
+                "/dav/my folder/",
+                "/dav/my%20folder/switchinput/macos.json",
+            ),
+            (
+                "/dav/%E6%88%91%E7%9A%84/",
+                "/dav/%E6%88%91%E7%9A%84/switchinput/macos.json",
+            ),
+            (
+                "/remote.php/dav/files/alice@example.com/",
+                "/remote.php/dav/files/alice@example.com/switchinput/macos.json",
+            ),
+        ];
+        for (raw_path, expected_target) in cases {
+            let server = TestHttpServer::start(1, |_request, _index| (404, vec![], vec![]));
+            let config = WebDavConfig {
+                url: format!("{}{}", server.base_url(), raw_path),
+                username: "alice".into(),
+                folder: String::new(),
+            };
+            let backend = WebDavBackend::new(&config, "macos", "secret").unwrap();
+            assert_eq!(backend.fetch(None).unwrap(), RemoteFetch::NotFound);
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].target, expected_target);
+        }
+    }
 }
 
 fn is_missing_ancestor_error(body: &[u8]) -> bool {
@@ -219,14 +255,16 @@ impl SyncBackend for WebDavBackend {
         }
     }
 
-    fn put(&self, body: &[u8], expected_version: Option<&str>) -> Result<(), SyncError> {
+    fn put(&self, body: &[u8], condition: PutCondition<'_>) -> Result<(), SyncError> {
         self.ensure_parent_directories()?;
         let mut headers = self.headers();
         headers.push(("Content-Type", "application/json".to_owned()));
-        if let Some(version) = expected_version {
-            headers.push(("If-Match", version.to_owned()));
-        } else {
-            headers.push(("If-None-Match", "*".to_owned()));
+        match condition {
+            PutCondition::CreateOnly => headers.push(("If-None-Match", "*".to_owned())),
+            PutCondition::IfVersion(version) => {
+                headers.push(("If-Match", version.to_owned()));
+            }
+            PutCondition::OverwriteExisting => {}
         }
         let response = http_request("PUT", &self.file_url(), &headers, Some(body))?;
         if (200..300).contains(&response.status) {

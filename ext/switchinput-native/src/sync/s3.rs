@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::model::S3Config;
 use crate::sync::backend::{
-    RemoteFetch, SyncBackend, SyncError, encode_component, encode_path, http_request,
-    remote_relative_path, status_error,
+    PutCondition, RemoteFetch, SyncBackend, SyncError, encode_component, encode_path, http_request,
+    normalize_http_base_url, remote_relative_path, status_error,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -46,16 +46,15 @@ impl S3Backend {
         } else {
             region_input.to_owned()
         };
-        let endpoint = config.endpoint.trim().trim_end_matches('/');
+        let endpoint = config.endpoint.trim();
         let endpoint = if endpoint.is_empty() {
             format!("https://s3.{region}.amazonaws.com")
         } else {
-            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                return Err(SyncError::InvalidConfig(
-                    "S3 endpoint must start with http:// or https://".to_owned(),
-                ));
-            }
-            endpoint.to_owned()
+            normalize_http_base_url(
+                endpoint,
+                "S3 endpoint",
+                "S3 endpoint must not include a query string or fragment",
+            )?
         };
         Ok(Self {
             endpoint,
@@ -89,11 +88,7 @@ impl S3Backend {
         let uri = url
             .parse::<ureq::http::Uri>()
             .map_err(|err| SyncError::InvalidConfig(format!("Invalid S3 endpoint URL: {err}")))?;
-        let host = uri
-            .authority()
-            .map(|authority| authority.as_str())
-            .ok_or_else(|| SyncError::InvalidConfig("S3 endpoint has no host".to_owned()))?
-            .to_owned();
+        let host = canonical_sigv4_host(&uri)?;
         let now = now_utc();
         let authorization = sigv4_authorization(
             method,
@@ -122,6 +117,22 @@ impl S3Backend {
     }
 }
 
+fn canonical_sigv4_host(uri: &ureq::http::Uri) -> Result<String, SyncError> {
+    let authority = uri
+        .authority()
+        .ok_or_else(|| SyncError::InvalidConfig("S3 endpoint has no host".to_owned()))?;
+    let host = authority.host();
+    let default_port = match uri.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    };
+    match authority.port_u16() {
+        Some(port) if Some(port) != default_port => Ok(format!("{host}:{port}")),
+        _ => Ok(host.to_owned()),
+    }
+}
+
 impl SyncBackend for S3Backend {
     fn fetch(&self, if_none_match: Option<&str>) -> Result<RemoteFetch, SyncError> {
         let url = self.object_url();
@@ -143,11 +154,12 @@ impl SyncBackend for S3Backend {
         }
     }
 
-    fn put(&self, body: &[u8], expected_version: Option<&str>) -> Result<(), SyncError> {
+    fn put(&self, body: &[u8], condition: PutCondition<'_>) -> Result<(), SyncError> {
         let url = self.object_url();
-        let conditional = match expected_version {
-            Some(version) => Some(("if-match", version)),
-            None => Some(("if-none-match", "*")),
+        let conditional = match condition {
+            PutCondition::CreateOnly => Some(("if-none-match", "*")),
+            PutCondition::IfVersion(version) => Some(("if-match", version)),
+            PutCondition::OverwriteExisting => None,
         };
         let headers = self.signed_headers(
             "PUT",
@@ -419,7 +431,7 @@ mod tests {
             }
         );
         backend
-            .put(b"{}", Some("\"etag-s3\""))
+            .put(b"{}", PutCondition::IfVersion("\"etag-s3\""))
             .expect("501 falls back without conditional header");
         assert_eq!(server.requests().len(), 3);
     }
@@ -438,8 +450,169 @@ mod tests {
         };
         let backend = S3Backend::new(&config, "macos", "SECRET").unwrap();
         assert!(matches!(
-            backend.put(b"{}", Some("\"etag\"")),
+            backend.put(b"{}", PutCondition::IfVersion("\"etag\"")),
             Err(SyncError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn sigv4_default_port_matches_ureq_wire_host() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::{Arc, Mutex};
+        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+        use ureq::unversioned::transport::{
+            Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
+        };
+
+        #[derive(Debug)]
+        struct DummyResolver;
+        impl Resolver for DummyResolver {
+            fn resolve(
+                &self,
+                uri: &ureq::http::Uri,
+                _config: &ureq::config::Config,
+                _timeout: NextTimeout,
+            ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                let port = uri.port_u16().unwrap_or(80);
+                let mut addrs = self.empty();
+                addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+                Ok(addrs)
+            }
+        }
+
+        #[derive(Debug)]
+        struct CaptureTransport {
+            buffers: LazyBuffers,
+            captured: Arc<Mutex<Vec<u8>>>,
+            response_sent: bool,
+            is_tls: bool,
+        }
+        impl Transport for CaptureTransport {
+            fn buffers(&mut self) -> &mut dyn Buffers {
+                &mut self.buffers
+            }
+            fn transmit_output(
+                &mut self,
+                amount: usize,
+                _timeout: NextTimeout,
+            ) -> Result<(), ureq::Error> {
+                let bytes = &self.buffers.output()[..amount];
+                self.captured.lock().unwrap().extend_from_slice(bytes);
+                Ok(())
+            }
+            fn await_input(&mut self, _timeout: NextTimeout) -> Result<bool, ureq::Error> {
+                if self.response_sent {
+                    return Ok(false);
+                }
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let dst = self.buffers.input_append_buf();
+                dst[..resp.len()].copy_from_slice(resp);
+                self.buffers.input_appended(resp.len());
+                self.response_sent = true;
+                Ok(true)
+            }
+            fn is_open(&mut self) -> bool {
+                !self.response_sent
+            }
+            fn is_tls(&self) -> bool {
+                self.is_tls
+            }
+        }
+
+        #[derive(Debug)]
+        struct CaptureConnector {
+            captured: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Connector for CaptureConnector {
+            type Out = CaptureTransport;
+            fn connect(
+                &self,
+                details: &ConnectionDetails,
+                _chained: Option<()>,
+            ) -> Result<Option<Self::Out>, ureq::Error> {
+                Ok(Some(CaptureTransport {
+                    buffers: LazyBuffers::new(8192, 8192),
+                    captured: Arc::clone(&self.captured),
+                    response_sent: false,
+                    is_tls: details.uri.scheme_str() == Some("https"),
+                }))
+            }
+        }
+
+        fn header_in_raw(raw: &str, name: &str) -> Option<String> {
+            raw.split("\r\n").skip(1).find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_owned())
+            })
+        }
+
+        for (endpoint, expected_host) in [
+            (
+                "https://s3.us-east-1.amazonaws.com:443",
+                "s3.us-east-1.amazonaws.com",
+            ),
+            ("http://127.0.0.1:80", "127.0.0.1"),
+            ("http://127.0.0.1:9000", "127.0.0.1:9000"),
+            (
+                "https://s3.us-east-1.amazonaws.com:8443",
+                "s3.us-east-1.amazonaws.com:8443",
+            ),
+        ] {
+            let config = S3Config {
+                endpoint: endpoint.to_owned(),
+                bucket: "my-bucket".to_owned(),
+                region: "us-east-1".to_owned(),
+                access_key_id: "AKIAEXAMPLE".to_owned(),
+                folder: String::new(),
+            };
+            let backend = S3Backend::new(
+                &config,
+                "macos",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            )
+            .unwrap();
+            let url = backend.object_url();
+            let headers = backend.signed_headers("GET", &url, &[], None, None).unwrap();
+
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let agent = ureq::Agent::with_parts(
+                ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .proxy(None)
+                    .build(),
+                CaptureConnector {
+                    captured: Arc::clone(&captured),
+                },
+                DummyResolver,
+            );
+            let mut builder = ureq::http::Request::builder().method("GET").uri(&url);
+            for (name, value) in &headers {
+                builder = builder.header(*name, value.as_str());
+            }
+            let _ = agent.run(builder.body(()).unwrap()).unwrap();
+            let raw = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+
+            let wire_host = header_in_raw(&raw, "host").expect("wire Host header");
+            let wire_auth = header_in_raw(&raw, "authorization").expect("wire Authorization");
+            let wire_date = header_in_raw(&raw, "x-amz-date").expect("wire x-amz-date");
+            assert_eq!(wire_host, expected_host);
+
+            let uri = url.parse::<ureq::http::Uri>().unwrap();
+            let expected_auth = sigv4_authorization(
+                "GET",
+                uri.path(),
+                &wire_host,
+                "us-east-1",
+                "AKIAEXAMPLE",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                &wire_date,
+                &[],
+                None,
+                None,
+            );
+            assert_eq!(wire_auth, expected_auth);
+        }
     }
 }

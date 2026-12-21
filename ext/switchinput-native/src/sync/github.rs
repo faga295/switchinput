@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::model::GitHubConfig;
 use crate::sync::backend::{
-    RemoteFetch, SyncBackend, SyncError, encode_component, encode_path, http_request,
+    PutCondition, RemoteFetch, SyncBackend, SyncError, encode_component, encode_path, http_request,
     remote_relative_path, status_error,
 };
 
@@ -81,11 +81,8 @@ impl GitHubBackend {
         }
         let url = format!("{}{}", self.api_base, self.repo_path());
         let response = http_request("GET", &url, &self.request_headers(), None)?;
-        if matches!(response.status, 401 | 403) {
-            return Err(status_error(response.status, &response.body));
-        }
         if response.status != 200 {
-            return Ok("main".to_owned());
+            return Err(status_error(response.status, &response.body));
         }
         let payload: Value = serde_json::from_slice(&response.body).map_err(|err| {
             SyncError::Network(format!("Invalid GitHub repository response: {err}"))
@@ -200,7 +197,7 @@ mod tests {
             }
         );
         backend
-            .put(br#"{"schema_version":1}"#, Some("\"etag-2\""))
+            .put(br#"{"schema_version":1}"#, PutCondition::IfVersion("\"etag-2\""))
             .expect("put succeeds");
 
         let requests = server.requests();
@@ -244,7 +241,9 @@ mod tests {
         let backend =
             GitHubBackend::with_api_base(&config, "macos", "token", &server.base_url()).unwrap();
         assert_eq!(backend.fetch(None).unwrap(), RemoteFetch::NotFound);
-        backend.put(b"{}", None).expect("first commit");
+        backend
+            .put(b"{}", PutCondition::CreateOnly)
+            .expect("first commit");
         let requests = server.requests();
         assert_eq!(requests.len(), 4);
     }
@@ -273,7 +272,7 @@ mod tests {
         let backend =
             GitHubBackend::with_api_base(&config, "macos", "token", &conflict.base_url()).unwrap();
         assert!(matches!(
-            backend.put(b"{}", None),
+            backend.put(b"{}", PutCondition::CreateOnly),
             Err(SyncError::Conflict(_))
         ));
     }
@@ -325,7 +324,10 @@ mod tests {
             RemoteFetch::NotModified
         );
         backend
-            .put(b"{}", version.as_deref())
+            .put(
+                b"{}",
+                PutCondition::IfVersion(version.as_deref().unwrap()),
+            )
             .expect("304 push uses cached sha");
     }
 
@@ -344,9 +346,35 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            backend.put(b"{}", Some("\"opaque-etag\"")),
+            backend.put(b"{}", PutCondition::IfVersion("\"opaque-etag\"")),
             Err(SyncError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn resolve_branch_returns_error_on_non_200_instead_of_falling_back_to_main() {
+        let config = GitHubConfig {
+            repo: "owner/repo".into(),
+            branch: String::new(),
+            folder: String::new(),
+        };
+
+        for status in [404u16, 429, 503] {
+            let server = TestHttpServer::start(1, move |_request, _index| {
+                (status, vec![], b"repo metadata failed".to_vec())
+            });
+            let backend =
+                GitHubBackend::with_api_base(&config, "macos", "token", &server.base_url())
+                    .unwrap();
+            let result = backend.fetch(None);
+            assert!(
+                matches!(result, Err(SyncError::Network(_))),
+                "expected Network error for status {status}, got {result:?}"
+            );
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].target, "/repos/owner/repo");
+        }
     }
 }
 
@@ -397,7 +425,7 @@ impl SyncBackend for GitHubBackend {
         }
     }
 
-    fn put(&self, body: &[u8], expected_version: Option<&str>) -> Result<(), SyncError> {
+    fn put(&self, body: &[u8], condition: PutCondition<'_>) -> Result<(), SyncError> {
         let branch = self.resolve_branch()?;
         let relative = remote_relative_path(&self.folder, &self.platform);
         let url = format!(
@@ -406,15 +434,24 @@ impl SyncBackend for GitHubBackend {
             self.repo_path(),
             encode_path(&relative)
         );
-        let sha = if expected_version.is_some() {
-            let Some(sha) = self.cached_sha(expected_version) else {
-                return Err(SyncError::Conflict(
-                    "GitHub content sha is unavailable; refetch is required".to_owned(),
-                ));
-            };
-            Some(sha)
-        } else {
-            None
+        let sha = match condition {
+            PutCondition::CreateOnly => None,
+            PutCondition::IfVersion(version) => {
+                let Some(sha) = self.cached_sha(Some(version)) else {
+                    return Err(SyncError::Conflict(
+                        "GitHub content sha is unavailable; refetch is required".to_owned(),
+                    ));
+                };
+                Some(sha)
+            }
+            PutCondition::OverwriteExisting => {
+                let Some(sha) = self.cached_sha(None) else {
+                    return Err(SyncError::Conflict(
+                        "GitHub content sha is unavailable; refetch is required".to_owned(),
+                    ));
+                };
+                Some(sha)
+            }
         };
         let mut payload = json!({
             "message": "Update SwitchInput rules",

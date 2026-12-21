@@ -27,11 +27,16 @@ struct AppVisit {
 }
 
 #[derive(Debug, Clone)]
+struct UndoAppSnapshot {
+    previous_rule: Option<String>,
+    previous_app: Option<AppEntry>,
+    previous_stats: Option<InputCharStats>,
+}
+
+#[derive(Debug, Clone)]
 struct UndoState {
     description: String,
-    previous_rules: BTreeMap<String, String>,
-    previous_apps: BTreeMap<String, AppEntry>,
-    previous_stats: BTreeMap<String, InputCharStats>,
+    entries: BTreeMap<String, UndoAppSnapshot>,
 }
 
 fn app_word(count: usize) -> &'static str {
@@ -218,6 +223,7 @@ impl SwitchEngine {
                     let local_wins = (local_rev.updated_at_ms, &local_rev.updated_by)
                         >= (remote_rev.updated_at_ms, &remote_rev.updated_by);
                     if !local_wins {
+                        self.prune_undo_for_app(&app_id);
                         if self.apply_remote_revision(&app_id, remote_rev) {
                             local_changed = true;
                         }
@@ -225,6 +231,7 @@ impl SwitchEngine {
                 }
                 (Some(_), Some(_)) => {}
                 (None, Some(remote_rev)) => {
+                    self.prune_undo_for_app(&app_id);
                     if self.apply_remote_revision(&app_id, remote_rev) {
                         local_changed = true;
                     }
@@ -529,7 +536,8 @@ impl SwitchEngine {
         } else {
             format!("Applied to {} {}", applied, app_word(applied))
         };
-        self.save_undo(&description);
+        let affected_ids: Vec<String> = to_apply.iter().map(|(app_id, _)| app_id.clone()).collect();
+        self.save_undo(&description, &affected_ids);
 
         for (app_id, input_id) in &to_apply {
             self.config.rules.insert(app_id.clone(), input_id.clone());
@@ -576,7 +584,7 @@ impl SwitchEngine {
             Some(_) => format!("Updated default input for {app_name}"),
             None => format!("Cleared default input for {app_name}"),
         };
-        self.save_undo(&description);
+        self.save_undo(&description, &[app_id.to_owned()]);
 
         match normalized {
             Some(value) => {
@@ -631,7 +639,7 @@ impl SwitchEngine {
             Some(_) => format!("Updated {} {}", changed_count, app_word(changed_count)),
             None => format!("Cleared {} {}", changed_count, app_word(changed_count)),
         };
-        self.save_undo(&description);
+        self.save_undo(&description, &changed_ids);
 
         for app_id in &changed_ids {
             match &normalized {
@@ -708,7 +716,7 @@ impl SwitchEngine {
         }
 
         let description = format!("Added {app_name}");
-        self.save_undo(&description);
+        self.save_undo(&description, std::slice::from_ref(&app_id));
 
         let mut entry = app;
         entry.id = app_id.clone();
@@ -740,22 +748,35 @@ impl SwitchEngine {
                 can_undo: false,
             };
         };
-        let mut changed_ids: Vec<String> = self
-            .config
-            .rules
-            .keys()
-            .chain(undo.previous_rules.keys())
-            .filter(|app_id| self.config.rules.get(*app_id) != undo.previous_rules.get(*app_id))
-            .cloned()
-            .collect();
-        changed_ids.sort();
-        changed_ids.dedup();
-        self.config.rules = undo.previous_rules;
-        self.config.apps = undo.previous_apps;
-        self.config.stats = undo.previous_stats;
-        for app_id in changed_ids {
-            let input_id = self.config.rules.get(&app_id).cloned();
-            self.record_rule_revision(&app_id, input_id);
+        for (app_id, snapshot) in undo.entries {
+            let rule_changed = self.config.rules.get(&app_id) != snapshot.previous_rule.as_ref();
+            match snapshot.previous_rule.clone() {
+                Some(input_id) => {
+                    self.config.rules.insert(app_id.clone(), input_id);
+                }
+                None => {
+                    self.config.rules.remove(&app_id);
+                }
+            }
+            match snapshot.previous_app {
+                Some(app_entry) => {
+                    self.config.apps.insert(app_id.clone(), app_entry);
+                }
+                None => {
+                    self.config.apps.remove(&app_id);
+                }
+            }
+            match snapshot.previous_stats {
+                Some(stats) => {
+                    self.config.stats.insert(app_id.clone(), stats);
+                }
+                None => {
+                    self.config.stats.remove(&app_id);
+                }
+            }
+            if rule_changed {
+                self.record_rule_revision(&app_id, snapshot.previous_rule);
+            }
         }
         self.bump_revision();
         ActionResult {
@@ -925,13 +946,28 @@ impl SwitchEngine {
         }
     }
 
-    fn save_undo(&mut self, description: &str) {
+    fn save_undo(&mut self, description: &str, app_ids: &[String]) {
+        let mut entries = BTreeMap::new();
+        for app_id in app_ids {
+            entries.entry(app_id.clone()).or_insert_with(|| UndoAppSnapshot {
+                previous_rule: self.config.rules.get(app_id).cloned(),
+                previous_app: self.config.apps.get(app_id).cloned(),
+                previous_stats: self.config.stats.get(app_id).cloned(),
+            });
+        }
         self.undo_state = Some(UndoState {
             description: description.to_owned(),
-            previous_rules: self.config.rules.clone(),
-            previous_apps: self.config.apps.clone(),
-            previous_stats: self.config.stats.clone(),
+            entries,
         });
+    }
+
+    fn prune_undo_for_app(&mut self, app_id: &str) {
+        if let Some(undo) = self.undo_state.as_mut() {
+            undo.entries.remove(app_id);
+            if undo.entries.is_empty() {
+                self.undo_state = None;
+            }
+        }
     }
 
     fn reset_stats_window(&mut self, app_id: &str) {
@@ -1001,7 +1037,14 @@ pub fn target_summary(settings: &SyncSettings) -> Option<String> {
             })
         }
         SyncBackendKind::Webdav => {
-            let url = settings.webdav.url.trim().trim_end_matches('/');
+            let url = settings
+                .webdav
+                .url
+                .trim()
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/');
             if url.is_empty() {
                 return None;
             }
@@ -1024,7 +1067,14 @@ pub fn target_summary(settings: &SyncSettings) -> Option<String> {
             })
         }
         SyncBackendKind::Azure => {
-            let url = settings.azure.container_url.trim().trim_end_matches('/');
+            let url = settings
+                .azure
+                .container_url
+                .trim()
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/');
             if url.is_empty() {
                 return None;
             }
@@ -2202,5 +2252,114 @@ mod tests {
         assert_eq!(baseline.input_id.as_deref(), Some("ime.legacy"));
         assert_eq!(baseline.updated_by, device_id);
         assert!(baseline.updated_at_ms > 0);
+    }
+
+    #[test]
+    fn undo_after_remote_merge_preserves_unrelated_remote_rules_and_tombstones() {
+        let mut engine =
+            SwitchEngine::new(PersistedConfig::default(), Some("com.test.self".to_owned()));
+        engine.set_rule("app.b", Some("input.us".to_owned()));
+        let initial_b_ts = engine.config().rule_revisions["app.b"].updated_at_ms;
+        engine.set_rule("app.a", Some("input.pinyin".to_owned()));
+
+        let remote_ts = initial_b_ts + 10_000;
+        let mut remote_rules = BTreeMap::new();
+        remote_rules.insert(
+            "app.b".to_owned(),
+            RuleRevision {
+                input_id: None,
+                app_name: "app.b".to_owned(),
+                updated_at_ms: remote_ts,
+                updated_by: "remote-mac".to_owned(),
+            },
+        );
+        remote_rules.insert(
+            "app.c".to_owned(),
+            RuleRevision {
+                input_id: Some("input.jp".to_owned()),
+                app_name: "app.c".to_owned(),
+                updated_at_ms: remote_ts,
+                updated_by: "remote-mac".to_owned(),
+            },
+        );
+        let remote_doc = SyncDocument {
+            schema_version: 1,
+            platform: "macos".to_owned(),
+            rules: remote_rules,
+        };
+        let (local_changed, _) = engine
+            .merge_sync_document(&remote_doc, "macos", remote_ts + 1)
+            .expect("merge remote doc");
+        assert!(local_changed);
+
+        let undone = engine.undo();
+        assert_eq!(undone.updated, 1);
+        assert_eq!(engine.config().rules.get("app.a"), None);
+        assert_eq!(engine.config().rules.get("app.b"), None);
+        assert_eq!(
+            engine.config().rules.get("app.c").map(String::as_str),
+            Some("input.jp")
+        );
+        let exported = engine.export_sync_document("macos");
+        assert_eq!(exported.rules["app.b"].input_id, None);
+        assert_eq!(exported.rules["app.b"].updated_at_ms, remote_ts);
+        assert_eq!(exported.rules["app.c"].input_id.as_deref(), Some("input.jp"));
+        assert_eq!(exported.rules["app.c"].updated_at_ms, remote_ts);
+    }
+
+    #[test]
+    fn undo_prunes_apps_overwritten_by_remote_merge() {
+        let mut engine =
+            SwitchEngine::new(PersistedConfig::default(), Some("com.test.self".to_owned()));
+        engine.batch_set_rule(
+            &["app.a".to_owned(), "app.b".to_owned()],
+            Some("input.us".to_owned()),
+        );
+        let local_b_ts = engine.config().rule_revisions["app.b"].updated_at_ms;
+        let remote_ts = local_b_ts + 10_000;
+        let remote_doc = SyncDocument {
+            schema_version: 1,
+            platform: "macos".to_owned(),
+            rules: BTreeMap::from([(
+                "app.b".to_owned(),
+                RuleRevision {
+                    input_id: Some("input.remote".to_owned()),
+                    app_name: "app.b".to_owned(),
+                    updated_at_ms: remote_ts,
+                    updated_by: "remote-mac".to_owned(),
+                },
+            )]),
+        };
+        engine
+            .merge_sync_document(&remote_doc, "macos", remote_ts + 1)
+            .expect("merge remote doc");
+
+        let undone = engine.undo();
+        assert_eq!(undone.updated, 1);
+        assert_eq!(engine.config().rules.get("app.a"), None);
+        assert_eq!(
+            engine.config().rules.get("app.b").map(String::as_str),
+            Some("input.remote")
+        );
+        assert_eq!(engine.config().rule_revisions["app.b"].updated_at_ms, remote_ts);
+    }
+
+    #[test]
+    fn target_summary_strips_query_and_fragment_from_urls() {
+        let mut settings = SyncSettings::default();
+        settings.active_backend = Some(SyncBackendKind::Azure);
+        settings.azure.container_url =
+            "https://acct.blob.core.windows.net/container?sv=2024&sig=TOPSECRET#frag".to_owned();
+        assert_eq!(
+            target_summary(&settings).as_deref(),
+            Some("azure://acct.blob.core.windows.net/container")
+        );
+
+        settings.active_backend = Some(SyncBackendKind::Webdav);
+        settings.webdav.url = "https://dav.example.com/dav/?token=secret#part".to_owned();
+        assert_eq!(
+            target_summary(&settings).as_deref(),
+            Some("webdav://dav.example.com/dav")
+        );
     }
 }
