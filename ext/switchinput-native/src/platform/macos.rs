@@ -69,6 +69,10 @@ const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: CGEventType = 0xFFFF_FFFF;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 const K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_COALESCE: CFIndex = 2;
+const K_CF_RUN_LOOP_RUN_FINISHED: i32 = 1;
+const K_CF_RUN_LOOP_RUN_STOPPED: i32 = 2;
+const MAIN_SWITCH_TIMEOUT: Duration = Duration::from_millis(2_500);
+const MAIN_QUERY_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
@@ -134,6 +138,7 @@ unsafe extern "C" {
         port: CFMachPortRef,
         order: CFIndex,
     ) -> CFRunLoopSourceRef;
+    fn CFMachPortIsValid(port: CFMachPortRef) -> Boolean;
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFNotificationCenterGetDistributedCenter() -> CFNotificationCenterRef;
     fn CFNotificationCenterAddObserver(
@@ -291,37 +296,65 @@ fn run_on_main_async<F: FnOnce() + Send + 'static>(func: F) {
     }
 }
 
-fn run_on_main_timeout<R, F>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainDispatchError {
+    Cancelled,
+    Timeout,
+}
+
+enum DispatchState<R> {
+    Pending,
+    Running,
+    Completed(R),
+    Cancelled,
+}
+
+fn dispatch_and_wait<R, D, F>(
     timeout: Duration,
     cancel: Option<&Arc<AtomicBool>>,
+    dispatcher: D,
     func: F,
-) -> Result<R, &'static str>
+) -> Result<R, MainDispatchError>
 where
     R: Send + 'static,
+    D: FnOnce(Box<dyn FnOnce() + Send + 'static>),
     F: FnOnce() -> R + Send + 'static,
 {
-    if is_main_thread() {
-        return Ok(func());
-    }
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        return Err("cancelled");
+        return Err(MainDispatchError::Cancelled);
     }
 
-    let state = Arc::new((Mutex::new(None::<R>), Condvar::new()));
-    let abandoned = Arc::new(AtomicBool::new(false));
+    let state = Arc::new((Mutex::new(DispatchState::<R>::Pending), Condvar::new()));
     let state_bg = Arc::clone(&state);
-    let abandoned_bg = Arc::clone(&abandoned);
+    let cancel_bg = cancel.map(Arc::clone);
 
-    run_on_main_async(move || {
-        if abandoned_bg.load(Ordering::SeqCst) {
-            return;
+    dispatcher(Box::new(move || {
+        {
+            let mut guard = state_bg
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !matches!(*guard, DispatchState::Pending) {
+                return;
+            }
+            if cancel_bg
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                *guard = DispatchState::Cancelled;
+                state_bg.1.notify_one();
+                return;
+            }
+            *guard = DispatchState::Running;
         }
         let value = func();
-        if let Ok(mut guard) = state_bg.0.lock() {
-            *guard = Some(value);
-            state_bg.1.notify_one();
-        }
-    });
+        let mut guard = state_bg
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = DispatchState::Completed(value);
+        state_bg.1.notify_one();
+    }));
 
     let deadline = Instant::now() + timeout;
     let mut guard = state
@@ -329,25 +362,54 @@ where
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     loop {
-        if let Some(value) = guard.take() {
-            return Ok(value);
+        match std::mem::replace(&mut *guard, DispatchState::Pending) {
+            DispatchState::Completed(value) => return Ok(value),
+            DispatchState::Cancelled => {
+                *guard = DispatchState::Cancelled;
+                return Err(MainDispatchError::Cancelled);
+            }
+            DispatchState::Running => {
+                *guard = DispatchState::Running;
+                let (next_guard, _) = state
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(25))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next_guard;
+            }
+            DispatchState::Pending => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    *guard = DispatchState::Cancelled;
+                    return Err(MainDispatchError::Cancelled);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    *guard = DispatchState::Cancelled;
+                    return Err(MainDispatchError::Timeout);
+                }
+                let slice = (deadline - now).min(Duration::from_millis(25));
+                let (next_guard, _) = state
+                    .1
+                    .wait_timeout(guard, slice)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next_guard;
+            }
         }
-        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            abandoned.store(true, Ordering::SeqCst);
-            return Err("cancelled");
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            abandoned.store(true, Ordering::SeqCst);
-            return Err("timeout");
-        }
-        let slice = (deadline - now).min(Duration::from_millis(25));
-        let (next_guard, _) = state
-            .1
-            .wait_timeout(guard, slice)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard = next_guard;
     }
+}
+
+fn run_on_main_timeout<R, F>(
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+    func: F,
+) -> Result<R, MainDispatchError>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    if is_main_thread() {
+        return Ok(func());
+    }
+    dispatch_and_wait(timeout, cancel, |task| run_on_main_async(task), func)
 }
 
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -897,39 +959,68 @@ struct RunLoopHandle(CFRunLoopRef);
 // SAFETY: CFRunLoopStop is documented by Apple as thread-safe.
 unsafe impl Send for RunLoopHandle {}
 
+#[cfg(test)]
+struct TapPortHandle(CFMachPortRef);
+#[cfg(test)]
+// SAFETY: CFMachPortInvalidate is thread-safe and only used while tap_thread holds the port alive.
+unsafe impl Send for TapPortHandle {}
+
+struct TapActiveGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for TapActiveGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
 struct EventTapHandle {
     run_loop: Arc<Mutex<Option<RunLoopHandle>>>,
+    #[cfg(test)]
+    tap_port: Arc<Mutex<Option<TapPortHandle>>>,
+    active: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl EventTapHandle {
     fn spawn(tx: mpsc::Sender<PlatformEvent>, stop_flag: Arc<AtomicBool>) -> Option<Self> {
+        Self::spawn_with_creator(tx, stop_flag, create_session_event_tap)
+    }
+
+    fn spawn_with_creator<C>(
+        tx: mpsc::Sender<PlatformEvent>,
+        stop_flag: Arc<AtomicBool>,
+        create_tap: C,
+    ) -> Option<Self>
+    where
+        C: FnOnce(*mut c_void) -> CFMachPortRef + Send + 'static,
+    {
         let run_loop: Arc<Mutex<Option<RunLoopHandle>>> = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let tap_port: Arc<Mutex<Option<TapPortHandle>>> = Arc::new(Mutex::new(None));
+        let active = Arc::new(AtomicBool::new(false));
         let tap_rl_holder = Arc::clone(&run_loop);
+        #[cfg(test)]
+        let tap_port_holder = Arc::clone(&tap_port);
+        let tap_active = Arc::clone(&active);
         let tap_stop = Arc::clone(&stop_flag);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
         let thread = thread::Builder::new()
             .name("switchinput-cg-tap".into())
             .spawn(move || {
                 if tap_stop.load(Ordering::SeqCst) {
+                    let _ = ready_tx.send(false);
                     return;
                 }
-                let mask: CGEventMask = 1u64 << K_CG_EVENT_KEY_DOWN;
                 let mut ctx = Box::new(TapContext {
                     tx,
                     tap_port: ptr::null(),
                 });
                 let ctx_ptr = (&mut *ctx as *mut TapContext).cast::<c_void>();
-                let tap = unsafe {
-                    CGEventTapCreate(
-                        K_CG_SESSION_EVENT_TAP,
-                        K_CG_HEAD_INSERT_EVENT_TAP,
-                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                        mask,
-                        event_tap_callback,
-                        ctx_ptr,
-                    )
-                };
+                let tap = create_tap(ctx_ptr);
                 if tap.is_null() {
+                    let _ = ready_tx.send(false);
                     return;
                 }
                 ctx.tap_port = tap;
@@ -939,6 +1030,7 @@ impl EventTapHandle {
                         CFMachPortInvalidate(tap);
                         CFRelease(tap);
                     }
+                    let _ = ready_tx.send(false);
                     return;
                 }
                 let current_rl = unsafe { CFRunLoopGetCurrent() };
@@ -949,6 +1041,7 @@ impl EventTapHandle {
                             CFRelease(source);
                             CFRelease(tap);
                         }
+                        let _ = ready_tx.send(false);
                         return;
                     };
                     if tap_stop.load(Ordering::SeqCst) {
@@ -957,16 +1050,39 @@ impl EventTapHandle {
                             CFRelease(source);
                             CFRelease(tap);
                         }
+                        let _ = ready_tx.send(false);
                         return;
                     }
                     *rl_guard = Some(RunLoopHandle(current_rl));
                 }
+                #[cfg(test)]
+                if let Ok(mut port_guard) = tap_port_holder.lock() {
+                    *port_guard = Some(TapPortHandle(tap));
+                }
+                tap_active.store(true, Ordering::SeqCst);
+                let _active_guard = TapActiveGuard {
+                    active: Arc::clone(&tap_active),
+                };
                 unsafe {
                     CFRunLoopAddSource(current_rl, source, kCFRunLoopCommonModes);
                     CGEventTapEnable(tap, true);
+                }
+                let _ = ready_tx.send(true);
+                unsafe {
                     while !tap_stop.load(Ordering::SeqCst) {
-                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
+                        let status = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
+                        if status == K_CF_RUN_LOOP_RUN_FINISHED
+                            || status == K_CF_RUN_LOOP_RUN_STOPPED
+                            || CFMachPortIsValid(tap) == 0
+                        {
+                            break;
+                        }
                     }
+                }
+                tap_active.store(false, Ordering::SeqCst);
+                #[cfg(test)]
+                if let Ok(mut port_guard) = tap_port_holder.lock() {
+                    *port_guard = None;
                 }
                 if let Ok(mut rl_guard) = tap_rl_holder.lock() {
                     *rl_guard = None;
@@ -979,10 +1095,39 @@ impl EventTapHandle {
                 }
             })
             .ok()?;
-        Some(Self {
-            run_loop,
-            thread: Some(thread),
-        })
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => Some(Self {
+                run_loop,
+                #[cfg(test)]
+                tap_port,
+                active,
+                thread: Some(thread),
+            }),
+            _ => {
+                if let Ok(mut rl_guard) = run_loop.lock()
+                    && let Some(rl) = rl_guard.take()
+                {
+                    unsafe { CFRunLoopStop(rl.0) };
+                }
+                let _ = thread.join();
+                None
+            }
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn invalidate_port_for_test(&self) -> bool {
+        if let Ok(port_guard) = self.tap_port.lock()
+            && let Some(port) = port_guard.as_ref()
+        {
+            unsafe { CFMachPortInvalidate(port.0) };
+            return true;
+        }
+        false
     }
 
     fn stop(&mut self) {
@@ -994,6 +1139,21 @@ impl EventTapHandle {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+fn create_session_event_tap(ctx_ptr: *mut c_void) -> CFMachPortRef {
+    let mask: CGEventMask = 1u64 << K_CG_EVENT_KEY_DOWN;
+    unsafe {
+        CGEventTapCreate(
+            K_CG_SESSION_EVENT_TAP,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+            mask,
+            event_tap_callback,
+            ctx_ptr,
+        )
     }
 }
 
@@ -1008,6 +1168,7 @@ struct MonitorHandles {
 pub struct MacOsBackend {
     monitoring: AtomicBool,
     handles: Mutex<Option<MonitorHandles>>,
+    active_stop: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl MacOsBackend {
@@ -1015,14 +1176,15 @@ impl MacOsBackend {
         Self {
             monitoring: AtomicBool::new(false),
             handles: Mutex::new(None),
+            active_stop: Mutex::new(None),
         }
     }
 
     fn active_stop_flag(&self) -> Option<Arc<AtomicBool>> {
-        self.handles
+        self.active_stop
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|handles| Arc::clone(&handles.stop_flag)))
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
     }
 }
 
@@ -1034,7 +1196,7 @@ impl PlatformBackend for MacOsBackend {
     fn current_input_source_id(&self) -> Option<String> {
         let stop_flag = self.active_stop_flag();
         run_on_main_timeout(
-            Duration::from_millis(500),
+            MAIN_QUERY_TIMEOUT,
             stop_flag.as_ref(),
             current_input_source_id_on_main,
         )
@@ -1046,15 +1208,15 @@ impl PlatformBackend for MacOsBackend {
         let target = input_id.to_owned();
         let stop_flag = self.active_stop_flag();
         match run_on_main_timeout(
-            Duration::from_millis(500),
+            MAIN_SWITCH_TIMEOUT,
             stop_flag.as_ref(),
             move || select_input_source_on_main(&target),
         ) {
             Ok(result) => result,
-            Err("cancelled") => Err(format!(
+            Err(MainDispatchError::Cancelled) => Err(format!(
                 "Monitoring stopped before switching input source: {input_id}"
             )),
-            Err(_) => Err(format!(
+            Err(MainDispatchError::Timeout) => Err(format!(
                 "Timed out waiting for main thread to switch input source: {input_id}"
             )),
         }
@@ -1077,35 +1239,58 @@ impl PlatformBackend for MacOsBackend {
     fn list_installed_apps(&self) -> Vec<AppEntry> {
         let mut apps: BTreeMap<String, AppEntry> = BTreeMap::new();
 
-        let running = run_on_main_sync(|| {
+        let running_raw: Vec<(String, String, Option<String>)> = run_on_main_sync(|| {
             let workspace = NSWorkspace::sharedWorkspace();
             let list = workspace.runningApplications();
             let mut entries = Vec::new();
             for idx in 0..list.count() {
                 let app = list.objectAtIndex(idx);
-                if app.activationPolicy() == NSApplicationActivationPolicy::Regular
-                    && let Some(mut entry) = running_app_to_entry(&app)
-                {
-                    if let Some(bundle_path) = app
+                if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
+                    let id = app
+                        .bundleIdentifier()
+                        .map(|value| value.to_string())
+                        .or_else(|| {
+                            app.executableURL()
+                                .and_then(|url| url.path())
+                                .map(|path| path.to_string())
+                        });
+                    let Some(id) = id.filter(|value| !value.trim().is_empty()) else {
+                        continue;
+                    };
+                    let name = app
+                        .localizedName()
+                        .map(|value| value.to_string())
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| id.clone());
+                    let bundle_path = app
                         .bundleURL()
                         .and_then(|url| url.path())
-                        .map(|path| path.to_string())
-                    {
-                        let (use_count, last_used_ms) = read_md_item_usage(&bundle_path);
-                        entry.use_count = use_count;
-                        entry.last_used_ms = last_used_ms;
-                        if entry.icon_uri.is_none() {
-                            let app_id = entry.id.clone();
-                            entry.icon_uri = cache_app_icon_uri(&app_id, &bundle_path);
-                        }
-                    }
-                    entries.push(entry);
+                        .map(|path| path.to_string());
+                    entries.push((id, name, bundle_path));
                 }
             }
             entries
         });
-        for entry in running {
-            merge_app(&mut apps, entry);
+        for (id, name, bundle_path) in running_raw {
+            let (use_count, last_used_ms, icon_uri) = match bundle_path.as_deref() {
+                Some(path) => {
+                    let (use_count, last_used_ms) = read_md_item_usage(path);
+                    let icon_uri = cache_app_icon_uri(&id, path);
+                    (use_count, last_used_ms, icon_uri)
+                }
+                None => (0, 0, None),
+            };
+            merge_app(
+                &mut apps,
+                AppEntry {
+                    id,
+                    name,
+                    use_count,
+                    last_used_ms,
+                    icon_uri,
+                    is_running: true,
+                },
+            );
         }
 
         let mut search_dirs = vec![
@@ -1213,6 +1398,9 @@ impl PlatformBackend for MacOsBackend {
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut active_stop) = self.active_stop.lock() {
+            *active_stop = Some(Arc::clone(&stop_flag));
+        }
         let (tx, rx) = mpsc::channel::<PlatformEvent>();
 
         let worker_stop = Arc::clone(&stop_flag);
@@ -1338,6 +1526,14 @@ impl PlatformBackend for MacOsBackend {
         if let Some(handle) = handles.worker_thread.take() {
             let _ = handle.join();
         }
+        if let Ok(mut active_stop) = self.active_stop.lock() {
+            if active_stop
+                .as_ref()
+                .is_some_and(|flag| Arc::ptr_eq(flag, &handles.stop_flag))
+            {
+                *active_stop = None;
+            }
+        }
     }
 
     fn is_monitoring(&self) -> bool {
@@ -1348,7 +1544,12 @@ impl PlatformBackend for MacOsBackend {
         self.handles
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|handles| handles.event_tap.is_some()))
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .and_then(|handles| handles.event_tap.as_ref())
+                    .map(EventTapHandle::is_alive)
+            })
             .unwrap_or(false)
     }
 
@@ -1376,9 +1577,11 @@ mod tests {
     use super::{
         CFDateCreate, CFNumberCreate, CFRelease, CFTypeRef, K_CF_NUMBER_SINT64_TYPE,
         CFURLCreateWithFileSystemPath, CFURLCreateWithFileSystemPathRelativeToBase,
-        EventTapHandle, MacOsBackend, PlatformBackend, cache_input_source_icon_uri_in_dir,
-        cf_date_to_unix_ms, cf_number_to_u64, cf_url_to_file_path, create_cf_string, fnv1a64,
-        fnv1a64_pair, is_macos_char_keycode, read_md_item_usage, unix_ms_from_cf_absolute_time,
+        CGPreflightListenEventAccess, EventTapHandle, MAIN_SWITCH_TIMEOUT, MacOsBackend,
+        MainDispatchError, PlatformBackend, cache_input_source_icon_uri_in_dir,
+        cf_date_to_unix_ms, cf_number_to_u64, cf_url_to_file_path, create_cf_string,
+        dispatch_and_wait, fnv1a64, fnv1a64_pair, is_macos_char_keycode, read_md_item_usage,
+        unix_ms_from_cf_absolute_time,
     };
 
     #[test]
@@ -1527,6 +1730,9 @@ mod tests {
 
     #[test]
     fn event_tap_rapid_start_and_stop_does_not_deadlock() {
+        if !unsafe { CGPreflightListenEventAccess() } {
+            return;
+        }
         let started = Instant::now();
         for _ in 0..25 {
             let (tx, _rx) = mpsc::channel();
@@ -1534,14 +1740,120 @@ mod tests {
             let Some(mut tap) = EventTapHandle::spawn(tx, Arc::clone(&stop_flag)) else {
                 panic!("event tap thread should spawn");
             };
+            assert!(tap.is_alive());
             stop_flag.store(true, Ordering::SeqCst);
             tap.stop();
+            assert!(!tap.is_alive());
         }
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "rapid event tap start/stop took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn failed_event_tap_creation_returns_none_instead_of_false_alive_handle() {
+        let (tx, _rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let handle = EventTapHandle::spawn_with_creator(tx, stop_flag, |_| ptr::null());
+        assert!(handle.is_none());
+    }
+
+    #[test]
+    fn invalidated_event_tap_port_exits_promptly_and_reports_not_alive() {
+        if !unsafe { CGPreflightListenEventAccess() } {
+            return;
+        }
+        let (tx, _rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut tap = EventTapHandle::spawn(tx, stop_flag).expect("event tap should start");
+        assert!(tap.is_alive());
+        assert!(tap.invalidate_port_for_test());
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while tap.is_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !tap.is_alive(),
+            "event tap must exit and report not alive after CFMachPortInvalidate"
+        );
+        tap.stop();
+    }
+
+    #[test]
+    fn dispatch_and_wait_survives_busy_spell_and_cancels_cleanly_without_split_brain() {
+        let busy_result = dispatch_and_wait(
+            MAIN_SWITCH_TIMEOUT,
+            None,
+            |task| {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(700));
+                    task();
+                });
+            },
+            || Ok::<_, String>("switched"),
+        );
+        assert_eq!(busy_result, Ok(Ok("switched")));
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let ran_after_cancel = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran_after_cancel);
+        let cancel_clone = Arc::clone(&cancel_flag);
+        let (tx_task, rx_task) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cancel_clone.store(true, Ordering::SeqCst);
+        });
+        let cancel_result = dispatch_and_wait(
+            MAIN_SWITCH_TIMEOUT,
+            Some(&cancel_flag),
+            |task| {
+                let _ = tx_task.send(task);
+            },
+            move || {
+                ran_clone.store(true, Ordering::SeqCst);
+                Ok::<_, String>(())
+            },
+        );
+        cancel_thread.join().expect("cancel thread");
+        assert_eq!(cancel_result, Err(MainDispatchError::Cancelled));
+        rx_task.recv().expect("queued task")();
+        assert!(!ran_after_cancel.load(Ordering::SeqCst));
+
+        let running_result = dispatch_and_wait(
+            Duration::from_millis(50),
+            None,
+            |task| {
+                thread::spawn(move || {
+                    task();
+                });
+            },
+            || {
+                thread::sleep(Duration::from_millis(120));
+                Ok::<_, String>("completed-while-running")
+            },
+        );
+        assert_eq!(running_result, Ok(Ok("completed-while-running")));
+
+        let ran_after_timeout = Arc::new(AtomicBool::new(false));
+        let ran_timeout_clone = Arc::clone(&ran_after_timeout);
+        let (tx_late, rx_late) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+        let timeout_result = dispatch_and_wait(
+            Duration::from_millis(40),
+            None,
+            |task| {
+                let _ = tx_late.send(task);
+            },
+            move || {
+                ran_timeout_clone.store(true, Ordering::SeqCst);
+                Ok::<_, String>(())
+            },
+        );
+        assert_eq!(timeout_result, Err(MainDispatchError::Timeout));
+        rx_late.recv().expect("late task")();
+        assert!(!ran_after_timeout.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1558,7 +1870,7 @@ mod tests {
             "expected Err for invalid input source on background thread, got {result:?}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(4),
             "select_input_source should finish promptly, took {:?}",
             started.elapsed()
         );
