@@ -289,19 +289,22 @@ fn persist_config_parts(
     storage: &Option<ConfigStorage>,
     stats_dirty: &Arc<AtomicBool>,
 ) {
-    stats_dirty.store(false, Ordering::SeqCst);
     let Some(storage) = storage else {
+        stats_dirty.store(false, Ordering::SeqCst);
         return;
     };
-    let snapshot = engine
-        .lock()
-        .ok()
-        .map(|engine| engine.config().clone());
-    if let Some(config) = snapshot
-        && let Err(err) = storage.save(&config)
-        && let Ok(mut engine) = engine.lock()
-    {
-        engine.set_last_error(Some(err));
+    let result = storage.save_with(|| {
+        let Ok(engine) = engine.lock() else {
+            return None;
+        };
+        stats_dirty.store(false, Ordering::SeqCst);
+        Some(engine.config().clone())
+    });
+    if let Err(err) = result {
+        stats_dirty.store(true, Ordering::SeqCst);
+        if let Ok(mut engine) = engine.lock() {
+            engine.set_last_error(Some(err));
+        }
     }
 }
 
@@ -310,8 +313,27 @@ fn flush_dirty_config_parts(
     storage: &Option<ConfigStorage>,
     stats_dirty: &Arc<AtomicBool>,
 ) {
-    if stats_dirty.load(Ordering::SeqCst) {
-        persist_config_parts(engine, storage, stats_dirty);
+    if !stats_dirty.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(storage) = storage else {
+        stats_dirty.store(false, Ordering::SeqCst);
+        return;
+    };
+    let result = storage.save_with(|| {
+        let Ok(engine) = engine.lock() else {
+            return None;
+        };
+        if !stats_dirty.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        Some(engine.config().clone())
+    });
+    if let Err(err) = result {
+        stats_dirty.store(true, Ordering::SeqCst);
+        if let Ok(mut engine) = engine.lock() {
+            engine.set_last_error(Some(err));
+        }
     }
 }
 
@@ -503,8 +525,11 @@ impl SwitchInputBridge {
         self.inner.sync_discovered_apps();
         self.inner.sync_platform_inputs();
         let permission = self.inner.backend.permission_status();
-        if permission.supported && permission.input_monitoring_granted && self.inner.backend.is_monitoring() {
-            // Re-attach monitor cleanly if permission was just granted.
+        if permission.supported
+            && permission.input_monitoring_granted
+            && self.inner.backend.is_monitoring()
+            && !self.inner.backend.has_key_listener()
+        {
             self.inner.backend.stop_monitoring();
             self.inner.start_monitor();
         }
@@ -769,6 +794,10 @@ mod tests {
         current_queries: AtomicU32,
         frontmost: Mutex<Option<AppEntry>>,
         monitoring: AtomicBool,
+        key_listener_active: AtomicBool,
+        start_calls: AtomicU32,
+        stop_calls: AtomicU32,
+        fail_select_target: Mutex<Option<String>>,
     }
 
     impl EventBackend {
@@ -779,6 +808,10 @@ mod tests {
                 current_queries: AtomicU32::new(0),
                 frontmost: Mutex::new(frontmost),
                 monitoring: AtomicBool::new(false),
+                key_listener_active: AtomicBool::new(true),
+                start_calls: AtomicU32::new(0),
+                stop_calls: AtomicU32::new(0),
+                fail_select_target: Mutex::new(None),
             }
         }
 
@@ -818,6 +851,16 @@ mod tests {
         }
 
         fn select_input_source(&self, input_id: &str) -> Result<(), String> {
+            if self
+                .fail_select_target
+                .lock()
+                .ok()
+                .and_then(|target| target.clone())
+                .as_deref()
+                == Some(input_id)
+            {
+                return Err(format!("Input source unavailable: {input_id}"));
+            }
             if let Ok(mut current) = self.current.lock() {
                 *current = Some(input_id.to_owned());
             }
@@ -852,15 +895,21 @@ mod tests {
         fn start_monitoring(&self, callback: EventCallback) -> Result<(), String> {
             *self.callback.lock().map_err(|_| "callback lock".to_owned())? = Some(callback);
             self.monitoring.store(true, Ordering::SeqCst);
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
         fn stop_monitoring(&self) {
             self.monitoring.store(false, Ordering::SeqCst);
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
         }
 
         fn is_monitoring(&self) -> bool {
             self.monitoring.load(Ordering::SeqCst)
+        }
+
+        fn has_key_listener(&self) -> bool {
+            self.is_monitoring() && self.key_listener_active.load(Ordering::SeqCst)
         }
 
         fn pushes_input_source_changes(&self) -> bool {
@@ -1138,5 +1187,93 @@ mod tests {
         drop(bridge);
         drop(inner);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_auto_switch_preserves_current_input_id_and_records_error() {
+        let invalid_ime = "com.invalid.disabled.ime";
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            None,
+        ));
+        *backend.fail_select_target.lock().expect("fail target lock") =
+            Some(invalid_ime.to_owned());
+
+        let mut engine = SwitchEngine::new(
+            PersistedConfig::default(),
+            Some("com.switchinput.app".into()),
+        );
+        engine.set_rule("com.example.App", Some(invalid_ime.into()));
+        let inner = Arc::new(BridgeInner {
+            engine: Arc::new(Mutex::new(engine)),
+            backend: backend.clone(),
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+        });
+        inner.sync_platform_inputs();
+        inner.start_monitor();
+        let callback = backend.callback();
+
+        callback(PlatformEvent::AppActivated(app_entry(
+            "com.example.App",
+            "Example",
+            0,
+        )));
+        callback(PlatformEvent::KeyPressed(KeyEventInfo {
+            is_char_key: true,
+            has_cmd: false,
+            has_ctrl: false,
+            has_alt: false,
+            is_autorepeat: false,
+        }));
+
+        let engine = inner.engine.lock().expect("engine lock");
+        assert_eq!(
+            engine.current_input_id(),
+            Some("com.apple.keylayout.ABC")
+        );
+        assert_eq!(
+            engine
+                .snapshot(backend.permission_status(), true)
+                .last_error
+                .as_deref(),
+            Some("Input source unavailable: com.invalid.disabled.ime")
+        );
+        assert_eq!(
+            engine.config().stats["com.example.App"].counts(),
+            std::collections::BTreeMap::from([("com.apple.keylayout.ABC".into(), 1)])
+        );
+    }
+
+    #[test]
+    fn refresh_only_restarts_monitor_when_key_listener_is_missing() {
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            None,
+        ));
+        let inner = Arc::new(BridgeInner {
+            engine: Arc::new(Mutex::new(SwitchEngine::new(
+                PersistedConfig::default(),
+                None,
+            ))),
+            backend: backend.clone(),
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+        });
+        let bridge = SwitchInputBridge { inner };
+        bridge.start();
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 0);
+
+        let _ = bridge.refresh();
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 0);
+
+        backend.key_listener_active.store(false, Ordering::SeqCst);
+        let _ = bridge.refresh();
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
     }
 }

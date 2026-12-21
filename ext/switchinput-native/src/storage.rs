@@ -1,16 +1,24 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::model::PersistedConfig;
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct ConfigStorage {
     path: PathBuf,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl ConfigStorage {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn default_location() -> Self {
@@ -48,18 +56,55 @@ impl ConfigStorage {
         }
     }
 
+    #[allow(dead_code)]
     pub fn save(&self, config: &PersistedConfig) -> Result<(), String> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.write_config_locked(config)
+    }
+
+    pub fn save_with<F>(&self, capture: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Option<PersistedConfig>,
+    {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(config) = capture() else {
+            return Ok(());
+        };
+        self.write_config_locked(&config)
+    }
+
+    fn write_config_locked(&self, config: &PersistedConfig) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("Failed to create config directory: {err}"))?;
         }
         let payload = serde_json::to_string_pretty(config)
             .map_err(|err| format!("Failed to serialize config: {err}"))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, payload)
-            .map_err(|err| format!("Failed to write temporary config file: {err}"))?;
-        fs::rename(&tmp_path, &self.path)
-            .map_err(|err| format!("Failed to replace config file: {err}"))?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.json");
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+        let tmp_path = match self.path.parent() {
+            Some(parent) => parent.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+        if let Err(err) = fs::write(&tmp_path, payload) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write temporary config file: {err}"));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to replace config file: {err}"));
+        }
         Ok(())
     }
 }
@@ -202,5 +247,68 @@ mod tests {
         assert!(loaded.stats.is_empty());
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn concurrent_saves_succeed_without_corrupting_config_or_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchinput-storage-race-{}-{}",
+            std::process::id(),
+            NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.json");
+        let storage_shared = ConfigStorage::new(path.clone());
+        let storage_cloned = storage_shared.clone();
+        let storage_separate = ConfigStorage::new(path.clone());
+
+        let mut cfg_a = PersistedConfig::default();
+        for index in 0..50 {
+            cfg_a.rules.insert(
+                format!("com.example.app{index}"),
+                "com.apple.keylayout.ABC".into(),
+            );
+        }
+        let mut cfg_b = PersistedConfig::default();
+        cfg_b.rules.insert(
+            "com.tencent.xinWeChat".into(),
+            "com.apple.inputmethod.SCIM.ITABC".into(),
+        );
+
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..120 {
+                storage_shared.save(&cfg_a).expect("shared save A");
+            }
+        });
+        let cfg_b_cloned = cfg_b.clone();
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..120 {
+                storage_cloned.save(&cfg_b_cloned).expect("cloned save B");
+            }
+        });
+        let t3 = std::thread::spawn(move || {
+            for _ in 0..80 {
+                let (_, warning) = storage_separate.load();
+                assert!(warning.is_none(), "concurrent load warning: {warning:?}");
+                storage_separate.save(&cfg_b).expect("separate save B");
+            }
+        });
+        t1.join().expect("t1 join");
+        t2.join().expect("t2 join");
+        t3.join().expect("t3 join");
+
+        let (loaded, warning) = ConfigStorage::new(path.clone()).load();
+        assert!(warning.is_none());
+        assert!(loaded.rules.len() == 50 || loaded.rules.len() == 1);
+
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

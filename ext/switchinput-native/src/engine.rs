@@ -38,7 +38,10 @@ pub struct SwitchEngine {
 }
 
 impl SwitchEngine {
-    pub fn new(config: PersistedConfig, self_app_id: Option<String>) -> Self {
+    pub fn new(mut config: PersistedConfig, self_app_id: Option<String>) -> Self {
+        for app in config.apps.values_mut() {
+            app.is_running = false;
+        }
         Self {
             config,
             discovered_apps: BTreeMap::new(),
@@ -136,6 +139,9 @@ impl SwitchEngine {
             return None;
         }
         if self.self_app_id.as_deref() == Some(app.id.as_str()) {
+            if self.current_visit.take().is_some() {
+                self.bump_revision();
+            }
             return None;
         }
         if let Some(visit) = &self.current_visit
@@ -195,10 +201,12 @@ impl SwitchEngine {
             .map(|(input_id, _)| input_id);
         let was_unseen = !self.config.apps.contains_key(&app_id);
 
+        let mut config_app = visit_app;
+        config_app.is_running = false;
         self.config
             .apps
             .entry(app_id.clone())
-            .or_insert_with(|| visit_app);
+            .or_insert(config_app);
         self.config
             .stats
             .entry(app_id.clone())
@@ -214,7 +222,7 @@ impl SwitchEngine {
         true
     }
 
-    pub fn recommended_input_for(&self, app_id: &str) -> Option<(String, u32)> {
+    fn leading_input_for(&self, app_id: &str) -> Option<(String, u32, u32)> {
         let stats = self.config.stats.get(app_id)?;
         let counts = stats.counts();
         if counts.is_empty() {
@@ -255,9 +263,25 @@ impl SwitchEngine {
                 count_a.cmp(count_b).then_with(|| id_b.cmp(id_a))
             })?;
 
+        Some((best_id, best_count, considered_total))
+    }
+
+    fn apply_rule_and_reset_if_conflicting(&mut self, app_id: &str, new_input_id: String) {
+        let conflicts = self
+            .leading_input_for(app_id)
+            .is_some_and(|(best_id, _, _)| best_id != new_input_id);
+        self.config.rules.insert(app_id.to_owned(), new_input_id);
+        if conflicts {
+            self.reset_stats_window(app_id);
+        }
+    }
+
+    pub fn recommended_input_for(&self, app_id: &str) -> Option<(String, u32)> {
+        let (best_id, best_count, considered_total) = self.leading_input_for(app_id)?;
+
         if let Some(configured_id) = self.config.rules.get(app_id) {
             if &best_id == configured_id
-                || best_count < HABIT_CHANGE_MIN_CHARS
+                || considered_total < HABIT_CHANGE_MIN_CHARS
                 || best_count.saturating_mul(HABIT_CHANGE_RATIO_DEN)
                     < considered_total.saturating_mul(HABIT_CHANGE_RATIO_NUM)
             {
@@ -363,10 +387,7 @@ impl SwitchEngine {
                     .apps
                     .entry(app_id.to_owned())
                     .or_insert(entry);
-                self.config.rules.insert(app_id.to_owned(), value);
-                if self.recommended_input_for(app_id).is_some() {
-                    self.reset_stats_window(app_id);
-                }
+                self.apply_rule_and_reset_if_conflicting(app_id, value);
             }
             None => {
                 self.config.rules.remove(app_id);
@@ -428,10 +449,7 @@ impl SwitchEngine {
                         .apps
                         .entry(app_id.clone())
                         .or_insert(entry);
-                    self.config.rules.insert(app_id.clone(), value.clone());
-                    if self.recommended_input_for(app_id).is_some() {
-                        self.reset_stats_window(app_id);
-                    }
+                    self.apply_rule_and_reset_if_conflicting(app_id, value.clone());
                 }
                 None => {
                     self.config.rules.remove(app_id);
@@ -487,12 +505,14 @@ impl SwitchEngine {
         let mut entry = app;
         entry.id = app_id.clone();
         entry.name = app_name;
+        entry.is_running = false;
         if let Some(discovered) = self.discovered_apps.get(&app_id) {
             merge_app_entry(&mut entry, discovered);
+            entry.is_running = false;
         }
         self.config.apps.insert(app_id.clone(), entry);
         if let Some(input_id) = normalized_input {
-            self.config.rules.insert(app_id, input_id);
+            self.apply_rule_and_reset_if_conflicting(&app_id, input_id);
         }
         self.bump_revision();
 
@@ -540,13 +560,16 @@ impl SwitchEngine {
             match merged_apps.entry(app.id.clone()) {
                 Entry::Vacant(entry) => {
                     let mut configured = app.clone();
+                    configured.is_running = false;
                     configured.icon_uri = normalized_icon_uri(configured.icon_uri.as_deref());
                     entry.insert(configured);
                 }
                 Entry::Occupied(mut entry) => {
+                    let discovered_running = entry.get().is_running;
                     let discovered_icon = normalized_icon_uri(entry.get().icon_uri.as_deref());
                     let configured_icon = normalized_icon_uri(app.icon_uri.as_deref());
                     merge_app_entry(entry.get_mut(), app);
+                    entry.get_mut().is_running = discovered_running;
                     entry.get_mut().icon_uri = discovered_icon.or(configured_icon);
                 }
             }
@@ -686,10 +709,13 @@ impl SwitchEngine {
 
     fn resolve_config_entry(&self, app_id: &str, fallback_name: &str) -> AppEntry {
         if let Some(existing) = self.config.apps.get(app_id) {
-            return existing.clone();
+            let mut entry = existing.clone();
+            entry.is_running = false;
+            return entry;
         }
         if let Some(discovered) = self.discovered_apps.get(app_id) {
             let mut entry = discovered.clone();
+            entry.is_running = false;
             let fallback_name = fallback_name.trim();
             if !fallback_name.is_empty()
                 && fallback_name != app_id
@@ -1715,5 +1741,143 @@ mod tests {
         assert_eq!(row("t1.input-3-high-use").use_count, 5_000);
         assert!(row("t2.running-high").is_running);
         assert!(!row("t2.stopped-recent").is_running);
+    }
+
+    #[test]
+    fn self_activation_clears_current_visit_and_retriggers_return_auto_switch() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(
+            PersistedConfig::default(),
+            Some("com.switchinput.app".into()),
+        );
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+        engine.set_rule("com.tencent.xinWeChat", Some(pinyin.into()));
+
+        assert_eq!(
+            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat")),
+            Some(pinyin.into())
+        );
+        let rev_before_self = engine.revision();
+        assert_eq!(
+            engine.on_app_activated(app("com.switchinput.app", "SwitchInput")),
+            None
+        );
+        assert_eq!(engine.revision(), rev_before_self + 1);
+
+        assert!(!engine.on_key_event(char_key(), Some(abc), 1_000));
+        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
+
+        assert_eq!(
+            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat")),
+            Some(pinyin.into())
+        );
+    }
+
+    #[test]
+    fn conflicting_rule_clears_sub_threshold_stats_across_set_batch_and_add_app() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+
+        let mut config = PersistedConfig::default();
+        config
+            .stats
+            .insert("app.single".into(), stats_from_runs(&[(pinyin, 20)], 100));
+        config
+            .stats
+            .insert("app.batch".into(), stats_from_runs(&[(pinyin, 20)], 100));
+        config
+            .stats
+            .insert("app.added".into(), stats_from_runs(&[(pinyin, 40)], 100));
+        let mut engine = SwitchEngine::new(config, None);
+        engine.sync_input_sources(sample_sources(), None);
+
+        assert_eq!(
+            engine.recommended_input_for("app.single"),
+            Some((pinyin.into(), 20))
+        );
+        engine.set_rule("app.single", Some(abc.into()));
+        assert!(!engine.config().stats.contains_key("app.single"));
+        engine.on_app_activated(app("app.single", "Single"));
+        for offset in 0..10 {
+            assert!(engine.on_key_event(char_key(), Some(pinyin), 200 + offset));
+        }
+        assert_eq!(engine.recommended_input_for("app.single"), None);
+        assert_eq!(engine.undo().updated, 1);
+        assert_eq!(
+            engine.recommended_input_for("app.single"),
+            Some((pinyin.into(), 20))
+        );
+
+        engine.batch_set_rule(&["app.batch".into()], Some(abc.into()));
+        assert!(!engine.config().stats.contains_key("app.batch"));
+        assert_eq!(engine.undo().updated, 1);
+        assert_eq!(
+            engine.recommended_input_for("app.batch"),
+            Some((pinyin.into(), 20))
+        );
+
+        engine.add_app(app("app.added", "Added"), Some(abc.into()));
+        assert!(!engine.config().stats.contains_key("app.added"));
+        assert_eq!(engine.recommended_input_for("app.added"), None);
+        assert_eq!(engine.undo().updated, 1);
+        assert_eq!(
+            engine.recommended_input_for("app.added"),
+            Some((pinyin.into(), 40))
+        );
+    }
+
+    #[test]
+    fn configured_habit_change_uses_total_chars_for_30_char_threshold() {
+        let app_id = "com.microsoft.VSCode";
+        let configured = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+
+        let case = |runs: &[(&str, u32)]| {
+            let mut config = PersistedConfig::default();
+            config.rules.insert(app_id.into(), configured.into());
+            config.stats.insert(app_id.into(), stats_from_runs(runs, 100));
+            let mut engine = SwitchEngine::new(config, None);
+            engine.sync_input_sources(sample_sources(), None);
+            engine.recommended_input_for(app_id)
+        };
+
+        assert_eq!(case(&[(pinyin, 24), (configured, 6)]), Some((pinyin.into(), 24)));
+        assert_eq!(case(&[(pinyin, 18), (configured, 12)]), Some((pinyin.into(), 18)));
+        assert_eq!(case(&[(pinyin, 17), (configured, 13)]), None);
+        assert_eq!(case(&[(pinyin, 29)]), None);
+    }
+
+    #[test]
+    fn snapshot_is_running_follows_discovered_apps_after_app_exits() {
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), None);
+        engine.sync_discovered_apps(vec![
+            running_app_with_usage("app.safari", "Safari", 10, 100),
+            app_with_usage("app.obsidian", "Obsidian", 500, 900),
+        ]);
+
+        engine.set_rule("app.safari", Some("com.apple.keylayout.ABC".into()));
+        engine.set_rule("app.safari", None);
+        assert!(!engine.config().apps["app.safari"].is_running);
+
+        engine.sync_discovered_apps(vec![
+            app_with_usage("app.safari", "Safari", 10, 100),
+            app_with_usage("app.obsidian", "Obsidian", 500, 900),
+        ]);
+        let snap = engine.snapshot(permission(), true);
+        let ids: Vec<&str> = snap.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["app.obsidian", "app.safari"]);
+        assert!(!snap.rows[1].is_running);
+
+        engine.sync_discovered_apps(vec![app_with_usage("app.obsidian", "Obsidian", 500, 900)]);
+        let snap_absent = engine.snapshot(permission(), true);
+        let safari = snap_absent
+            .rows
+            .iter()
+            .find(|row| row.id == "app.safari")
+            .expect("safari row should remain from config.apps");
+        assert!(!safari.is_running);
+        assert_eq!(snap_absent.rows[0].id, "app.obsidian");
     }
 }

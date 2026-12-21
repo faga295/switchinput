@@ -6,6 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,10 +27,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GetForegroundWindow,
     GetMessageW, GetWindowThreadProcessId, HHOOK, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    MSG, PostMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST,
-    WM_KEYDOWN, WM_QUIT,
+    MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WINEVENT_OUTOFCONTEXT, WM_IME_CONTROL, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_QUIT,
 };
 
 use crate::model::{AppEntry, InputSource, KeyEventInfo, PermissionStatus, derive_short_label};
@@ -442,11 +442,22 @@ impl PlatformBackend for WindowsBackend {
 
         let hook_thread_id = Arc::new(AtomicU32::new(0));
         let tid_slot = Arc::clone(&hook_thread_id);
+        let hook_stop = Arc::clone(&stop_flag);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
         let hook_thread = thread::Builder::new()
             .name("switchinput-win-hooks".into())
             .spawn(move || {
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                unsafe {
+                    PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                }
                 let tid = unsafe { GetCurrentThreadId() };
                 tid_slot.store(tid, Ordering::SeqCst);
+                let _ = ready_tx.send(tid);
+
+                if hook_stop.load(Ordering::SeqCst) {
+                    return;
+                }
 
                 let win_event_hook = unsafe {
                     SetWinEventHook(
@@ -456,7 +467,7 @@ impl PlatformBackend for WindowsBackend {
                         Some(win_event_proc),
                         0,
                         0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        WINEVENT_OUTOFCONTEXT,
                     )
                 };
                 let hmod = unsafe { GetModuleHandleW(ptr::null()) };
@@ -464,8 +475,9 @@ impl PlatformBackend for WindowsBackend {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
                 };
 
-                let mut msg: MSG = unsafe { std::mem::zeroed() };
-                while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+                while !hook_stop.load(Ordering::SeqCst)
+                    && unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0
+                {
                     unsafe {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -480,6 +492,7 @@ impl PlatformBackend for WindowsBackend {
                 }
             })
             .map_err(|err| format!("Failed to start Windows hook thread: {err}"))?;
+        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
 
         *guard = Some(MonitorHandles {
             hook_thread_id,

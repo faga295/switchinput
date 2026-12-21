@@ -4,8 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::AnyThread;
@@ -78,6 +79,7 @@ const K_CG_EVENT_FLAG_MASK_SECONDARY_FN: CGEventFlags = 0x0080_0000;
 unsafe extern "C" {
     static kCFBooleanTrue: CFBooleanRef;
     static kCFRunLoopCommonModes: CFStringRef;
+    static kCFRunLoopDefaultMode: CFStringRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
@@ -120,7 +122,12 @@ unsafe extern "C" {
     ) -> CFDictionaryRef;
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopRun();
+    fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRunInMode(
+        mode: CFStringRef,
+        seconds: f64,
+        return_after_source_handled: Boolean,
+    ) -> i32;
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFMachPortCreateRunLoopSource(
         allocator: CFAllocatorRef,
@@ -281,6 +288,65 @@ fn run_on_main_async<F: FnOnce() + Send + 'static>(func: F) {
     let raw = Box::into_raw(Box::new(func)).cast::<c_void>();
     unsafe {
         dispatch_async_f(&_dispatch_main_q as *const c_void, raw, trampoline::<F>);
+    }
+}
+
+fn run_on_main_timeout<R, F>(
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+    func: F,
+) -> Result<R, &'static str>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    if is_main_thread() {
+        return Ok(func());
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err("cancelled");
+    }
+
+    let state = Arc::new((Mutex::new(None::<R>), Condvar::new()));
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let state_bg = Arc::clone(&state);
+    let abandoned_bg = Arc::clone(&abandoned);
+
+    run_on_main_async(move || {
+        if abandoned_bg.load(Ordering::SeqCst) {
+            return;
+        }
+        let value = func();
+        if let Ok(mut guard) = state_bg.0.lock() {
+            *guard = Some(value);
+            state_bg.1.notify_one();
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut guard = state
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if let Some(value) = guard.take() {
+            return Ok(value);
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            abandoned.store(true, Ordering::SeqCst);
+            return Err("cancelled");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            abandoned.store(true, Ordering::SeqCst);
+            return Err("timeout");
+        }
+        let slice = (deadline - now).min(Duration::from_millis(25));
+        let (next_guard, _) = state
+            .1
+            .wait_timeout(guard, slice)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next_guard;
     }
 }
 
@@ -831,11 +897,110 @@ struct RunLoopHandle(CFRunLoopRef);
 // SAFETY: CFRunLoopStop is documented by Apple as thread-safe.
 unsafe impl Send for RunLoopHandle {}
 
+struct EventTapHandle {
+    run_loop: Arc<Mutex<Option<RunLoopHandle>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EventTapHandle {
+    fn spawn(tx: mpsc::Sender<PlatformEvent>, stop_flag: Arc<AtomicBool>) -> Option<Self> {
+        let run_loop: Arc<Mutex<Option<RunLoopHandle>>> = Arc::new(Mutex::new(None));
+        let tap_rl_holder = Arc::clone(&run_loop);
+        let tap_stop = Arc::clone(&stop_flag);
+        let thread = thread::Builder::new()
+            .name("switchinput-cg-tap".into())
+            .spawn(move || {
+                if tap_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let mask: CGEventMask = 1u64 << K_CG_EVENT_KEY_DOWN;
+                let mut ctx = Box::new(TapContext {
+                    tx,
+                    tap_port: ptr::null(),
+                });
+                let ctx_ptr = (&mut *ctx as *mut TapContext).cast::<c_void>();
+                let tap = unsafe {
+                    CGEventTapCreate(
+                        K_CG_SESSION_EVENT_TAP,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                        mask,
+                        event_tap_callback,
+                        ctx_ptr,
+                    )
+                };
+                if tap.is_null() {
+                    return;
+                }
+                ctx.tap_port = tap;
+                let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
+                if source.is_null() {
+                    unsafe {
+                        CFMachPortInvalidate(tap);
+                        CFRelease(tap);
+                    }
+                    return;
+                }
+                let current_rl = unsafe { CFRunLoopGetCurrent() };
+                {
+                    let Ok(mut rl_guard) = tap_rl_holder.lock() else {
+                        unsafe {
+                            CFMachPortInvalidate(tap);
+                            CFRelease(source);
+                            CFRelease(tap);
+                        }
+                        return;
+                    };
+                    if tap_stop.load(Ordering::SeqCst) {
+                        unsafe {
+                            CFMachPortInvalidate(tap);
+                            CFRelease(source);
+                            CFRelease(tap);
+                        }
+                        return;
+                    }
+                    *rl_guard = Some(RunLoopHandle(current_rl));
+                }
+                unsafe {
+                    CFRunLoopAddSource(current_rl, source, kCFRunLoopCommonModes);
+                    CGEventTapEnable(tap, true);
+                    while !tap_stop.load(Ordering::SeqCst) {
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
+                    }
+                }
+                if let Ok(mut rl_guard) = tap_rl_holder.lock() {
+                    *rl_guard = None;
+                }
+                unsafe {
+                    CFRunLoopRemoveSource(current_rl, source, kCFRunLoopCommonModes);
+                    CFMachPortInvalidate(tap);
+                    CFRelease(source);
+                    CFRelease(tap);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            run_loop,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(&mut self) {
+        if let Ok(mut rl_guard) = self.run_loop.lock()
+            && let Some(rl) = rl_guard.take()
+        {
+            unsafe { CFRunLoopStop(rl.0) };
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct MonitorHandles {
     observer: Option<ObserverToken>,
     input_source_observer: Option<usize>,
-    tap_run_loop: Arc<Mutex<Option<RunLoopHandle>>>,
-    tap_thread: Option<JoinHandle<()>>,
+    event_tap: Option<EventTapHandle>,
     worker_thread: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -852,6 +1017,13 @@ impl MacOsBackend {
             handles: Mutex::new(None),
         }
     }
+
+    fn active_stop_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.handles
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|handles| Arc::clone(&handles.stop_flag)))
+    }
 }
 
 impl PlatformBackend for MacOsBackend {
@@ -860,18 +1032,31 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn current_input_source_id(&self) -> Option<String> {
-        run_on_main_sync(current_input_source_id_on_main)
+        let stop_flag = self.active_stop_flag();
+        run_on_main_timeout(
+            Duration::from_millis(500),
+            stop_flag.as_ref(),
+            current_input_source_id_on_main,
+        )
+        .ok()
+        .flatten()
     }
 
     fn select_input_source(&self, input_id: &str) -> Result<(), String> {
         let target = input_id.to_owned();
-        if is_main_thread() {
-            select_input_source_on_main(&target)
-        } else {
-            run_on_main_async(move || {
-                let _ = select_input_source_on_main(&target);
-            });
-            Ok(())
+        let stop_flag = self.active_stop_flag();
+        match run_on_main_timeout(
+            Duration::from_millis(500),
+            stop_flag.as_ref(),
+            move || select_input_source_on_main(&target),
+        ) {
+            Ok(result) => result,
+            Err("cancelled") => Err(format!(
+                "Monitoring stopped before switching input source: {input_id}"
+            )),
+            Err(_) => Err(format!(
+                "Timed out waiting for main thread to switch input source: {input_id}"
+            )),
         }
     }
 
@@ -1035,7 +1220,7 @@ impl PlatformBackend for MacOsBackend {
         let worker_thread = thread::Builder::new()
             .name("switchinput-event-worker".into())
             .spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
+                while !worker_stop.load(Ordering::SeqCst) {
                     match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                         Ok(event) => worker_cb(event),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1090,55 +1275,8 @@ impl PlatformBackend for MacOsBackend {
         });
 
         // Start CGEventTap thread if input monitoring permission is granted
-        let tap_run_loop: Arc<Mutex<Option<RunLoopHandle>>> = Arc::new(Mutex::new(None));
-        let tap_thread = if unsafe { CGPreflightListenEventAccess() } {
-            let tap_rl_holder = Arc::clone(&tap_run_loop);
-            let tap_tx = tx.clone();
-            thread::Builder::new()
-                .name("switchinput-cg-tap".into())
-                .spawn(move || {
-                    let mask: CGEventMask = 1u64 << K_CG_EVENT_KEY_DOWN;
-                    let mut ctx = Box::new(TapContext {
-                        tx: tap_tx,
-                        tap_port: ptr::null(),
-                    });
-                    let ctx_ptr = (&mut *ctx as *mut TapContext).cast::<c_void>();
-                    let tap = unsafe {
-                        CGEventTapCreate(
-                            K_CG_SESSION_EVENT_TAP,
-                            K_CG_HEAD_INSERT_EVENT_TAP,
-                            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                            mask,
-                            event_tap_callback,
-                            ctx_ptr,
-                        )
-                    };
-                    if tap.is_null() {
-                        return;
-                    }
-                    ctx.tap_port = tap;
-                    let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
-                    if source.is_null() {
-                        unsafe {
-                            CFMachPortInvalidate(tap);
-                            CFRelease(tap);
-                        }
-                        return;
-                    }
-                    let run_loop = unsafe { CFRunLoopGetCurrent() };
-                    if let Ok(mut rl_guard) = tap_rl_holder.lock() {
-                        *rl_guard = Some(RunLoopHandle(run_loop));
-                    }
-                    unsafe {
-                        CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
-                        CGEventTapEnable(tap, true);
-                        CFRunLoopRun();
-                        CFMachPortInvalidate(tap);
-                        CFRelease(source);
-                        CFRelease(tap);
-                    }
-                })
-                .ok()
+        let event_tap = if unsafe { CGPreflightListenEventAccess() } {
+            EventTapHandle::spawn(tx.clone(), Arc::clone(&stop_flag))
         } else {
             None
         };
@@ -1146,8 +1284,7 @@ impl PlatformBackend for MacOsBackend {
         *guard = Some(MonitorHandles {
             observer: Some(observer),
             input_source_observer: Some(input_source_observer),
-            tap_run_loop,
-            tap_thread,
+            event_tap,
             worker_thread: Some(worker_thread),
             stop_flag,
         });
@@ -1157,7 +1294,12 @@ impl PlatformBackend for MacOsBackend {
 
     fn stop_monitoring(&self) {
         self.monitoring.store(false, Ordering::SeqCst);
-        let handles = self.handles.lock().ok().and_then(|mut guard| guard.take());
+        let handles = self.handles.lock().ok().and_then(|mut guard| {
+            if let Some(handles) = guard.as_ref() {
+                handles.stop_flag.store(true, Ordering::SeqCst);
+            }
+            guard.take()
+        });
         let Some(mut handles) = handles else {
             return;
         };
@@ -1165,7 +1307,7 @@ impl PlatformBackend for MacOsBackend {
         handles.stop_flag.store(true, Ordering::SeqCst);
 
         if let Some(observer) = handles.observer.take() {
-            run_on_main_async(move || {
+            run_on_main_sync(move || {
                 let token = observer;
                 let workspace = NSWorkspace::sharedWorkspace();
                 let center = workspace.notificationCenter();
@@ -1190,14 +1332,8 @@ impl PlatformBackend for MacOsBackend {
             });
         }
 
-        if let Ok(mut rl_guard) = handles.tap_run_loop.lock()
-            && let Some(rl) = rl_guard.take()
-        {
-            unsafe { CFRunLoopStop(rl.0) };
-        }
-
-        if let Some(handle) = handles.tap_thread.take() {
-            let _ = handle.join();
+        if let Some(mut event_tap) = handles.event_tap.take() {
+            event_tap.stop();
         }
         if let Some(handle) = handles.worker_thread.take() {
             let _ = handle.join();
@@ -1206,6 +1342,14 @@ impl PlatformBackend for MacOsBackend {
 
     fn is_monitoring(&self) -> bool {
         self.monitoring.load(Ordering::SeqCst)
+    }
+
+    fn has_key_listener(&self) -> bool {
+        self.handles
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|handles| handles.event_tap.is_some()))
+            .unwrap_or(false)
     }
 
     fn pushes_input_source_changes(&self) -> bool {
@@ -1224,13 +1368,17 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::{
         CFDateCreate, CFNumberCreate, CFRelease, CFTypeRef, K_CF_NUMBER_SINT64_TYPE,
         CFURLCreateWithFileSystemPath, CFURLCreateWithFileSystemPathRelativeToBase,
-        cache_input_source_icon_uri_in_dir, cf_date_to_unix_ms, cf_number_to_u64,
-        cf_url_to_file_path, create_cf_string, fnv1a64, fnv1a64_pair, is_macos_char_keycode,
-        read_md_item_usage, unix_ms_from_cf_absolute_time,
+        EventTapHandle, MacOsBackend, PlatformBackend, cache_input_source_icon_uri_in_dir,
+        cf_date_to_unix_ms, cf_number_to_u64, cf_url_to_file_path, create_cf_string, fnv1a64,
+        fnv1a64_pair, is_macos_char_keycode, read_md_item_usage, unix_ms_from_cf_absolute_time,
     };
 
     #[test]
@@ -1375,5 +1523,44 @@ mod tests {
         unsafe { CFRelease(date as CFTypeRef) };
 
         assert_eq!(read_md_item_usage("/definitely/missing/switchinput.app"), (0, 0));
+    }
+
+    #[test]
+    fn event_tap_rapid_start_and_stop_does_not_deadlock() {
+        let started = Instant::now();
+        for _ in 0..25 {
+            let (tx, _rx) = mpsc::channel();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let Some(mut tap) = EventTapHandle::spawn(tx, Arc::clone(&stop_flag)) else {
+                panic!("event tap thread should spawn");
+            };
+            stop_flag.store(true, Ordering::SeqCst);
+            tap.stop();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "rapid event tap start/stop took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn background_select_input_source_returns_error_instead_of_fake_ok() {
+        let backend = Arc::new(MacOsBackend::new());
+        let started = Instant::now();
+        let result = thread::spawn(move || {
+            backend.select_input_source("com.invalid.disabled.ime")
+        })
+        .join()
+        .expect("background thread join");
+        assert!(
+            result.is_err(),
+            "expected Err for invalid input source on background thread, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "select_input_source should finish promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

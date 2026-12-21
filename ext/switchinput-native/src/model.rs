@@ -188,6 +188,9 @@ impl Default for PersistedConfig {
 impl PersistedConfig {
     pub fn normalize(&mut self) {
         self.version = 2;
+        for app in self.apps.values_mut() {
+            app.is_running = false;
+        }
         for stats in self.stats.values_mut() {
             stats.normalize();
         }

@@ -31,6 +31,9 @@ pub trait PlatformBackend: Send + Sync {
     fn start_monitoring(&self, callback: EventCallback) -> Result<(), String>;
     fn stop_monitoring(&self);
     fn is_monitoring(&self) -> bool;
+    fn has_key_listener(&self) -> bool {
+        self.is_monitoring()
+    }
     fn pushes_input_source_changes(&self) -> bool {
         false
     }
