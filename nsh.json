@@ -1,0 +1,13 @@
+{
+  "name": "SwitchInput",
+  "id": "com.switchinput.app",
+  "version": "1.0.0",
+  "build": 1,
+  "singleInstance": true,
+  "dependencies": {
+    "switchinput-native": {
+      "path": "ext/switchinput-native"
+    },
+    "nsh-shadcn": "=0.1.2"
+  }
+}

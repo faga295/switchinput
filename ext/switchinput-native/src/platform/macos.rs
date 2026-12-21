@@ -1,0 +1,1379 @@
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+
+use block2::RcBlock;
+use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2_app_kit::{
+    NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep, NSImage,
+    NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
+    NSWorkspaceDidActivateApplicationNotification,
+};
+use objc2_foundation::{
+    NSBundle, NSDictionary, NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+};
+
+use crate::model::{
+    AppEntry, InputSource, KeyEventInfo, PermissionStatus, derive_short_label, merge_app_entry,
+};
+use crate::platform::{EventCallback, PlatformBackend, PlatformEvent};
+
+type CFTypeRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFBooleanRef = *const c_void;
+type CFNumberRef = *const c_void;
+type CFDateRef = *const c_void;
+type CFTypeID = usize;
+type MDItemRef = *const c_void;
+type CFMachPortRef = *const c_void;
+type CFRunLoopRef = *const c_void;
+type CFRunLoopSourceRef = *const c_void;
+type CFNotificationCenterRef = *const c_void;
+type CFNotificationCallback = unsafe extern "C" fn(
+    CFNotificationCenterRef,
+    *mut c_void,
+    CFStringRef,
+    *const c_void,
+    CFDictionaryRef,
+);
+type CFIndex = isize;
+type OSStatus = i32;
+type Boolean = u8;
+type TISInputSourceRef = *const c_void;
+type CGEventTapProxy = *const c_void;
+type CGEventRef = *const c_void;
+type CGEventType = u32;
+type CGEventMask = u64;
+type CGEventFlags = u64;
+
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT64_TYPE: c_int = 4;
+const CF_ABSOLUTE_TIME_UNIX_EPOCH_OFFSET: f64 = 978_307_200.0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
+const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+const K_CG_EVENT_KEY_DOWN: CGEventType = 10;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: CGEventType = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: CGEventType = 0xFFFF_FFFF;
+const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
+const K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_COALESCE: CFIndex = 2;
+
+const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: CGEventFlags = 0x0010_0000;
+const K_CG_EVENT_FLAG_MASK_SECONDARY_FN: CGEventFlags = 0x0080_0000;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: CFBooleanRef;
+    static kCFRunLoopCommonModes: CFStringRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+
+    fn CFRelease(cf: CFTypeRef);
+    fn CFURLCopyFileSystemPath(an_url: CFTypeRef, path_style: CFIndex) -> CFStringRef;
+    fn CFURLCopyAbsoluteURL(relative_url: CFTypeRef) -> CFTypeRef;
+    fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
+    fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: CFIndex) -> *const c_void;
+    fn CFStringGetLength(string: CFStringRef) -> CFIndex;
+    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+    fn CFStringGetCString(
+        string: CFStringRef,
+        buffer: *mut c_char,
+        buffer_size: CFIndex,
+        encoding: u32,
+    ) -> Boolean;
+    fn CFBooleanGetValue(boolean: CFBooleanRef) -> Boolean;
+    fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> Boolean;
+    fn CFStringCreateWithCString(
+        alloc: CFAllocatorRef,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+    fn CFNumberGetTypeID() -> CFTypeID;
+    fn CFDateGetTypeID() -> CFTypeID;
+    fn CFNumberGetValue(
+        number: CFNumberRef,
+        the_type: c_int,
+        value_ptr: *mut c_void,
+    ) -> Boolean;
+    fn CFDateGetAbsoluteTime(date: CFDateRef) -> f64;
+    fn CFDictionaryCreate(
+        alloc: CFAllocatorRef,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: CFIndex,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFDictionaryRef;
+    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRun();
+    fn CFRunLoopStop(rl: CFRunLoopRef);
+    fn CFMachPortCreateRunLoopSource(
+        allocator: CFAllocatorRef,
+        port: CFMachPortRef,
+        order: CFIndex,
+    ) -> CFRunLoopSourceRef;
+    fn CFMachPortInvalidate(port: CFMachPortRef);
+    fn CFNotificationCenterGetDistributedCenter() -> CFNotificationCenterRef;
+    fn CFNotificationCenterAddObserver(
+        center: CFNotificationCenterRef,
+        observer: *const c_void,
+        call_back: CFNotificationCallback,
+        name: CFStringRef,
+        object: *const c_void,
+        suspension_behavior: CFIndex,
+    );
+    fn CFNotificationCenterRemoveObserver(
+        center: CFNotificationCenterRef,
+        observer: *const c_void,
+        name: CFStringRef,
+        object: *const c_void,
+    );
+}
+
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    fn MDItemCreate(allocator: CFAllocatorRef, path: CFStringRef) -> MDItemRef;
+    fn MDItemCopyAttribute(item: MDItemRef, name: CFStringRef) -> CFTypeRef;
+}
+
+#[cfg(test)]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFNumberCreate(
+        allocator: CFAllocatorRef,
+        the_type: c_int,
+        value_ptr: *const c_void,
+    ) -> CFNumberRef;
+    fn CFDateCreate(allocator: CFAllocatorRef, abs_time: f64) -> CFDateRef;
+    fn CFURLCreateWithFileSystemPath(
+        allocator: CFAllocatorRef,
+        file_path: CFStringRef,
+        path_style: CFIndex,
+        is_directory: Boolean,
+    ) -> CFTypeRef;
+    fn CFURLCreateWithFileSystemPathRelativeToBase(
+        allocator: CFAllocatorRef,
+        file_path: CFStringRef,
+        path_style: CFIndex,
+        is_directory: Boolean,
+        base_url: CFTypeRef,
+    ) -> CFTypeRef;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    static kTISPropertyInputSourceID: CFStringRef;
+    static kTISPropertyLocalizedName: CFStringRef;
+    static kTISPropertyIconImageURL: CFStringRef;
+    static kTISPropertyInputSourceCategory: CFStringRef;
+    static kTISCategoryKeyboardInputSource: CFStringRef;
+    static kTISPropertyInputSourceIsSelectCapable: CFStringRef;
+    static kTISPropertyInputSourceIsEnabled: CFStringRef;
+    static kTISNotifySelectedKeyboardInputSourceChanged: CFStringRef;
+
+    fn TISCreateInputSourceList(
+        properties: CFDictionaryRef,
+        include_all_installed: Boolean,
+    ) -> CFArrayRef;
+    fn TISCopyCurrentKeyboardInputSource() -> TISInputSourceRef;
+    fn TISGetInputSourceProperty(
+        input_source: TISInputSourceRef,
+        property_key: CFStringRef,
+    ) -> *const c_void;
+    fn TISSelectInputSource(input_source: TISInputSourceRef) -> OSStatus;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: CGEventMask,
+        callback: extern "C" fn(
+            CGEventTapProxy,
+            CGEventType,
+            CGEventRef,
+            *mut c_void,
+        ) -> CGEventRef,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+}
+
+#[link(name = "System")]
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn pthread_main_np() -> c_int;
+    fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+fn is_main_thread() -> bool {
+    unsafe { pthread_main_np() != 0 }
+}
+
+fn run_on_main_sync<R: Send, F: FnOnce() -> R + Send>(func: F) -> R {
+    if is_main_thread() {
+        return func();
+    }
+
+    struct Context<F, R> {
+        func: Option<F>,
+        result: Option<R>,
+    }
+
+    extern "C" fn trampoline<F: FnOnce() -> R, R>(raw: *mut c_void) {
+        let ctx = unsafe { &mut *(raw as *mut Context<F, R>) };
+        if let Some(func) = ctx.func.take() {
+            ctx.result = Some(func());
+        }
+    }
+
+    let mut ctx = Context {
+        func: Some(func),
+        result: None,
+    };
+    unsafe {
+        dispatch_sync_f(
+            &_dispatch_main_q as *const c_void,
+            (&mut ctx as *mut Context<F, R>).cast::<c_void>(),
+            trampoline::<F, R>,
+        );
+    }
+    ctx.result.expect("main queue closure did not execute")
+}
+
+fn run_on_main_async<F: FnOnce() + Send + 'static>(func: F) {
+    if is_main_thread() {
+        func();
+        return;
+    }
+
+    extern "C" fn trampoline<F: FnOnce() + Send + 'static>(raw: *mut c_void) {
+        let boxed = unsafe { Box::from_raw(raw as *mut F) };
+        boxed();
+    }
+
+    let raw = Box::into_raw(Box::new(func)).cast::<c_void>();
+    unsafe {
+        dispatch_async_f(&_dispatch_main_q as *const c_void, raw, trampoline::<F>);
+    }
+}
+
+const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV1A64_PRIME);
+    }
+    hash
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_update(FNV1A64_OFFSET_BASIS, bytes)
+}
+
+fn fnv1a64_pair(left: &str, right: &str) -> u64 {
+    let hash = fnv1a64_update(FNV1A64_OFFSET_BASIS, left.as_bytes());
+    let hash = fnv1a64_update(hash, &[0]);
+    fnv1a64_update(hash, right.as_bytes())
+}
+
+static ICON_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_cached_png(cache_dir: &Path, icon_path: &Path, hash: u64, png_bytes: &[u8]) -> bool {
+    if fs::create_dir_all(cache_dir).is_err() {
+        return false;
+    }
+    let temp_path = cache_dir.join(format!(
+        "{hash:016x}@2x-{}-{}.tmp",
+        std::process::id(),
+        ICON_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&temp_path, png_bytes).is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return false;
+    }
+    if fs::rename(&temp_path, icon_path).is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return fs::metadata(icon_path)
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false);
+    }
+    true
+}
+
+fn extract_app_icon_png(bundle_path: &str) -> Option<Vec<u8>> {
+    run_on_main_sync(|| {
+        let ns_path = NSString::from_str(bundle_path);
+        let image = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
+        let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 64.0));
+        image.setSize(rect.size);
+        let cg_image =
+            unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &cg_image);
+        let props = NSDictionary::new();
+        let png_data =
+            unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
+        Some(png_data.to_vec())
+    })
+}
+
+fn cache_app_icon_uri(app_id: &str, bundle_path: &str) -> Option<String> {
+    if app_id.trim().is_empty() || bundle_path.trim().is_empty() {
+        return None;
+    }
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SwitchInput")
+        .join("icons");
+    let key = format!("{app_id}\0{bundle_path}");
+    let hash = fnv1a64(key.as_bytes());
+    let icon_path = cache_dir.join(format!("{hash:016x}@2x.png"));
+    if fs::metadata(&icon_path)
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false)
+    {
+        return Some(format!("file://{}", icon_path.display()));
+    }
+
+    let png_bytes = extract_app_icon_png(bundle_path)?;
+    if png_bytes.is_empty() {
+        return None;
+    }
+    if !write_cached_png(&cache_dir, &icon_path, hash, &png_bytes) {
+        return None;
+    }
+    Some(format!("file://{}", icon_path.display()))
+}
+
+fn cache_input_source_icon_uri(input_id: &str, icon_file_path: &str) -> Option<String> {
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SwitchInput")
+        .join("input-icons");
+    cache_input_source_icon_uri_in_dir(&cache_dir, input_id, icon_file_path)
+}
+
+fn cache_input_source_icon_uri_in_dir(
+    cache_dir: &Path,
+    input_id: &str,
+    icon_file_path: &str,
+) -> Option<String> {
+    if input_id.trim().is_empty() || icon_file_path.trim().is_empty() {
+        return None;
+    }
+    let hash = fnv1a64_pair(input_id, icon_file_path);
+    let icon_path = cache_dir.join(format!("{hash:016x}@2x.png"));
+    if fs::metadata(&icon_path)
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false)
+    {
+        return Some(format!("file://{}", icon_path.display()));
+    }
+
+    let ns_path = NSString::from_str(icon_file_path);
+    let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns_path)?;
+    let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(48.0, 48.0));
+    image.setSize(rect.size);
+    let cg_image = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+    let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &cg_image);
+    let props = NSDictionary::new();
+    let png_data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
+    let png_bytes = png_data.to_vec();
+    if png_bytes.is_empty() {
+        return None;
+    }
+    if !write_cached_png(&cache_dir, &icon_path, hash, &png_bytes) {
+        return None;
+    }
+    Some(format!("file://{}", icon_path.display()))
+}
+
+unsafe fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
+    if cf_str.is_null() {
+        return None;
+    }
+    let len = unsafe { CFStringGetLength(cf_str) };
+    let max_size = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) } + 1;
+    let mut buffer = vec![0u8; max_size.max(1) as usize];
+    let ok = unsafe {
+        CFStringGetCString(
+            cf_str,
+            buffer.as_mut_ptr().cast::<c_char>(),
+            buffer.len() as CFIndex,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let c_str = unsafe { CStr::from_ptr(buffer.as_ptr().cast::<c_char>()) };
+    Some(c_str.to_string_lossy().into_owned())
+}
+
+unsafe fn cf_url_to_file_path(cf_url: CFTypeRef) -> Option<String> {
+    if cf_url.is_null() {
+        return None;
+    }
+
+    let abs_url = unsafe { CFURLCopyAbsoluteURL(cf_url) };
+    let path_ref = unsafe {
+        if abs_url.is_null() {
+            CFURLCopyFileSystemPath(cf_url, 0)
+        } else {
+            CFURLCopyFileSystemPath(abs_url, 0)
+        }
+    };
+    let path = unsafe { cf_string_to_rust(path_ref) };
+
+    unsafe {
+        if !path_ref.is_null() {
+            CFRelease(path_ref);
+        }
+        if !abs_url.is_null() {
+            CFRelease(abs_url);
+        }
+    }
+
+    path
+}
+
+fn create_cf_string(value: &str) -> CFStringRef {
+    let Ok(c_string) = CString::new(value) else {
+        return ptr::null();
+    };
+    unsafe {
+        CFStringCreateWithCString(
+            ptr::null(),
+            c_string.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    }
+}
+
+fn unix_ms_from_cf_absolute_time(absolute_time: f64) -> u64 {
+    if !absolute_time.is_finite() {
+        return 0;
+    }
+    let unix_ms = (absolute_time + CF_ABSOLUTE_TIME_UNIX_EPOCH_OFFSET) * 1000.0;
+    if unix_ms <= 0.0 {
+        0
+    } else {
+        unix_ms as u64
+    }
+}
+
+fn cf_number_to_u64(value: CFTypeRef) -> u64 {
+    if value.is_null() {
+        return 0;
+    }
+    unsafe {
+        if CFGetTypeID(value) != CFNumberGetTypeID() {
+            return 0;
+        }
+    }
+    let mut count: i64 = 0;
+    let ok = unsafe {
+        CFNumberGetValue(
+            value as CFNumberRef,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut count as *mut i64).cast::<c_void>(),
+        )
+    };
+    if ok == 0 || count < 0 {
+        0
+    } else {
+        count as u64
+    }
+}
+
+fn cf_date_to_unix_ms(value: CFTypeRef) -> u64 {
+    if value.is_null() {
+        return 0;
+    }
+    unsafe {
+        if CFGetTypeID(value) != CFDateGetTypeID() {
+            return 0;
+        }
+        unix_ms_from_cf_absolute_time(CFDateGetAbsoluteTime(value as CFDateRef))
+    }
+}
+
+fn read_md_item_usage(path: &str) -> (u64, u64) {
+    let path_string = create_cf_string(path);
+    let use_count_key = create_cf_string("kMDItemUseCount");
+    let last_used_key = create_cf_string("kMDItemLastUsedDate");
+    if path_string.is_null() || use_count_key.is_null() || last_used_key.is_null() {
+        unsafe {
+            if !path_string.is_null() {
+                CFRelease(path_string);
+            }
+            if !use_count_key.is_null() {
+                CFRelease(use_count_key);
+            }
+            if !last_used_key.is_null() {
+                CFRelease(last_used_key);
+            }
+        }
+        return (0, 0);
+    }
+
+    unsafe {
+        let item = MDItemCreate(ptr::null(), path_string);
+        if item.is_null() {
+            CFRelease(path_string);
+            CFRelease(use_count_key);
+            CFRelease(last_used_key);
+            return (0, 0);
+        }
+
+        let use_count_value = MDItemCopyAttribute(item, use_count_key);
+        let last_used_value = MDItemCopyAttribute(item, last_used_key);
+        let use_count = if use_count_value.is_null() {
+            0
+        } else {
+            cf_number_to_u64(use_count_value)
+        };
+        let last_used_ms = if last_used_value.is_null() {
+            0
+        } else {
+            cf_date_to_unix_ms(last_used_value)
+        };
+
+        if !use_count_value.is_null() {
+            CFRelease(use_count_value);
+        }
+        if !last_used_value.is_null() {
+            CFRelease(last_used_value);
+        }
+        CFRelease(item);
+        CFRelease(path_string);
+        CFRelease(use_count_key);
+        CFRelease(last_used_key);
+        (use_count, last_used_ms)
+    }
+}
+
+fn merge_app(apps: &mut BTreeMap<String, AppEntry>, incoming: AppEntry) {
+    match apps.entry(incoming.id.clone()) {
+        Entry::Vacant(entry) => {
+            entry.insert(incoming);
+        }
+        Entry::Occupied(mut entry) => merge_app_entry(entry.get_mut(), &incoming),
+    }
+}
+
+fn current_input_source_id_on_main() -> Option<String> {
+    unsafe {
+        let source = TISCopyCurrentKeyboardInputSource();
+        if source.is_null() {
+            return None;
+        }
+        let id_ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) as CFStringRef;
+        let id = cf_string_to_rust(id_ptr);
+        CFRelease(source);
+        id
+    }
+}
+
+fn list_input_sources_on_main() -> Vec<InputSource> {
+    let current_id = current_input_source_id_on_main();
+    let mut results = Vec::new();
+
+    unsafe {
+        let list = TISCreateInputSourceList(ptr::null(), 0);
+        if list.is_null() {
+            return results;
+        }
+        let count = CFArrayGetCount(list);
+        for idx in 0..count {
+            let source = CFArrayGetValueAtIndex(list, idx) as TISInputSourceRef;
+            if source.is_null() {
+                continue;
+            }
+            let category =
+                TISGetInputSourceProperty(source, kTISPropertyInputSourceCategory) as CFTypeRef;
+            if category.is_null() || CFEqual(category, kTISCategoryKeyboardInputSource) == 0 {
+                continue;
+            }
+            let selectable =
+                TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelectCapable)
+                    as CFBooleanRef;
+            if selectable.is_null() || CFBooleanGetValue(selectable) == 0 {
+                continue;
+            }
+            let enabled =
+                TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) as CFBooleanRef;
+            if enabled.is_null() || CFBooleanGetValue(enabled) == 0 {
+                continue;
+            }
+
+            let id_ptr =
+                TISGetInputSourceProperty(source, kTISPropertyInputSourceID) as CFStringRef;
+            let Some(id) = cf_string_to_rust(id_ptr) else {
+                continue;
+            };
+            if id.contains("CharacterPalette")
+                || id.contains("KeyboardViewer")
+                || id.contains("PressAndHold")
+            {
+                continue;
+            }
+            let name_ptr =
+                TISGetInputSourceProperty(source, kTISPropertyLocalizedName) as CFStringRef;
+            let name = cf_string_to_rust(name_ptr).unwrap_or_else(|| id.clone());
+            let short_label = derive_short_label(&id, &name);
+            let is_current = current_id.as_deref() == Some(id.as_str());
+            let icon_url = TISGetInputSourceProperty(source, kTISPropertyIconImageURL);
+            let icon_uri = cf_url_to_file_path(icon_url)
+                .and_then(|path| cache_input_source_icon_uri(&id, &path));
+            results.push(InputSource {
+                id,
+                name,
+                short_label,
+                is_current,
+                icon_uri,
+            });
+        }
+        CFRelease(list);
+    }
+
+    results
+}
+
+fn select_input_source_on_main(target_id: &str) -> Result<(), String> {
+    let Ok(c_id) = CString::new(target_id) else {
+        return Err("Invalid input source ID".to_owned());
+    };
+    unsafe {
+        let cf_id = CFStringCreateWithCString(ptr::null(), c_id.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        if cf_id.is_null() {
+            return Err("Failed to build input source filter".to_owned());
+        }
+        let keys = [kTISPropertyInputSourceID as *const c_void, kTISPropertyInputSourceIsEnabled as *const c_void];
+        let values = [cf_id as *const c_void, kCFBooleanTrue as *const c_void];
+        let filter = CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            keys.len() as CFIndex,
+            &kCFTypeDictionaryKeyCallBacks as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const c_void,
+        );
+        CFRelease(cf_id);
+        if filter.is_null() {
+            return Err("Failed to create input source query".to_owned());
+        }
+        let list = TISCreateInputSourceList(filter, 0);
+        CFRelease(filter);
+        if list.is_null() {
+            return Err(format!("Input source not found: {target_id}"));
+        }
+        let count = CFArrayGetCount(list);
+        if count <= 0 {
+            CFRelease(list);
+            return Err(format!("Input source is disabled or unavailable: {target_id}"));
+        }
+        let source = CFArrayGetValueAtIndex(list, 0) as TISInputSourceRef;
+        let status = TISSelectInputSource(source);
+        CFRelease(list);
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("Failed to switch input source (OSStatus {status})"))
+        }
+    }
+}
+
+fn running_app_to_entry(app: &NSRunningApplication) -> Option<AppEntry> {
+    let id = app
+        .bundleIdentifier()
+        .map(|value| value.to_string())
+        .or_else(|| {
+            app.executableURL()
+                .and_then(|url| url.path())
+                .map(|path| path.to_string())
+        })?;
+    if id.trim().is_empty() {
+        return None;
+    }
+    let name = app
+        .localizedName()
+        .map(|value| value.to_string())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| id.clone());
+    let icon_uri = app
+        .bundleURL()
+        .and_then(|url| url.path())
+        .map(|path| path.to_string())
+        .and_then(|path| cache_app_icon_uri(&id, &path));
+    Some(AppEntry {
+        id,
+        name,
+        use_count: 0,
+        last_used_ms: 0,
+        icon_uri,
+        is_running: true,
+    })
+}
+
+fn is_macos_char_keycode(keycode: i64) -> bool {
+    matches!(
+        keycode,
+        0x00..=0x23 | 0x25..=0x2F | 0x32
+    )
+}
+
+struct TapContext {
+    tx: mpsc::Sender<PlatformEvent>,
+    tap_port: CFMachPortRef,
+}
+
+extern "C" fn event_tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    if user_info.is_null() {
+        return event;
+    }
+    let ctx = unsafe { &*(user_info as *const TapContext) };
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        if !ctx.tap_port.is_null() {
+            unsafe { CGEventTapEnable(ctx.tap_port, true) };
+        }
+        return event;
+    }
+    if event_type == K_CG_EVENT_KEY_DOWN && !event.is_null() {
+        let is_autorepeat =
+            unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT) != 0 };
+        if is_autorepeat {
+            return event;
+        }
+        let flags = unsafe { CGEventGetFlags(event) };
+        let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        let has_cmd = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0;
+        let has_ctrl = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
+        let has_alt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+        let has_fn = (flags & K_CG_EVENT_FLAG_MASK_SECONDARY_FN) != 0;
+        let is_char_key = !has_fn && is_macos_char_keycode(keycode);
+        if is_char_key && !has_cmd && !has_ctrl && !has_alt {
+            let _ = ctx.tx.send(PlatformEvent::KeyPressed(KeyEventInfo {
+                is_char_key: true,
+                has_cmd,
+                has_ctrl,
+                has_alt,
+                is_autorepeat: false,
+            }));
+        }
+    }
+    event
+}
+
+struct InputSourceObserverContext {
+    tx: mpsc::Sender<PlatformEvent>,
+}
+
+unsafe extern "C" fn input_source_changed_callback(
+    _center: CFNotificationCenterRef,
+    observer: *mut c_void,
+    _name: CFStringRef,
+    _object: *const c_void,
+    _user_info: CFDictionaryRef,
+) {
+    if observer.is_null() {
+        return;
+    }
+    let context = unsafe { &*(observer as *const InputSourceObserverContext) };
+    let input_id = current_input_source_id_on_main();
+    let _ = context
+        .tx
+        .send(PlatformEvent::InputSourceChanged(input_id));
+}
+
+struct ObserverToken(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+// SAFETY: The observer token is only registered/removed through NSWorkspace notification center.
+unsafe impl Send for ObserverToken {}
+unsafe impl Sync for ObserverToken {}
+
+struct RunLoopHandle(CFRunLoopRef);
+// SAFETY: CFRunLoopStop is documented by Apple as thread-safe.
+unsafe impl Send for RunLoopHandle {}
+
+struct MonitorHandles {
+    observer: Option<ObserverToken>,
+    input_source_observer: Option<usize>,
+    tap_run_loop: Arc<Mutex<Option<RunLoopHandle>>>,
+    tap_thread: Option<JoinHandle<()>>,
+    worker_thread: Option<JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+pub struct MacOsBackend {
+    monitoring: AtomicBool,
+    handles: Mutex<Option<MonitorHandles>>,
+}
+
+impl MacOsBackend {
+    pub fn new() -> Self {
+        Self {
+            monitoring: AtomicBool::new(false),
+            handles: Mutex::new(None),
+        }
+    }
+}
+
+impl PlatformBackend for MacOsBackend {
+    fn list_input_sources(&self) -> Vec<InputSource> {
+        run_on_main_sync(list_input_sources_on_main)
+    }
+
+    fn current_input_source_id(&self) -> Option<String> {
+        run_on_main_sync(current_input_source_id_on_main)
+    }
+
+    fn select_input_source(&self, input_id: &str) -> Result<(), String> {
+        let target = input_id.to_owned();
+        if is_main_thread() {
+            select_input_source_on_main(&target)
+        } else {
+            run_on_main_async(move || {
+                let _ = select_input_source_on_main(&target);
+            });
+            Ok(())
+        }
+    }
+
+    fn frontmost_app(&self) -> Option<AppEntry> {
+        run_on_main_sync(|| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            workspace
+                .frontmostApplication()
+                .and_then(|app| running_app_to_entry(&app))
+        })
+    }
+
+    fn self_app_id(&self) -> Option<String> {
+        let current = NSRunningApplication::currentApplication();
+        running_app_to_entry(&current).map(|entry| entry.id)
+    }
+
+    fn list_installed_apps(&self) -> Vec<AppEntry> {
+        let mut apps: BTreeMap<String, AppEntry> = BTreeMap::new();
+
+        let running = run_on_main_sync(|| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let list = workspace.runningApplications();
+            let mut entries = Vec::new();
+            for idx in 0..list.count() {
+                let app = list.objectAtIndex(idx);
+                if app.activationPolicy() == NSApplicationActivationPolicy::Regular
+                    && let Some(mut entry) = running_app_to_entry(&app)
+                {
+                    if let Some(bundle_path) = app
+                        .bundleURL()
+                        .and_then(|url| url.path())
+                        .map(|path| path.to_string())
+                    {
+                        let (use_count, last_used_ms) = read_md_item_usage(&bundle_path);
+                        entry.use_count = use_count;
+                        entry.last_used_ms = last_used_ms;
+                        if entry.icon_uri.is_none() {
+                            let app_id = entry.id.clone();
+                            entry.icon_uri = cache_app_icon_uri(&app_id, &bundle_path);
+                        }
+                    }
+                    entries.push(entry);
+                }
+            }
+            entries
+        });
+        for entry in running {
+            merge_app(&mut apps, entry);
+        }
+
+        let mut search_dirs = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+            PathBuf::from("/System/Applications/Utilities"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            search_dirs.push(home.join("Applications"));
+        }
+
+        for dir in search_dirs {
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+                    continue;
+                }
+                let Some(path_str) = path.to_str() else {
+                    continue;
+                };
+                let ns_path = NSString::from_str(path_str);
+                let Some(bundle) = NSBundle::bundleWithPath(&ns_path) else {
+                    continue;
+                };
+                let Some(bundle_id) = bundle.bundleIdentifier().map(|value| value.to_string())
+                else {
+                    continue;
+                };
+                let fallback_name = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(&bundle_id)
+                    .to_owned();
+                let name = bundle
+                    .infoDictionary()
+                    .and_then(|dict| {
+                        let display_key = NSString::from_str("CFBundleDisplayName");
+                        let name_key = NSString::from_str("CFBundleName");
+                        dict.objectForKey(&display_key)
+                            .or_else(|| dict.objectForKey(&name_key))
+                            .and_then(|obj| obj.downcast::<NSString>().ok())
+                            .map(|value| value.to_string())
+                    })
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(fallback_name);
+
+                let (use_count, last_used_ms) = read_md_item_usage(path_str);
+                let icon_uri = cache_app_icon_uri(&bundle_id, path_str);
+                merge_app(
+                    &mut apps,
+                    AppEntry {
+                        id: bundle_id,
+                        name,
+                        use_count,
+                        last_used_ms,
+                        icon_uri,
+                        is_running: false,
+                    },
+                );
+            }
+        }
+
+        let self_id = self.self_app_id();
+        let mut result: Vec<AppEntry> = apps
+            .into_values()
+            .filter(|entry| self_id.as_deref() != Some(entry.id.as_str()))
+            .collect();
+        result.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        result
+    }
+
+    fn permission_status(&self) -> PermissionStatus {
+        let granted = unsafe { CGPreflightListenEventAccess() };
+        PermissionStatus {
+            platform: "macos".to_owned(),
+            supported: true,
+            input_monitoring_granted: granted,
+            message: if granted {
+                None
+            } else {
+                Some("Grant Input Monitoring permission to record typed input source habits. Manual rules and auto-switching still work without it.".to_owned())
+            },
+        }
+    }
+
+    fn request_input_monitoring_permission(&self) -> bool {
+        unsafe { CGRequestListenEventAccess() }
+    }
+
+    fn start_monitoring(&self, callback: EventCallback) -> Result<(), String> {
+        let mut guard = self
+            .handles
+            .lock()
+            .map_err(|_| "Monitoring state lock poisoned".to_owned())?;
+        if guard.is_some() {
+            return Ok(());
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<PlatformEvent>();
+
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_cb = Arc::clone(&callback);
+        let worker_thread = thread::Builder::new()
+            .name("switchinput-event-worker".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                        Ok(event) => worker_cb(event),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            worker_cb(PlatformEvent::IdleTick);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .map_err(|err| format!("Failed to start event worker thread: {err}"))?;
+
+        // Register instant NSWorkspace activation observer
+        let ws_tx = tx.clone();
+        let observer = run_on_main_sync(move || {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let center = workspace.notificationCenter();
+            let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+                let notification = unsafe { notification.as_ref() };
+                let entry = notification.userInfo().and_then(|info| {
+                    let obj = info.objectForKey(unsafe { NSWorkspaceApplicationKey })?;
+                    let app = obj.downcast::<NSRunningApplication>().ok()?;
+                    running_app_to_entry(&app)
+                });
+                if let Some(app_entry) = entry {
+                    let _ = ws_tx.send(PlatformEvent::AppActivated(app_entry));
+                }
+            });
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceDidActivateApplicationNotification),
+                    None,
+                    None,
+                    &block,
+                )
+            };
+            ObserverToken(token)
+        });
+
+        let input_source_observer_context =
+            Box::into_raw(Box::new(InputSourceObserverContext { tx: tx.clone() })) as usize;
+        let input_source_observer = run_on_main_sync(move || unsafe {
+            let center = CFNotificationCenterGetDistributedCenter();
+            CFNotificationCenterAddObserver(
+                center,
+                input_source_observer_context as *const c_void,
+                input_source_changed_callback,
+                kTISNotifySelectedKeyboardInputSourceChanged,
+                ptr::null(),
+                K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_COALESCE,
+            );
+            input_source_observer_context
+        });
+
+        // Start CGEventTap thread if input monitoring permission is granted
+        let tap_run_loop: Arc<Mutex<Option<RunLoopHandle>>> = Arc::new(Mutex::new(None));
+        let tap_thread = if unsafe { CGPreflightListenEventAccess() } {
+            let tap_rl_holder = Arc::clone(&tap_run_loop);
+            let tap_tx = tx.clone();
+            thread::Builder::new()
+                .name("switchinput-cg-tap".into())
+                .spawn(move || {
+                    let mask: CGEventMask = 1u64 << K_CG_EVENT_KEY_DOWN;
+                    let mut ctx = Box::new(TapContext {
+                        tx: tap_tx,
+                        tap_port: ptr::null(),
+                    });
+                    let ctx_ptr = (&mut *ctx as *mut TapContext).cast::<c_void>();
+                    let tap = unsafe {
+                        CGEventTapCreate(
+                            K_CG_SESSION_EVENT_TAP,
+                            K_CG_HEAD_INSERT_EVENT_TAP,
+                            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                            mask,
+                            event_tap_callback,
+                            ctx_ptr,
+                        )
+                    };
+                    if tap.is_null() {
+                        return;
+                    }
+                    ctx.tap_port = tap;
+                    let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
+                    if source.is_null() {
+                        unsafe {
+                            CFMachPortInvalidate(tap);
+                            CFRelease(tap);
+                        }
+                        return;
+                    }
+                    let run_loop = unsafe { CFRunLoopGetCurrent() };
+                    if let Ok(mut rl_guard) = tap_rl_holder.lock() {
+                        *rl_guard = Some(RunLoopHandle(run_loop));
+                    }
+                    unsafe {
+                        CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+                        CGEventTapEnable(tap, true);
+                        CFRunLoopRun();
+                        CFMachPortInvalidate(tap);
+                        CFRelease(source);
+                        CFRelease(tap);
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+
+        *guard = Some(MonitorHandles {
+            observer: Some(observer),
+            input_source_observer: Some(input_source_observer),
+            tap_run_loop,
+            tap_thread,
+            worker_thread: Some(worker_thread),
+            stop_flag,
+        });
+        self.monitoring.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn stop_monitoring(&self) {
+        self.monitoring.store(false, Ordering::SeqCst);
+        let handles = self.handles.lock().ok().and_then(|mut guard| guard.take());
+        let Some(mut handles) = handles else {
+            return;
+        };
+
+        handles.stop_flag.store(true, Ordering::SeqCst);
+
+        if let Some(observer) = handles.observer.take() {
+            run_on_main_async(move || {
+                let token = observer;
+                let workspace = NSWorkspace::sharedWorkspace();
+                let center = workspace.notificationCenter();
+                let raw: &AnyObject = token.0.as_ref();
+                unsafe { center.removeObserver(raw) };
+            });
+        }
+
+        if let Some(observer_context) = handles.input_source_observer.take() {
+            run_on_main_sync(move || unsafe {
+                let observer_ptr = observer_context as *const c_void;
+                let center = CFNotificationCenterGetDistributedCenter();
+                CFNotificationCenterRemoveObserver(
+                    center,
+                    observer_ptr,
+                    kTISNotifySelectedKeyboardInputSourceChanged,
+                    ptr::null(),
+                );
+                drop(Box::from_raw(
+                    observer_context as *mut InputSourceObserverContext,
+                ));
+            });
+        }
+
+        if let Ok(mut rl_guard) = handles.tap_run_loop.lock()
+            && let Some(rl) = rl_guard.take()
+        {
+            unsafe { CFRunLoopStop(rl.0) };
+        }
+
+        if let Some(handle) = handles.tap_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = handles.worker_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn is_monitoring(&self) -> bool {
+        self.monitoring.load(Ordering::SeqCst)
+    }
+
+    fn pushes_input_source_changes(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for MacOsBackend {
+    fn drop(&mut self) {
+        self.stop_monitoring();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::ptr;
+
+    use super::{
+        CFDateCreate, CFNumberCreate, CFRelease, CFTypeRef, K_CF_NUMBER_SINT64_TYPE,
+        CFURLCreateWithFileSystemPath, CFURLCreateWithFileSystemPathRelativeToBase,
+        cache_input_source_icon_uri_in_dir, cf_date_to_unix_ms, cf_number_to_u64,
+        cf_url_to_file_path, create_cf_string, fnv1a64, fnv1a64_pair, is_macos_char_keycode,
+        read_md_item_usage, unix_ms_from_cf_absolute_time,
+    };
+
+    #[test]
+    fn computes_stable_fnv1a_icon_hashes() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a64_pair("abc", "def"), fnv1a64(b"abc\0def"));
+    }
+
+    #[test]
+    fn resolves_relative_cf_url_to_absolute_file_path() {
+        let base_path = create_cf_string(
+            "/System/Library/Input Methods/SCIM.app/Contents/PlugIns/SCIM_Extension.appex/",
+        );
+        let relative_path = create_cf_string("Contents/Resources/pinyin.tiff");
+        assert!(!base_path.is_null());
+        assert!(!relative_path.is_null());
+
+        let base_url =
+            unsafe { CFURLCreateWithFileSystemPath(ptr::null(), base_path, 0, 1) };
+        assert!(!base_url.is_null());
+        let relative_url = unsafe {
+            CFURLCreateWithFileSystemPathRelativeToBase(
+                ptr::null(),
+                relative_path,
+                0,
+                0,
+                base_url,
+            )
+        };
+        assert!(!relative_url.is_null());
+
+        let resolved_path = unsafe { cf_url_to_file_path(relative_url) };
+        assert_eq!(
+            resolved_path.as_deref(),
+            Some(
+                "/System/Library/Input Methods/SCIM.app/Contents/PlugIns/SCIM_Extension.appex/Contents/Resources/pinyin.tiff"
+            )
+        );
+
+        unsafe {
+            CFRelease(relative_url);
+            CFRelease(base_url);
+            CFRelease(relative_path as CFTypeRef);
+            CFRelease(base_path as CFTypeRef);
+        }
+    }
+
+    #[test]
+    fn caches_existing_system_input_source_icon_as_png() {
+        let icon_path = "/System/Library/Input Methods/SCIM.app/Contents/PlugIns/SCIM_Extension.appex/Contents/Resources/pinyin.tiff";
+        let cache_dir = std::env::temp_dir().join(format!(
+            "switchinput-icon-test-{}-{}",
+            std::process::id(),
+            fnv1a64(b"cache_input_source_icon_uri_in_dir")
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        if Path::new(icon_path).exists() {
+            let input_id = "com.apple.inputmethod.SCIM";
+            let icon_uri = cache_input_source_icon_uri_in_dir(&cache_dir, input_id, icon_path);
+            let cached_icon_path = cache_dir.join(format!(
+                "{:016x}@2x.png",
+                fnv1a64_pair(input_id, icon_path)
+            ));
+
+            assert_eq!(
+                icon_uri,
+                Some(format!("file://{}", cached_icon_path.display()))
+            );
+            assert!(cached_icon_path.exists());
+            let header = fs::read(&cached_icon_path).expect("Failed to read cached icon");
+            assert!(header.starts_with(b"\x89PNG\r\n\x1a\n"));
+        } else {
+            assert_eq!(
+                cache_input_source_icon_uri_in_dir(
+                    &cache_dir,
+                    "com.apple.inputmethod.SCIM",
+                    icon_path
+                ),
+                None
+            );
+        }
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn filters_real_char_keycodes_only() {
+        // Letters, digits, punctuation
+        assert!(is_macos_char_keycode(0x00)); // A
+        assert!(is_macos_char_keycode(0x12)); // 1
+        assert!(is_macos_char_keycode(0x2B)); // Comma
+        assert!(is_macos_char_keycode(0x32)); // Grave
+
+        // Non-character keys excluded
+        assert!(!is_macos_char_keycode(0x24)); // Return
+        assert!(!is_macos_char_keycode(0x30)); // Tab
+        assert!(!is_macos_char_keycode(0x31)); // Space
+        assert!(!is_macos_char_keycode(0x33)); // Delete
+        assert!(!is_macos_char_keycode(0x35)); // Escape
+        assert!(!is_macos_char_keycode(0x37)); // Command
+        assert!(!is_macos_char_keycode(0x39)); // CapsLock
+        assert!(!is_macos_char_keycode(0x7B)); // LeftArrow
+    }
+
+    #[test]
+    fn converts_mditem_usage_numbers_and_dates() {
+        assert_eq!(unix_ms_from_cf_absolute_time(0.0), 978_307_200_000);
+        assert_eq!(unix_ms_from_cf_absolute_time(10.0), 978_307_210_000);
+        assert_eq!(unix_ms_from_cf_absolute_time(-978_307_200.0), 0);
+        assert_eq!(unix_ms_from_cf_absolute_time(f64::NAN), 0);
+
+        let count: i64 = 1234;
+        let number = unsafe {
+            CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT64_TYPE,
+                (&count as *const i64).cast(),
+            )
+        };
+        assert!(!number.is_null());
+        assert_eq!(cf_number_to_u64(number as CFTypeRef), 1234);
+        unsafe { CFRelease(number as CFTypeRef) };
+
+        let negative: i64 = -1;
+        let negative_number = unsafe {
+            CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT64_TYPE,
+                (&negative as *const i64).cast(),
+            )
+        };
+        assert!(!negative_number.is_null());
+        assert_eq!(cf_number_to_u64(negative_number as CFTypeRef), 0);
+        unsafe { CFRelease(negative_number as CFTypeRef) };
+
+        let date = unsafe { CFDateCreate(ptr::null(), 10.0) };
+        assert!(!date.is_null());
+        assert_eq!(cf_date_to_unix_ms(date as CFTypeRef), 978_307_210_000);
+        unsafe { CFRelease(date as CFTypeRef) };
+
+        assert_eq!(read_md_item_usage("/definitely/missing/switchinput.app"), (0, 0));
+    }
+}
