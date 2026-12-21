@@ -4,6 +4,7 @@ mod engine;
 mod model;
 mod platform;
 mod storage;
+mod sync;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,9 +15,11 @@ use nsh_core::prelude::*;
 use crate::engine::SwitchEngine;
 use crate::model::{
     ActionResult, AppEntry, InputCharStats, InputSource, PermissionStatus, PersistedConfig,
+    SaveSyncConfigRequest,
 };
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent, create_platform_backend};
 use crate::storage::ConfigStorage;
+use crate::sync::{MemorySecretStore, OsSecretStore, SecretStore, SyncCoordinator};
 
 #[native_module("switchinput-native")]
 fn native(registry: &mut Registry) {
@@ -282,6 +285,7 @@ struct BridgeInner {
     storage: Option<ConfigStorage>,
     stats_dirty: Arc<AtomicBool>,
     last_key_at: Arc<Mutex<Option<Instant>>>,
+    sync: SyncCoordinator,
 }
 
 fn persist_config_parts(
@@ -318,6 +322,10 @@ fn flush_dirty_config_parts(
 impl BridgeInner {
     fn persist_config(&self) {
         persist_config_parts(&self.engine, &self.storage, &self.stats_dirty);
+    }
+
+    fn notify_rules_changed(&self) {
+        self.sync.schedule_push();
     }
 
     fn flush_dirty_config(&self) {
@@ -438,6 +446,58 @@ impl BridgeInner {
             engine.set_last_error(Some(err));
         }
     }
+
+    fn save_sync_config(&self, request: SaveSyncConfigRequest) {
+        if let Some(secret) = request
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && let Err(err) = self.sync.set_secret(request.backend, secret)
+        {
+            self.sync.set_error(Some(err));
+            return;
+        }
+
+        let previous_settings = self
+            .engine
+            .lock()
+            .map(|engine| engine.sync_settings())
+            .unwrap_or_default();
+        let mut candidate = previous_settings.clone();
+        if let Some(webdav) = request.webdav.clone() {
+            candidate.webdav = webdav;
+        }
+        if let Some(s3) = request.s3.clone() {
+            candidate.s3 = s3;
+        }
+        if let Some(github) = request.github.clone() {
+            candidate.github = github;
+        }
+        if let Some(azure) = request.azure.clone() {
+            candidate.azure = azure;
+        }
+        candidate.active_backend = Some(request.backend);
+
+        match self.sync.validate_settings(&candidate) {
+            Ok(()) => {
+                if let Ok(mut engine) = self.engine.lock() {
+                    engine.update_sync_settings(candidate);
+                }
+                self.persist_config();
+                self.sync.reconfigure();
+            }
+            Err(message) => {
+                let mut saved = candidate;
+                saved.active_backend = previous_settings.active_backend;
+                if let Ok(mut engine) = self.engine.lock() {
+                    engine.update_sync_settings(saved);
+                }
+                self.persist_config();
+                self.sync.set_error(Some(message));
+            }
+        }
+    }
 }
 
 /// Native SwitchInput bridge exposed to TSX.
@@ -455,15 +515,31 @@ impl SwitchInputBridge {
         let (config, load_warning) = storage.load();
         let self_id = backend.self_app_id();
         let mut engine = SwitchEngine::new(config, self_id);
-        if let Some(warning) = load_warning {
-            engine.set_last_error(Some(warning));
+        match load_warning {
+            Some(warning) => engine.set_last_error(Some(warning)),
+            None => {
+                if let Err(err) = storage.save(engine.config()) {
+                    engine.set_last_error(Some(err));
+                }
+            }
         }
+        let engine = Arc::new(Mutex::new(engine));
+        let platform = backend.permission_status().platform;
+        let secrets: Arc<dyn SecretStore> = Arc::new(OsSecretStore::new());
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            Some(storage.clone()),
+            platform,
+            secrets,
+            false,
+        );
         let inner = Arc::new(BridgeInner {
-            engine: Arc::new(Mutex::new(engine)),
+            engine,
             backend,
             storage: Some(storage),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
+            sync,
         });
         inner.sync_discovered_apps();
         inner.sync_platform_inputs();
@@ -474,13 +550,17 @@ impl SwitchInputBridge {
     pub fn create_demo() -> Self {
         let backend: Arc<dyn PlatformBackend> = Arc::new(DemoBackend::new());
         let self_id = backend.self_app_id();
-        let engine = SwitchEngine::new(demo_config(), self_id);
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(demo_config(), self_id)));
+        let platform = backend.permission_status().platform;
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let sync = SyncCoordinator::new(Arc::clone(&engine), None, platform, secrets, true);
         let inner = Arc::new(BridgeInner {
-            engine: Arc::new(Mutex::new(engine)),
+            engine,
             backend,
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
+            sync,
         });
         inner.sync_discovered_apps();
         inner.sync_platform_inputs();
@@ -490,12 +570,14 @@ impl SwitchInputBridge {
     /// Starts background app-switch and typed-input habit monitoring.
     pub fn start(&self) {
         self.inner.start_monitor();
+        self.inner.sync.start();
     }
 
     /// Stops background monitoring cleanly.
     pub fn stop(&self) {
         self.inner.backend.stop_monitoring();
         self.inner.flush_dirty_config();
+        self.inner.sync.stop();
     }
 
     /// Refreshes system input sources, permission status, and restarts tap if newly granted.
@@ -508,6 +590,7 @@ impl SwitchInputBridge {
             self.inner.backend.stop_monitoring();
             self.inner.start_monitor();
         }
+        self.inner.sync.pull_now();
         self.snapshot_json()
     }
 
@@ -525,11 +608,22 @@ impl SwitchInputBridge {
     pub fn snapshot_json(&self) -> String {
         let permission = self.inner.backend.permission_status();
         let running = self.inner.backend.is_monitoring();
+        let (sync_state, last_synced_ms, last_error, secrets_present) =
+            self.inner.sync.runtime_status();
         let snapshot = self
             .inner
             .engine
             .lock()
-            .map(|engine| engine.snapshot(permission, running))
+            .map(|engine| {
+                engine.snapshot(
+                    permission,
+                    running,
+                    sync_state,
+                    last_synced_ms,
+                    last_error,
+                    secrets_present,
+                )
+            })
             .ok();
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "null".to_owned())
     }
@@ -569,6 +663,7 @@ impl SwitchInputBridge {
             });
         if result.updated > 0 {
             self.inner.persist_config();
+            self.inner.notify_rules_changed();
         }
         serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -588,6 +683,7 @@ impl SwitchInputBridge {
             });
         if result.updated > 0 {
             self.inner.persist_config();
+            self.inner.notify_rules_changed();
         }
         serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -608,6 +704,7 @@ impl SwitchInputBridge {
             });
         if result.updated > 0 {
             self.inner.persist_config();
+            self.inner.notify_rules_changed();
         }
         serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -644,6 +741,7 @@ impl SwitchInputBridge {
             });
         if result.updated > 0 {
             self.inner.persist_config();
+            self.inner.notify_rules_changed();
         }
         serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -663,6 +761,7 @@ impl SwitchInputBridge {
             });
         if result.updated > 0 {
             self.inner.persist_config();
+            self.inner.notify_rules_changed();
         }
         serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -676,12 +775,37 @@ impl SwitchInputBridge {
         }
         granted
     }
+
+    /// Saves the selected sync backend configuration and secret, then starts automatic syncing.
+    pub fn save_sync_config_json(&self, payload_json: String) -> String {
+        match serde_json::from_str::<SaveSyncConfigRequest>(&payload_json) {
+            Ok(request) => self.inner.save_sync_config(request),
+            Err(err) => self
+                .inner
+                .sync
+                .set_error(Some(format!("Invalid sync config request: {err}"))),
+        }
+        self.snapshot_json()
+    }
+
+    /// Disables automatic cross-device syncing while preserving saved backend fields.
+    pub fn disable_sync_json(&self) -> String {
+        if let Ok(mut engine) = self.inner.engine.lock() {
+            let mut settings = engine.sync_settings();
+            settings.active_backend = None;
+            engine.update_sync_settings(settings);
+        }
+        self.inner.persist_config();
+        self.inner.sync.disable();
+        self.snapshot_json()
+    }
 }
 
 impl Drop for BridgeInner {
     fn drop(&mut self) {
         self.backend.stop_monitoring();
         self.flush_dirty_config();
+        self.sync.stop();
     }
 }
 
@@ -689,6 +813,7 @@ impl Drop for SwitchInputBridge {
     fn drop(&mut self) {
         self.inner.backend.stop_monitoring();
         self.inner.flush_dirty_config();
+        self.inner.sync.stop();
     }
 }
 
@@ -1003,15 +1128,24 @@ mod tests {
         let backend = Arc::new(RefreshBackend {
             apps: Mutex::new(vec![app_entry("com.example.alpha", "Alpha", 10)]),
         });
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
         let inner = Arc::new(BridgeInner {
-            engine: Arc::new(Mutex::new(SwitchEngine::new(
-                PersistedConfig::default(),
-                None,
-            ))),
+            engine,
             backend: backend.clone(),
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
+            sync,
         });
         inner.sync_discovered_apps();
         let bridge = SwitchInputBridge { inner };
@@ -1047,15 +1181,24 @@ mod tests {
             Some("com.apple.keylayout.ABC".into()),
             Some(frontmost),
         ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            Some(storage.clone()),
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
         let inner = Arc::new(BridgeInner {
-            engine: Arc::new(Mutex::new(SwitchEngine::new(
-                PersistedConfig::default(),
-                None,
-            ))),
+            engine,
             backend: backend.clone(),
             storage: Some(storage.clone()),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
+            sync,
         });
         inner.sync_discovered_apps();
         inner.sync_platform_inputs();
@@ -1138,5 +1281,144 @@ mod tests {
         drop(bridge);
         drop(inner);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn demo_bridge_sync_config_validates_switches_and_disables() {
+        use crate::model::{SyncBackendKind, SyncRuntimeState};
+
+        let bridge = SwitchInputBridge::create_demo();
+        let initial: AppSnapshot =
+            serde_json::from_str(&bridge.snapshot_json()).expect("valid initial snapshot");
+        assert_eq!(initial.sync.state, SyncRuntimeState::Idle);
+        assert_eq!(initial.sync.active_backend, None);
+        assert_eq!(initial.sync.remote_file_name, "macos.json");
+        assert_eq!(initial.sync.platform, "macos");
+
+        let invalid_github = serde_json::json!({
+            "backend": "github",
+            "github": { "repo": "not-a-repo", "branch": "main", "folder": "" },
+            "secret": "github-token"
+        });
+        let failed: AppSnapshot = serde_json::from_str(
+            &bridge.save_sync_config_json(invalid_github.to_string()),
+        )
+        .expect("valid failed snapshot");
+        assert_eq!(failed.sync.state, SyncRuntimeState::Error);
+        assert_eq!(failed.sync.active_backend, None);
+        assert!(
+            failed
+                .sync
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("owner/repo")
+        );
+        assert!(failed.sync.secrets_present.github);
+
+        let github = serde_json::json!({
+            "backend": "github",
+            "github": { "repo": "owner/repo", "branch": "main", "folder": "team" },
+            "secret": "github-token"
+        });
+        let synced: AppSnapshot =
+            serde_json::from_str(&bridge.save_sync_config_json(github.to_string()))
+                .expect("valid synced snapshot");
+        assert_eq!(synced.sync.state, SyncRuntimeState::Synced);
+        assert_eq!(synced.sync.active_backend, Some(SyncBackendKind::Github));
+        assert_eq!(synced.sync.last_error, None);
+        assert!(synced.sync.last_synced_ms.is_some());
+        assert_eq!(
+            synced.sync.target_summary.as_deref(),
+            Some("github://owner/repo · main")
+        );
+        assert!(synced.sync.secrets_present.github);
+
+        let update_without_secret = serde_json::json!({
+            "backend": "github",
+            "github": { "repo": "owner/repo2", "branch": "dev", "folder": "team" },
+            "secret": null
+        });
+        let updated: AppSnapshot = serde_json::from_str(
+            &bridge.save_sync_config_json(update_without_secret.to_string()),
+        )
+        .expect("valid updated snapshot");
+        assert_eq!(updated.sync.state, SyncRuntimeState::Synced);
+        assert_eq!(updated.sync.settings.github.repo, "owner/repo2");
+        assert_eq!(updated.sync.settings.github.branch, "dev");
+        assert!(updated.sync.secrets_present.github);
+
+        let invalid_s3 = serde_json::json!({
+            "backend": "s3",
+            "s3": {
+                "endpoint": "",
+                "bucket": "bucket",
+                "region": "us-east-1",
+                "access_key_id": "AKID",
+                "folder": ""
+            },
+            "secret": ""
+        });
+        let rejected: AppSnapshot =
+            serde_json::from_str(&bridge.save_sync_config_json(invalid_s3.to_string()))
+                .expect("valid rejected snapshot");
+        assert_eq!(rejected.sync.state, SyncRuntimeState::Error);
+        assert_eq!(
+            rejected.sync.active_backend,
+            Some(SyncBackendKind::Github)
+        );
+        assert_eq!(rejected.sync.settings.s3.bucket, "bucket");
+        assert!(!rejected.sync.secrets_present.s3);
+        assert!(
+            rejected
+                .sync
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("secret")
+        );
+
+        let s3 = serde_json::json!({
+            "backend": "s3",
+            "s3": {
+                "endpoint": "",
+                "bucket": "bucket",
+                "region": "us-east-1",
+                "access_key_id": "AKID",
+                "folder": "sync"
+            },
+            "secret": "s3-secret"
+        });
+        let switched: AppSnapshot =
+            serde_json::from_str(&bridge.save_sync_config_json(s3.to_string()))
+                .expect("valid switched snapshot");
+        assert_eq!(switched.sync.state, SyncRuntimeState::Synced);
+        assert_eq!(switched.sync.active_backend, Some(SyncBackendKind::S3));
+        assert!(switched.sync.secrets_present.s3);
+        assert_eq!(
+            switched.sync.target_summary.as_deref(),
+            Some("s3://bucket · us-east-1")
+        );
+        let before_rule_sync = switched.sync.last_synced_ms;
+
+        let result: ActionResult = serde_json::from_str(&bridge.set_rule_json(
+            "com.figma.Desktop".into(),
+            Some("com.apple.keylayout.ABC".into()),
+        ))
+        .expect("valid rule action");
+        assert_eq!(result.updated, 1);
+        let after_rule: AppSnapshot =
+            serde_json::from_str(&bridge.snapshot_json()).expect("valid snapshot");
+        assert_eq!(after_rule.sync.state, SyncRuntimeState::Synced);
+        assert!(after_rule.sync.last_synced_ms >= before_rule_sync);
+
+        let disabled: AppSnapshot =
+            serde_json::from_str(&bridge.disable_sync_json()).expect("valid disabled snapshot");
+        assert_eq!(disabled.sync.state, SyncRuntimeState::Idle);
+        assert_eq!(disabled.sync.active_backend, None);
+        assert_eq!(disabled.sync.last_error, None);
+        assert_eq!(disabled.sync.last_synced_ms, None);
+        assert_eq!(disabled.sync.settings.s3.bucket, "bucket");
+        assert!(disabled.sync.secrets_present.s3);
     }
 }

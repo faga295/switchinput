@@ -123,13 +123,19 @@ fn app_entry_from_pid(pid: u32) -> Option<AppEntry> {
         .strip_prefix(r"\\?\")
         .unwrap_or(&full_path)
         .to_lowercase();
+    let app_id = Path::new(&full_path)
+        .file_name()
+        .and_then(|file_name| file_name.to_str())
+        .map(str::to_lowercase)
+        .filter(|file_name| !file_name.is_empty())
+        .unwrap_or_else(|| normalized.clone());
     let name = Path::new(&full_path)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(&normalized)
         .to_owned();
     Some(AppEntry {
-        id: normalized,
+        id: app_id,
         name,
         use_count: 0,
         last_used_ms: 0,

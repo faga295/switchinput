@@ -1,11 +1,25 @@
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
     ActionResult, AppEntry, AppRowSnapshot, AppSnapshot, HABIT_CHANGE_MIN_CHARS,
     HABIT_CHANGE_RATIO_DEN, HABIT_CHANGE_RATIO_NUM, InputCharStats, InputSource, KeyEventInfo,
-    PermissionStatus, PersistedConfig, UNCONFIGURED_MIN_CHARS, merge_app_entry,
-    normalized_icon_uri,
+    PermissionStatus, PersistedConfig, RuleRevision, SyncBackendKind, SyncDocument,
+    SyncRuntimeState, SyncSecretsPresence, SyncSettings, SyncStatusSnapshot,
+    UNCONFIGURED_MIN_CHARS, merge_app_entry, normalized_icon_uri,
 };
+
+const TOMBSTONE_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+const SYNC_SCHEMA_VERSION: u32 = 1;
+static DEVICE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 #[derive(Debug, Clone)]
 struct AppVisit {
@@ -38,7 +52,42 @@ pub struct SwitchEngine {
 }
 
 impl SwitchEngine {
-    pub fn new(config: PersistedConfig, self_app_id: Option<String>) -> Self {
+    pub fn new(mut config: PersistedConfig, self_app_id: Option<String>) -> Self {
+        let boot_ms = now_ms();
+        if config.device_id.trim().is_empty() {
+            let seq = DEVICE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let salt = (boot_ms as u32)
+                ^ (std::process::id().wrapping_mul(2654435761))
+                ^ (seq as u32).wrapping_mul(2246822519);
+            let prefix = if cfg!(target_os = "windows") {
+                "win"
+            } else if cfg!(target_os = "macos") {
+                "mac"
+            } else {
+                "linux"
+            };
+            config.device_id = format!("{prefix}-{salt:08x}");
+        }
+        let baseline_ts = boot_ms.max(1);
+        let device_id = config.device_id.clone();
+        for app_id in config.rules.keys() {
+            if !config.rule_revisions.contains_key(app_id) {
+                let app_name = config
+                    .apps
+                    .get(app_id)
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_else(|| app_id.clone());
+                config.rule_revisions.insert(
+                    app_id.clone(),
+                    RuleRevision {
+                        input_id: config.rules.get(app_id).cloned(),
+                        app_name,
+                        updated_at_ms: baseline_ts,
+                        updated_by: device_id.clone(),
+                    },
+                );
+            }
+        }
         Self {
             config,
             discovered_apps: BTreeMap::new(),
@@ -94,6 +143,178 @@ impl SwitchEngine {
             self.last_error = error;
             self.bump_revision();
         }
+    }
+
+    pub fn update_sync_settings(&mut self, settings: SyncSettings) {
+        if self.config.sync != settings {
+            self.config.sync = settings;
+            self.bump_revision();
+        }
+    }
+
+    pub fn sync_settings(&self) -> SyncSettings {
+        self.config.sync.clone()
+    }
+
+    pub fn export_sync_document(&self, platform: &str) -> SyncDocument {
+        SyncDocument {
+            schema_version: SYNC_SCHEMA_VERSION,
+            platform: platform.to_owned(),
+            rules: self.config.rule_revisions.clone(),
+        }
+    }
+
+    pub fn merge_sync_document(
+        &mut self,
+        remote: &SyncDocument,
+        expected_platform: &str,
+        now_ms: u64,
+    ) -> Result<(bool, bool), String> {
+        if remote.platform != expected_platform {
+            return Err(format!(
+                "Sync platform mismatch: expected {expected_platform}, got {}",
+                remote.platform
+            ));
+        }
+
+        let mut remote_rules = remote.rules.clone();
+        let remote_had_stale = remote.rules.values().any(|revision| {
+            revision.input_id.is_none()
+                && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS
+        });
+        remote_rules.retain(|_, revision| {
+            !(revision.input_id.is_none()
+                && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS)
+        });
+
+        let cleanup_local = self.config.rule_revisions.iter().any(|(_, revision)| {
+            revision.input_id.is_none()
+                && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS
+        });
+        if cleanup_local {
+            self.config.rule_revisions.retain(|_, revision| {
+                !(revision.input_id.is_none()
+                    && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS)
+            });
+        }
+
+        let mut app_ids: Vec<String> = self
+            .config
+            .rule_revisions
+            .keys()
+            .chain(remote_rules.keys())
+            .cloned()
+            .collect();
+        app_ids.sort();
+        app_ids.dedup();
+
+        let mut local_changed = cleanup_local;
+
+        for app_id in app_ids {
+            let local = self.config.rule_revisions.get(&app_id);
+            let remote_rev = remote_rules.get(&app_id);
+            match (local, remote_rev) {
+                (Some(local_rev), Some(remote_rev)) if local_rev != remote_rev => {
+                    let local_wins = (local_rev.updated_at_ms, &local_rev.updated_by)
+                        >= (remote_rev.updated_at_ms, &remote_rev.updated_by);
+                    if !local_wins {
+                        if self.apply_remote_revision(&app_id, remote_rev) {
+                            local_changed = true;
+                        }
+                    }
+                }
+                (Some(_), Some(_)) => {}
+                (None, Some(remote_rev)) => {
+                    if self.apply_remote_revision(&app_id, remote_rev) {
+                        local_changed = true;
+                    }
+                }
+                (Some(_), None) | (None, None) => {}
+            }
+        }
+
+        if local_changed {
+            self.bump_revision();
+        }
+        let remote_needs_push =
+            self.config.rule_revisions != remote_rules || remote_had_stale;
+        Ok((local_changed, remote_needs_push))
+    }
+
+    fn next_revision_timestamp(&self, app_id: &str) -> u64 {
+        let now = now_ms().max(1);
+        let prev = self
+            .config
+            .rule_revisions
+            .get(app_id)
+            .map(|revision| revision.updated_at_ms)
+            .unwrap_or(0);
+        now.max(prev.saturating_add(1))
+    }
+
+    fn record_rule_revision(&mut self, app_id: &str, input_id: Option<String>) {
+        let app_name = self
+            .config
+            .apps
+            .get(app_id)
+            .map(|entry| entry.name.clone())
+            .or_else(|| {
+                self.discovered_apps
+                    .get(app_id)
+                    .map(|entry| entry.name.clone())
+            })
+            .unwrap_or_else(|| app_id.to_owned());
+        let updated_at_ms = self.next_revision_timestamp(app_id);
+        let updated_by = self.config.device_id.clone();
+        self.config.rule_revisions.insert(
+            app_id.to_owned(),
+            RuleRevision {
+                input_id,
+                app_name,
+                updated_at_ms,
+                updated_by,
+            },
+        );
+    }
+
+    fn apply_remote_revision(&mut self, app_id: &str, revision: &RuleRevision) -> bool {
+        let local_rule = self.config.rules.get(app_id).cloned();
+        let local_revision = self.config.rule_revisions.get(app_id).cloned();
+        let mut changed = local_rule != revision.input_id || local_revision.as_ref() != Some(revision);
+
+        self.config
+            .rule_revisions
+            .insert(app_id.to_owned(), revision.clone());
+        match &revision.input_id {
+            Some(input_id) => {
+                self.config
+                    .rules
+                    .insert(app_id.to_owned(), input_id.clone());
+                if !self.config.apps.contains_key(app_id)
+                    && !self.discovered_apps.contains_key(app_id)
+                    && !revision.app_name.trim().is_empty()
+                {
+                    self.config.apps.insert(
+                        app_id.to_owned(),
+                        AppEntry {
+                            id: app_id.to_owned(),
+                            name: revision.app_name.clone(),
+                            use_count: 0,
+                            last_used_ms: 0,
+                            icon_uri: None,
+                            is_running: false,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+            None => {
+                if self.config.rules.remove(app_id).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub fn sync_input_sources(
@@ -312,6 +533,7 @@ impl SwitchEngine {
 
         for (app_id, input_id) in &to_apply {
             self.config.rules.insert(app_id.clone(), input_id.clone());
+            self.record_rule_revision(app_id, Some(input_id.clone()));
         }
         self.bump_revision();
 
@@ -363,13 +585,15 @@ impl SwitchEngine {
                     .apps
                     .entry(app_id.to_owned())
                     .or_insert(entry);
-                self.config.rules.insert(app_id.to_owned(), value);
+                self.config.rules.insert(app_id.to_owned(), value.clone());
+                self.record_rule_revision(app_id, Some(value));
                 if self.recommended_input_for(app_id).is_some() {
                     self.reset_stats_window(app_id);
                 }
             }
             None => {
                 self.config.rules.remove(app_id);
+                self.record_rule_revision(app_id, None);
             }
         }
         self.bump_revision();
@@ -429,12 +653,14 @@ impl SwitchEngine {
                         .entry(app_id.clone())
                         .or_insert(entry);
                     self.config.rules.insert(app_id.clone(), value.clone());
+                    self.record_rule_revision(app_id, Some(value.clone()));
                     if self.recommended_input_for(app_id).is_some() {
                         self.reset_stats_window(app_id);
                     }
                 }
                 None => {
                     self.config.rules.remove(app_id);
+                    self.record_rule_revision(app_id, None);
                 }
             }
         }
@@ -492,7 +718,8 @@ impl SwitchEngine {
         }
         self.config.apps.insert(app_id.clone(), entry);
         if let Some(input_id) = normalized_input {
-            self.config.rules.insert(app_id, input_id);
+            self.config.rules.insert(app_id.clone(), input_id.clone());
+            self.record_rule_revision(&app_id, Some(input_id));
         }
         self.bump_revision();
 
@@ -513,9 +740,23 @@ impl SwitchEngine {
                 can_undo: false,
             };
         };
+        let mut changed_ids: Vec<String> = self
+            .config
+            .rules
+            .keys()
+            .chain(undo.previous_rules.keys())
+            .filter(|app_id| self.config.rules.get(*app_id) != undo.previous_rules.get(*app_id))
+            .cloned()
+            .collect();
+        changed_ids.sort();
+        changed_ids.dedup();
         self.config.rules = undo.previous_rules;
         self.config.apps = undo.previous_apps;
         self.config.stats = undo.previous_stats;
+        for app_id in changed_ids {
+            let input_id = self.config.rules.get(&app_id).cloned();
+            self.record_rule_revision(&app_id, input_id);
+        }
         self.bump_revision();
         ActionResult {
             updated: 1,
@@ -529,7 +770,12 @@ impl SwitchEngine {
         &self,
         permission: PermissionStatus,
         listener_running: bool,
+        sync_runtime: SyncRuntimeState,
+        last_synced_ms: Option<u64>,
+        last_sync_error: Option<String>,
+        secrets_present: SyncSecretsPresence,
     ) -> AppSnapshot {
+        let permission_platform = permission.platform.clone();
         let active_app_id = self
             .current_visit
             .as_ref()
@@ -665,6 +911,17 @@ impl SwitchEngine {
             permission,
             listener_running,
             last_error: self.last_error.clone(),
+            sync: SyncStatusSnapshot {
+                platform: permission_platform.clone(),
+                remote_file_name: format!("{permission_platform}.json"),
+                active_backend: self.config.sync.active_backend,
+                state: sync_runtime,
+                target_summary: target_summary(&self.config.sync),
+                last_synced_ms,
+                last_error: last_sync_error,
+                settings: self.config.sync.clone(),
+                secrets_present,
+            },
         }
     }
 
@@ -714,7 +971,7 @@ impl SwitchEngine {
         }
     }
 
-    fn bump_revision(&mut self) {
+    pub(crate) fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
 }
@@ -726,6 +983,57 @@ fn row_tier(row: &AppRowSnapshot) -> u8 {
         1
     } else {
         2
+    }
+}
+
+pub fn target_summary(settings: &SyncSettings) -> Option<String> {
+    match settings.active_backend? {
+        SyncBackendKind::Github => {
+            let repo = settings.github.repo.trim();
+            if repo.is_empty() {
+                return None;
+            }
+            let branch = settings.github.branch.trim();
+            Some(if branch.is_empty() {
+                format!("github://{repo} · 默认分支")
+            } else {
+                format!("github://{repo} · {branch}")
+            })
+        }
+        SyncBackendKind::Webdav => {
+            let url = settings.webdav.url.trim().trim_end_matches('/');
+            if url.is_empty() {
+                return None;
+            }
+            let stripped = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .unwrap_or(url);
+            Some(format!("webdav://{stripped}"))
+        }
+        SyncBackendKind::S3 => {
+            let bucket = settings.s3.bucket.trim();
+            if bucket.is_empty() {
+                return None;
+            }
+            let region = settings.s3.region.trim();
+            Some(if region.is_empty() {
+                format!("s3://{bucket}")
+            } else {
+                format!("s3://{bucket} · {region}")
+            })
+        }
+        SyncBackendKind::Azure => {
+            let url = settings.azure.container_url.trim().trim_end_matches('/');
+            if url.is_empty() {
+                return None;
+            }
+            let stripped = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .unwrap_or(url);
+            Some(format!("azure://{stripped}"))
+        }
     }
 }
 
@@ -1169,7 +1477,7 @@ mod tests {
         let mut engine = SwitchEngine::new(config, None);
         engine.sync_input_sources(sample_sources(), Some("com.apple.keylayout.ABC".into()));
 
-        let before_snap = engine.snapshot(permission(), true);
+        let before_snap = engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default());
         assert_eq!(before_snap.pending_recommend_count, 1);
         let before_vscode = before_snap
             .rows
@@ -1197,7 +1505,7 @@ mod tests {
             engine.recommended_input_for("com.tencent.xinWeChat"),
             Some(("com.apple.inputmethod.SCIM.ITABC".into(), 40))
         );
-        assert_eq!(engine.snapshot(permission(), true).pending_recommend_count, 0);
+        assert_eq!(engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default()).pending_recommend_count, 0);
 
         let undo_res = engine.undo();
         assert_eq!(undo_res.updated, 1);
@@ -1311,7 +1619,7 @@ mod tests {
         assert_eq!(result.updated, 2);
         assert!(engine.config().stats.is_empty());
         assert!(engine
-            .snapshot(permission(), true)
+            .snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default())
             .rows
             .iter()
             .all(|row| row.recommended_input_id.is_none()));
@@ -1370,7 +1678,7 @@ mod tests {
             app_with_usage("md.obsidian", "Obsidian", 80, 2_000),
         ]);
 
-        let snapshot = engine.snapshot(permission(), true);
+        let snapshot = engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default());
         assert_eq!(snapshot.rows.len(), 2);
         assert!(engine.config().apps.is_empty());
         assert!(engine.config().rules.is_empty());
@@ -1403,7 +1711,7 @@ mod tests {
             500,
         )]);
 
-        let snapshot = engine.snapshot(permission(), true);
+        let snapshot = engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default());
         let row = snapshot.rows.first().expect("merged row");
         assert_eq!(row.name, "Example Application");
         assert_eq!(row.use_count, 30);
@@ -1477,7 +1785,7 @@ mod tests {
             },
         ]);
 
-        let snapshot = engine.snapshot(permission(), true);
+        let snapshot = engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default());
         let icon_for = |id: &str| {
             snapshot
                 .rows
@@ -1521,7 +1829,7 @@ mod tests {
             },
         ]);
 
-        let snapshot = engine.snapshot(permission(), true);
+        let snapshot = engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default());
         assert_eq!(
             snapshot.rows[0].icon_uri.as_deref(),
             Some("file:///new@2x.png")
@@ -1670,7 +1978,7 @@ mod tests {
             app_with_usage("t2.stopped-id-b", "same", 50, 50),
         ]);
 
-        let snapshot = engine.snapshot(permission(), true);
+        let snapshot = engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default());
         let ids: Vec<&str> = snapshot.rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1715,5 +2023,184 @@ mod tests {
         assert_eq!(row("t1.input-3-high-use").use_count, 5_000);
         assert!(row("t2.running-high").is_running);
         assert!(!row("t2.stopped-recent").is_running);
+    }
+
+    fn revision_entry(input_id: Option<&str>, updated_at_ms: u64, updated_by: &str) -> RuleRevision {
+        RuleRevision {
+            input_id: input_id.map(str::to_owned),
+            app_name: "Remote App".into(),
+            updated_at_ms,
+            updated_by: updated_by.into(),
+        }
+    }
+
+    #[test]
+    fn sync_merge_uses_lww_tie_break_and_rejects_cross_platform() {
+        let mut config = PersistedConfig::default();
+        config.device_id = "mac-local".into();
+        let mut engine = SwitchEngine::new(config, None);
+        engine.set_rule("app.local-new", Some("ime.local".into()));
+        engine.set_rule("app.tie", Some("ime.local".into()));
+        if let Some(rev) = engine.config.rule_revisions.get_mut("app.tie") {
+            rev.updated_at_ms = 1_000;
+            rev.updated_by = "mac-aaa".into();
+        }
+        engine.config.device_id = "mac-aaa".into();
+
+        let remote = SyncDocument {
+            schema_version: 1,
+            platform: "macos".into(),
+            rules: BTreeMap::from([
+                (
+                    "app.tie".into(),
+                    revision_entry(Some("ime.remote"), 1_000, "mac-zzz"),
+                ),
+                (
+                    "app.remote-wins".into(),
+                    revision_entry(Some("ime.remote"), 2_000, "win-b"),
+                ),
+                (
+                    "app.remote-older".into(),
+                    revision_entry(Some("ime.remote"), 10, "win-a"),
+                ),
+                (
+                    "app.local-new".into(),
+                    revision_entry(Some("ime.remote"), 50, "win-a"),
+                ),
+            ]),
+        };
+        let (local_changed, remote_needs_push) = engine
+            .merge_sync_document(&remote, "macos", 5_000)
+            .expect("same-platform merge");
+        assert!(local_changed);
+        assert!(remote_needs_push);
+        assert_eq!(engine.config.rules["app.tie"], "ime.remote");
+        assert_eq!(engine.config.rules["app.remote-wins"], "ime.remote");
+        assert_eq!(engine.config.rules["app.local-new"], "ime.local");
+        assert_eq!(
+            engine.config.apps["app.remote-wins"].name,
+            "Remote App"
+        );
+        assert_eq!(engine.config.apps["app.remote-wins"].use_count, 0);
+        assert_eq!(engine.config.apps["app.remote-wins"].last_used_ms, 0);
+        assert_eq!(engine.config.apps["app.remote-wins"].icon_uri, None);
+
+        let wrong_platform = SyncDocument {
+            schema_version: 1,
+            platform: "windows".into(),
+            rules: BTreeMap::new(),
+        };
+        assert!(
+            engine
+                .merge_sync_document(&wrong_platform, "macos", 5_000)
+                .is_err()
+        );
+        assert_eq!(engine.config.rules["app.tie"], "ime.remote");
+    }
+
+    #[test]
+    fn sync_merge_tombstones_cleanup_and_retains_uninstalled_rules() {
+        let mut config = PersistedConfig::default();
+        config.device_id = "mac-local".into();
+        let mut engine = SwitchEngine::new(config, None);
+        engine.set_rule("app.keep-uninstalled", Some("ime.uninstalled".into()));
+        engine.set_rule("app.delete-me", Some("ime.old".into()));
+
+        let now = now_ms() + 1_000_000;
+        let remote = SyncDocument {
+            schema_version: 1,
+            platform: "macos".into(),
+            rules: BTreeMap::from([
+                (
+                    "app.delete-me".into(),
+                    revision_entry(None, now + 10, "win-b"),
+                ),
+                (
+                    "app.stale-remote".into(),
+                    revision_entry(None, now - TOMBSTONE_TTL_MS - 1, "win-b"),
+                ),
+            ]),
+        };
+        let (local_changed, remote_needs_push) = engine
+            .merge_sync_document(&remote, "macos", now + 20)
+            .expect("merge tombstones");
+        assert!(local_changed);
+        assert!(remote_needs_push);
+        assert!(!engine.config.rules.contains_key("app.delete-me"));
+        assert_eq!(
+            engine.config.rule_revisions["app.delete-me"].input_id,
+            None
+        );
+        assert_eq!(
+            engine.config.rules["app.keep-uninstalled"],
+            "ime.uninstalled"
+        );
+        assert!(!engine.config.rule_revisions.contains_key("app.stale-remote"));
+
+        let export = engine.export_sync_document("macos");
+        let serialized = serde_json::to_string(&export).expect("serialize export");
+        for forbidden in [
+            "icon_uri",
+            "use_count",
+            "last_used_ms",
+            "stats",
+            "enabled",
+        ] {
+            assert!(!serialized.contains(forbidden), "export leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn rule_mutations_and_undo_advance_remote_revisions() {
+        let mut config = PersistedConfig::default();
+        config.device_id = "mac-test-device".into();
+        let mut engine = SwitchEngine::new(config, None);
+        engine.add_app(app("app.rev", "Revision App"), None);
+        engine.set_rule("app.rev", Some("ime.a".into()));
+        let first = engine.config.rule_revisions["app.rev"].clone();
+        assert_eq!(first.input_id.as_deref(), Some("ime.a"));
+        assert_eq!(first.updated_by, "mac-test-device");
+        assert!(first.updated_at_ms > 0);
+
+        engine.undo();
+        let undone = engine.config.rule_revisions["app.rev"].clone();
+        assert_eq!(undone.input_id, None);
+        assert!(undone.updated_at_ms > first.updated_at_ms);
+        assert_eq!(undone.updated_by, "mac-test-device");
+
+        engine.batch_set_rule(&["app.rev".into()], Some("ime.b".into()));
+        let batch = engine.config.rule_revisions["app.rev"].clone();
+        assert_eq!(batch.input_id.as_deref(), Some("ime.b"));
+        assert!(batch.updated_at_ms > undone.updated_at_ms);
+
+        engine.add_app(app("app.added", "Added"), Some("ime.added".into()));
+        let added = engine.config.rule_revisions["app.added"].clone();
+        assert_eq!(added.input_id.as_deref(), Some("ime.added"));
+        assert_eq!(added.updated_by, "mac-test-device");
+        assert!(added.updated_at_ms > 0);
+
+        engine.config.stats.insert(
+            "app.recommended".into(),
+            stats_from_runs(&[("ime.recommended", 12)], 20_000),
+        );
+        let applied = engine.apply_recommended_all();
+        assert_eq!(applied.updated, 1);
+        let recommended = engine.config.rule_revisions["app.recommended"].clone();
+        assert_eq!(recommended.input_id.as_deref(), Some("ime.recommended"));
+        assert_eq!(recommended.updated_by, "mac-test-device");
+        assert!(recommended.updated_at_ms > 0);
+    }
+
+    #[test]
+    fn new_engine_seeds_device_id_and_migrates_missing_rule_revisions() {
+        let mut config = PersistedConfig::default();
+        config.rules.insert("legacy.app".into(), "ime.legacy".into());
+        let engine = SwitchEngine::new(config, None);
+        let device_id = engine.config().device_id.clone();
+        assert!(device_id.starts_with("mac-") || device_id.starts_with("win-"));
+        let baseline = &engine.config().rule_revisions["legacy.app"];
+        assert_eq!(baseline.input_id.as_deref(), Some("ime.legacy"));
+        assert_eq!(baseline.updated_by, device_id);
+        assert!(baseline.updated_at_ms > 0);
     }
 }
