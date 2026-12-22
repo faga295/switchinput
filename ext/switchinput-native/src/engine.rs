@@ -1199,6 +1199,7 @@ mod tests {
             platform: "macos".into(),
             supported: true,
             input_monitoring_granted: true,
+            accessibility_granted: true,
             message: None,
         }
     }

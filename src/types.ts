@@ -33,6 +33,7 @@ export interface PermissionStatus {
   platform: string;
   supported: boolean;
   input_monitoring_granted: boolean;
+  accessibility_granted: boolean;
   message: string | null;
 }
 
@@ -145,6 +146,7 @@ export interface SwitchInputController {
   addApp(appId: string, appName: string, inputId: string | null): ActionResult;
   undo(): ActionResult;
   requestPermission(): boolean;
+  requestAccessibilityPermission(): boolean;
   saveSyncConfig(req: SaveSyncConfigRequest): SaveSyncConfigResult;
   disableSync(): AppSnapshot;
 }

@@ -176,6 +176,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   };
 
   const sources = () => inputSources();
+  const permission = () => props.snapshot().permission;
 
   const renderRow = (rowId: string, index: number) => {
     const row = () => rowMap().get(rowId);
@@ -467,29 +468,54 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             gap: 10,
           }}
         >
-          {!props.snapshot().permission.supported ||
-          !props.snapshot().permission.input_monitoring_granted ? (
+          {!permission().supported ||
+          !permission().input_monitoring_granted ||
+          !permission().accessibility_granted ? (
             <Alert testID="permission-banner" icon="triangle-alert">
               <AlertDescription
                 description={
-                  props.snapshot().permission.message ||
-                  "Input Monitoring permission is required to record typed input source habits."
+                  permission().message ||
+                  "Grant Input Monitoring and Accessibility permissions to enable automatic switching and typing habit recording."
                 }
               >
-                {props.snapshot().permission.supported ? (
+                {permission().supported ? (
                   <View style={{ flexDirection: "row", gap: 8 }}>
-                    <Button
-                      testID="request-permission-btn"
-                      size="xs"
-                      variant="default"
-                      class="cursor-default"
-                      style={{ cursor: "default" }}
-                      label="Grant Access"
-                      onPress={() => {
-                        props.controller.requestPermission();
-                        props.onSnapshotChange(props.controller.refresh());
-                      }}
-                    />
+                    {!permission().input_monitoring_granted ? (
+                      <Button
+                        testID="request-permission-btn"
+                        size="xs"
+                        variant="default"
+                        class="cursor-default"
+                        style={{ cursor: "default" }}
+                        label={
+                          !permission().accessibility_granted
+                            ? "Input Monitoring"
+                            : "Grant Access"
+                        }
+                        onPress={() => {
+                          props.controller.requestPermission();
+                          props.onSnapshotChange(props.controller.refresh());
+                        }}
+                      />
+                    ) : null}
+                    {!permission().accessibility_granted ? (
+                      <Button
+                        testID="request-accessibility-btn"
+                        size="xs"
+                        variant="default"
+                        class="cursor-default"
+                        style={{ cursor: "default" }}
+                        label={
+                          !permission().input_monitoring_granted
+                            ? "Accessibility"
+                            : "Grant Accessibility"
+                        }
+                        onPress={() => {
+                          props.controller.requestAccessibilityPermission();
+                          props.onSnapshotChange(props.controller.refresh());
+                        }}
+                      />
+                    ) : null}
                     <Button
                       testID="recheck-permission-btn"
                       size="xs"

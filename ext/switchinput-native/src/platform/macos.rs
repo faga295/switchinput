@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSBundle, NSDictionary, NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSURL,
 };
 
 use crate::model::{
@@ -56,6 +57,8 @@ type CGEventRef = *const c_void;
 type CGEventType = u32;
 type CGEventMask = u64;
 type CGEventFlags = u64;
+type AXUIElementRef = *const c_void;
+type AXError = i32;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT64_TYPE: c_int = 4;
@@ -73,6 +76,13 @@ const K_CF_RUN_LOOP_RUN_FINISHED: i32 = 1;
 const K_CF_RUN_LOOP_RUN_STOPPED: i32 = 2;
 const MAIN_SWITCH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAIN_QUERY_TIMEOUT: Duration = Duration::from_millis(1_000);
+const INPUT_MONITORING_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+const ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+const K_AX_ERROR_SUCCESS: AXError = 0;
+const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
+const AX_FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
 const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
@@ -230,6 +240,24 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+    fn AXIsProcessTrusted() -> Boolean;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementSetMessagingTimeout(
+        element: AXUIElementRef,
+        timeout_in_seconds: f32,
+    ) -> AXError;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
 }
 
 #[link(name = "System")]
@@ -443,12 +471,6 @@ fn extract_app_icon_png(
             unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
         Some(png_data.to_vec())
     })
-}
-
-fn cache_app_icon_uri(app_id: &str, bundle_path: &str) -> Option<String> {
-    cache_app_icon_uri_with_cancel(app_id, bundle_path, None)
-        .ok()
-        .flatten()
 }
 
 fn cache_app_icon_uri_with_cancel(
@@ -826,6 +848,13 @@ fn select_input_source_on_main(target_id: &str) -> Result<(), String> {
 }
 
 fn running_app_to_entry(app: &NSRunningApplication) -> Option<AppEntry> {
+    running_app_to_entry_with_cancel(app, None)
+}
+
+fn running_app_to_entry_with_cancel(
+    app: &NSRunningApplication,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<AppEntry> {
     let id = app
         .bundleIdentifier()
         .map(|value| value.to_string())
@@ -846,7 +875,7 @@ fn running_app_to_entry(app: &NSRunningApplication) -> Option<AppEntry> {
         .bundleURL()
         .and_then(|url| url.path())
         .map(|path| path.to_string())
-        .and_then(|path| cache_app_icon_uri(&id, &path));
+        .and_then(|path| cache_app_icon_uri_with_cancel(&id, &path, cancel).ok().flatten());
     Some(AppEntry {
         id,
         name,
@@ -855,6 +884,81 @@ fn running_app_to_entry(app: &NSRunningApplication) -> Option<AppEntry> {
         icon_uri,
         is_running: true,
     })
+}
+
+fn should_ignore_focus_app(
+    policy: NSApplicationActivationPolicy,
+    bundle_id: Option<&str>,
+    bundle_path: Option<&str>,
+) -> bool {
+    if policy == NSApplicationActivationPolicy::Prohibited {
+        return true;
+    }
+    if bundle_path.is_some_and(|path| {
+        path.contains("/Input Methods/") || path.ends_with(".xpc") || path.ends_with(".appex")
+    }) {
+        return true;
+    }
+    matches!(
+        bundle_id,
+        Some(
+            "com.apple.TextInputMenuAgent"
+                | "com.apple.TextInputSwitcher"
+                | "com.apple.PressAndHold"
+                | "com.apple.dock"
+                | "com.apple.systemuiserver"
+                | "com.apple.controlcenter"
+                | "com.apple.notificationcenterui"
+        )
+    )
+}
+
+fn lookup_focus_app_entry(
+    pid: i32,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<AppEntry> {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    let bundle_id = app.bundleIdentifier().map(|value| value.to_string());
+    let bundle_path = app
+        .bundleURL()
+        .and_then(|url| url.path())
+        .map(|path| path.to_string());
+    if should_ignore_focus_app(
+        app.activationPolicy(),
+        bundle_id.as_deref(),
+        bundle_path.as_deref(),
+    ) {
+        return None;
+    }
+    running_app_to_entry_with_cancel(&app, cancel)
+}
+
+fn handle_focused_pid_sample<L>(
+    focused_pid: Option<i32>,
+    last_active_pid: &AtomicI32,
+    stop_flag: &AtomicBool,
+    lookup: L,
+    tx: &mpsc::Sender<PlatformEvent>,
+) where
+    L: FnOnce(i32) -> Option<AppEntry>,
+{
+    if stop_flag.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(pid) = focused_pid.filter(|pid| *pid > 0) else {
+        return;
+    };
+    if pid == last_active_pid.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(entry) = lookup(pid) else {
+        return;
+    };
+    if stop_flag.load(Ordering::SeqCst) {
+        return;
+    }
+    last_active_pid.store(pid, Ordering::SeqCst);
+    let _ = tx.send(PlatformEvent::AppActivated(entry));
 }
 
 fn is_macos_char_keycode(keycode: i64) -> bool {
@@ -959,6 +1063,197 @@ struct TapActiveGuard {
 
 impl Drop for TapActiveGuard {
     fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+struct ActiveFlagGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveFlagGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CFReleaseGuard(CFTypeRef);
+
+impl Drop for CFReleaseGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn copy_ax_focused_pid(element: AXUIElementRef, attribute: CFStringRef) -> Option<i32> {
+    if element.is_null() || attribute.is_null() {
+        return None;
+    }
+    let mut value: CFTypeRef = ptr::null();
+    let result = unsafe { AXUIElementCopyAttributeValue(element, attribute, &mut value) };
+    if result != K_AX_ERROR_SUCCESS || value.is_null() {
+        if !value.is_null() {
+            unsafe { CFRelease(value) };
+        }
+        return None;
+    }
+    let mut pid = 0;
+    let pid_result = unsafe { AXUIElementGetPid(value, &mut pid) };
+    unsafe { CFRelease(value) };
+    if pid_result == K_AX_ERROR_SUCCESS && pid > 0 {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+fn is_accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+fn request_accessibility_trust_prompt() -> bool {
+    let keys = [unsafe { kAXTrustedCheckOptionPrompt }];
+    let values = [unsafe { kCFBooleanTrue }];
+    let options = unsafe {
+        CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            keys.len() as CFIndex,
+            &kCFTypeDictionaryKeyCallBacks as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const c_void,
+        )
+    };
+    if options.is_null() {
+        return false;
+    }
+    let granted = unsafe { AXIsProcessTrustedWithOptions(options) != 0 };
+    unsafe { CFRelease(options) };
+    granted
+}
+
+struct AxFocusHandle {
+    active: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AxFocusHandle {
+    fn spawn(
+        tx: mpsc::Sender<PlatformEvent>,
+        stop_flag: Arc<AtomicBool>,
+        last_active_pid: Arc<AtomicI32>,
+    ) -> Option<Self> {
+        let active = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_active = Arc::clone(&active);
+        let thread_wake = Arc::clone(&wake);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+        let thread = thread::Builder::new()
+            .name("switchinput-ax-focus".into())
+            .spawn(move || {
+                if stop_flag.load(Ordering::SeqCst) {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                let system_wide = unsafe { AXUIElementCreateSystemWide() };
+                if system_wide.is_null() {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                let _system_wide_guard = CFReleaseGuard(system_wide);
+                unsafe { AXUIElementSetMessagingTimeout(system_wide, AX_MESSAGING_TIMEOUT_SECS) };
+
+                let focused_ui_attribute = create_cf_string("AXFocusedUIElement");
+                let focused_app_attribute = create_cf_string("AXFocusedApplication");
+                if focused_ui_attribute.is_null() || focused_app_attribute.is_null() {
+                    if !focused_ui_attribute.is_null() {
+                        let _guard = CFReleaseGuard(focused_ui_attribute);
+                    }
+                    if !focused_app_attribute.is_null() {
+                        let _guard = CFReleaseGuard(focused_app_attribute);
+                    }
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                let _focused_ui_guard = CFReleaseGuard(focused_ui_attribute);
+                let _focused_app_guard = CFReleaseGuard(focused_app_attribute);
+
+                thread_active.store(true, Ordering::SeqCst);
+                let _active_guard = ActiveFlagGuard {
+                    active: Arc::clone(&thread_active),
+                };
+                let _ = ready_tx.send(true);
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let focused_pid = copy_ax_focused_pid(system_wide, focused_ui_attribute)
+                        .or_else(|| copy_ax_focused_pid(system_wide, focused_app_attribute));
+                    if focused_pid.is_none() && !is_accessibility_trusted() {
+                        break;
+                    }
+                    handle_focused_pid_sample(
+                        focused_pid,
+                        &last_active_pid,
+                        &stop_flag,
+                        |pid| lookup_focus_app_entry(pid, Some(&stop_flag)),
+                        &tx,
+                    );
+
+                    let (wake_lock, wake_signal) = &*thread_wake;
+                    let mut woken = wake_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if *woken || stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let (next, _) = wake_signal
+                        .wait_timeout(woken, AX_FOCUS_POLL_INTERVAL)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    woken = next;
+                    if *woken || stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => Some(Self {
+                active,
+                wake,
+                thread: Some(thread),
+            }),
+            _ => {
+                let mut woken = wake
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *woken = true;
+                wake.1.notify_all();
+                drop(woken);
+                let _ = thread.join();
+                None
+            }
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn stop(&mut self) {
+        {
+            let mut woken = self
+                .wake
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *woken = true;
+        }
+        self.wake.1.notify_all();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
         self.active.store(false, Ordering::SeqCst);
     }
 }
@@ -1149,6 +1444,7 @@ struct MonitorHandles {
     observer: Option<ObserverToken>,
     input_source_observer: Option<usize>,
     event_tap: Option<EventTapHandle>,
+    ax_focus: Option<AxFocusHandle>,
     worker_thread: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -1400,21 +1696,41 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn permission_status(&self) -> PermissionStatus {
-        let granted = unsafe { CGPreflightListenEventAccess() };
+        let input_monitoring_granted = unsafe { CGPreflightListenEventAccess() };
+        let accessibility_granted = is_accessibility_trusted();
+        let message = match (input_monitoring_granted, accessibility_granted) {
+            (true, true) => None,
+            (false, true) => Some(
+                "Grant Input Monitoring permission to record typed input source habits. Manual rules and auto-switching still work without it."
+                    .to_owned(),
+            ),
+            (true, false) => Some(
+                "Grant Accessibility permission to auto-switch input sources for floating launchers and panels (e.g. Tinycast, Spotlight, Raycast)."
+                    .to_owned(),
+            ),
+            (false, false) => Some(
+                "Grant Input Monitoring to record typing habits and Accessibility to auto-switch floating launchers (e.g. Tinycast, Spotlight, Raycast)."
+                    .to_owned(),
+            ),
+        };
         PermissionStatus {
             platform: "macos".to_owned(),
             supported: true,
-            input_monitoring_granted: granted,
-            message: if granted {
-                None
-            } else {
-                Some("Grant Input Monitoring permission to record typed input source habits. Manual rules and auto-switching still work without it.".to_owned())
-            },
+            input_monitoring_granted,
+            accessibility_granted,
+            message,
         }
     }
 
     fn request_input_monitoring_permission(&self) -> bool {
-        unsafe { CGRequestListenEventAccess() }
+        request_input_monitoring_permission_with(
+            || unsafe { CGRequestListenEventAccess() },
+            open_input_monitoring_settings,
+        )
+    }
+
+    fn request_accessibility_permission(&self) -> bool {
+        request_permission_with(request_accessibility_trust_prompt, open_accessibility_settings)
     }
 
     fn start_monitoring(&self, callback: EventCallback) -> Result<(), String> {
@@ -1427,6 +1743,7 @@ impl PlatformBackend for MacOsBackend {
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let last_active_pid = Arc::new(AtomicI32::new(0));
         if let Ok(mut active_stop) = self.active_stop.lock() {
             *active_stop = Some(Arc::clone(&stop_flag));
         }
@@ -1485,9 +1802,16 @@ impl PlatformBackend for MacOsBackend {
 
         let ws_tx = tx.clone();
         let ws_stop = Arc::clone(&stop_flag);
+        let ws_last_pid = Arc::clone(&last_active_pid);
         let observer = match run_on_main_timeout(MAIN_QUERY_TIMEOUT, Some(&stop_flag), move || {
             let workspace = NSWorkspace::sharedWorkspace();
+            let initial_pid = workspace
+                .frontmostApplication()
+                .map(|app| app.processIdentifier())
+                .unwrap_or(0);
+            ws_last_pid.store(initial_pid, Ordering::SeqCst);
             let center = workspace.notificationCenter();
+            let block_last_pid = Arc::clone(&ws_last_pid);
             let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
                 if ws_stop.load(Ordering::SeqCst) {
                     return;
@@ -1496,7 +1820,9 @@ impl PlatformBackend for MacOsBackend {
                 let entry = notification.userInfo().and_then(|info| {
                     let obj = info.objectForKey(unsafe { NSWorkspaceApplicationKey })?;
                     let app = obj.downcast::<NSRunningApplication>().ok()?;
-                    running_app_to_entry(&app)
+                    let app_entry = running_app_to_entry(&app)?;
+                    block_last_pid.store(app.processIdentifier(), Ordering::SeqCst);
+                    Some(app_entry)
                 });
                 if let Some(app_entry) = entry {
                     let _ = ws_tx.send(PlatformEvent::AppActivated(app_entry));
@@ -1555,10 +1881,21 @@ impl PlatformBackend for MacOsBackend {
             None
         };
 
+        let ax_focus = if is_accessibility_trusted() {
+            AxFocusHandle::spawn(
+                tx.clone(),
+                Arc::clone(&stop_flag),
+                Arc::clone(&last_active_pid),
+            )
+        } else {
+            None
+        };
+
         *guard = Some(MonitorHandles {
             observer: Some(observer),
             input_source_observer: Some(input_source_observer),
             event_tap,
+            ax_focus,
             worker_thread: Some(worker_thread),
             stop_flag,
         });
@@ -1612,6 +1949,9 @@ impl PlatformBackend for MacOsBackend {
         if let Some(mut event_tap) = handles.event_tap.take() {
             event_tap.stop();
         }
+        if let Some(mut ax_focus) = handles.ax_focus.take() {
+            ax_focus.stop();
+        }
         if let Some(handle) = handles.worker_thread.take() {
             let _ = handle.join();
         }
@@ -1642,9 +1982,59 @@ impl PlatformBackend for MacOsBackend {
             .unwrap_or(false)
     }
 
+    fn has_focus_listener(&self) -> bool {
+        self.handles
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .and_then(|handles| handles.ax_focus.as_ref())
+                    .map(AxFocusHandle::is_alive)
+            })
+            .unwrap_or(false)
+    }
+
     fn pushes_input_source_changes(&self) -> bool {
         true
     }
+}
+
+fn open_input_monitoring_settings() {
+    open_system_settings_url(INPUT_MONITORING_SETTINGS_URL);
+}
+
+fn open_accessibility_settings() {
+    open_system_settings_url(ACCESSIBILITY_SETTINGS_URL);
+}
+
+fn open_system_settings_url(url: &'static str) {
+    run_on_main_async(move || {
+        let url_str = NSString::from_str(url);
+        if let Some(url) = NSURL::URLWithString(&url_str) {
+            NSWorkspace::sharedWorkspace().openURL(&url);
+        }
+    });
+}
+
+fn request_permission_with<R, O>(request: R, open_settings: O) -> bool
+where
+    R: FnOnce() -> bool,
+    O: FnOnce(),
+{
+    let granted = request();
+    if !granted {
+        open_settings();
+    }
+    granted
+}
+
+fn request_input_monitoring_permission_with<R, O>(request: R, open_settings: O) -> bool
+where
+    R: FnOnce() -> bool,
+    O: FnOnce(),
+{
+    request_permission_with(request, open_settings)
 }
 
 impl Drop for MacOsBackend {
@@ -1658,7 +2048,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1666,13 +2056,17 @@ mod tests {
     use super::{
         CFDateCreate, CFNumberCreate, CFRelease, CFTypeRef, K_CF_NUMBER_SINT64_TYPE,
         CFURLCreateWithFileSystemPath, CFURLCreateWithFileSystemPathRelativeToBase,
-        CGPreflightListenEventAccess, EventTapHandle, InputSourceObserverContext,
-        MAIN_SWITCH_TIMEOUT, MacOsBackend, MainDispatchError, MonitorHandles, ObserverToken,
-        PlatformBackend, cache_input_source_icon_uri_in_dir,
-        cf_date_to_unix_ms, cf_number_to_u64, cf_url_to_file_path, create_cf_string,
-        dispatch_and_wait, fnv1a64, fnv1a64_pair, is_macos_char_keycode, read_md_item_usage,
-        unix_ms_from_cf_absolute_time,
+        ACCESSIBILITY_SETTINGS_URL, CGPreflightListenEventAccess, EventTapHandle,
+        INPUT_MONITORING_SETTINGS_URL, InputSourceObserverContext, MAIN_SWITCH_TIMEOUT,
+        MacOsBackend, MainDispatchError, MonitorHandles, ObserverToken, PlatformBackend,
+        cache_input_source_icon_uri_in_dir, cf_date_to_unix_ms, cf_number_to_u64,
+        cf_url_to_file_path, create_cf_string, dispatch_and_wait, fnv1a64, fnv1a64_pair,
+        handle_focused_pid_sample, is_macos_char_keycode, read_md_item_usage,
+        request_input_monitoring_permission_with, request_permission_with,
+        should_ignore_focus_app, unix_ms_from_cf_absolute_time,
     };
+    use crate::model::AppEntry;
+    use crate::platform::PlatformEvent;
 
     #[test]
     fn computes_stable_fnv1a_icon_hashes() {
@@ -2004,6 +2398,7 @@ mod tests {
             observer: Some(ObserverToken(token)),
             input_source_observer: Some(observer_context),
             event_tap: None,
+            ax_focus: None,
             worker_thread: Some(worker_thread),
             stop_flag: Arc::clone(&stop_flag),
         });
@@ -2018,5 +2413,221 @@ mod tests {
             "stop_monitoring must not block waiting on main queue, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn request_permission_opens_input_monitoring_settings_only_when_not_granted() {
+        use objc2_foundation::{NSString, NSURL};
+
+        let url_str = NSString::from_str(INPUT_MONITORING_SETTINGS_URL);
+        assert!(
+            NSURL::URLWithString(&url_str).is_some(),
+            "settings deep link must parse as valid NSURL"
+        );
+
+        let mut opened = false;
+        let denied = request_input_monitoring_permission_with(
+            || false,
+            || {
+                opened = true;
+            },
+        );
+        assert!(!denied);
+        assert!(opened);
+
+        let mut opened_when_granted = false;
+        let granted = request_input_monitoring_permission_with(
+            || true,
+            || {
+                opened_when_granted = true;
+            },
+        );
+        assert!(granted);
+        assert!(!opened_when_granted);
+    }
+
+    #[test]
+    fn should_ignore_focus_app_filters_system_agents_and_allows_launchers() {
+        use objc2_app_kit::NSApplicationActivationPolicy;
+
+        assert!(should_ignore_focus_app(
+            NSApplicationActivationPolicy::Prohibited,
+            Some("com.example.App"),
+            Some("/Applications/App.app"),
+        ));
+        assert!(should_ignore_focus_app(
+            NSApplicationActivationPolicy::Regular,
+            Some("com.tencent.inputmethod.wetype"),
+            Some("/Library/Input Methods/WeType.app"),
+        ));
+        for bundle_path in [
+            "/System/Library/Frameworks/Example.framework/XPCServices/Helper.xpc",
+            "/Applications/Example.app/Contents/PlugIns/Extension.appex",
+        ] {
+            assert!(should_ignore_focus_app(
+                NSApplicationActivationPolicy::Regular,
+                Some("com.example.Helper"),
+                Some(bundle_path),
+            ));
+        }
+        for bundle_id in [
+            "com.apple.TextInputMenuAgent",
+            "com.apple.TextInputSwitcher",
+            "com.apple.PressAndHold",
+            "com.apple.dock",
+            "com.apple.systemuiserver",
+            "com.apple.controlcenter",
+            "com.apple.notificationcenterui",
+        ] {
+            assert!(should_ignore_focus_app(
+                NSApplicationActivationPolicy::Accessory,
+                Some(bundle_id),
+                Some("/System/Library/CoreServices/SystemApp.app"),
+            ));
+        }
+
+        assert!(!should_ignore_focus_app(
+            NSApplicationActivationPolicy::Regular,
+            Some("com.apple.TextEdit"),
+            Some("/System/Applications/TextEdit.app"),
+        ));
+        assert!(!should_ignore_focus_app(
+            NSApplicationActivationPolicy::Accessory,
+            Some("com.abueammar.tinycast"),
+            Some("/Applications/Tinycast.app"),
+        ));
+        assert!(!should_ignore_focus_app(
+            NSApplicationActivationPolicy::Accessory,
+            Some("com.apple.Spotlight"),
+            Some("/System/Library/CoreServices/Spotlight.app"),
+        ));
+        assert!(!should_ignore_focus_app(
+            NSApplicationActivationPolicy::Accessory,
+            Some("com.raycast.macos"),
+            Some("/Applications/Raycast.app"),
+        ));
+    }
+
+    #[test]
+    fn handle_focused_pid_sample_emits_switches_and_preserves_last_active_pid() {
+        let make_entry = |pid: i32| AppEntry {
+            id: format!("com.example.app{pid}"),
+            name: format!("App {pid}"),
+            use_count: 0,
+            last_used_ms: 0,
+            icon_uri: None,
+            is_running: true,
+        };
+        let last_active_pid = AtomicI32::new(100);
+        let stop_flag = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+
+        handle_focused_pid_sample(
+            Some(100),
+            &last_active_pid,
+            &stop_flag,
+            |_| panic!("lookup should not run for unchanged pid"),
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+
+        let mut lookup_calls = 0;
+        handle_focused_pid_sample(
+            Some(200),
+            &last_active_pid,
+            &stop_flag,
+            |pid| {
+                lookup_calls += 1;
+                Some(make_entry(pid))
+            },
+            &tx,
+        );
+        assert_eq!(lookup_calls, 1);
+        assert_eq!(last_active_pid.load(Ordering::SeqCst), 200);
+        match rx.try_recv().expect("launcher activation") {
+            PlatformEvent::AppActivated(entry) => {
+                assert_eq!(entry.id, "com.example.app200");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        handle_focused_pid_sample(
+            Some(200),
+            &last_active_pid,
+            &stop_flag,
+            |_| {
+                lookup_calls += 1;
+                Some(make_entry(200))
+            },
+            &tx,
+        );
+        assert_eq!(lookup_calls, 1);
+        assert!(rx.try_recv().is_err());
+
+        handle_focused_pid_sample(
+            None,
+            &last_active_pid,
+            &stop_flag,
+            |_| -> Option<AppEntry> { panic!("lookup should not run without focused pid") },
+            &tx,
+        );
+        assert_eq!(last_active_pid.load(Ordering::SeqCst), 200);
+        assert!(rx.try_recv().is_err());
+
+        handle_focused_pid_sample(
+            Some(300),
+            &last_active_pid,
+            &stop_flag,
+            |_| None,
+            &tx,
+        );
+        assert_eq!(last_active_pid.load(Ordering::SeqCst), 200);
+        assert!(rx.try_recv().is_err());
+
+        handle_focused_pid_sample(
+            Some(100),
+            &last_active_pid,
+            &stop_flag,
+            |pid| Some(make_entry(pid)),
+            &tx,
+        );
+        assert_eq!(last_active_pid.load(Ordering::SeqCst), 100);
+        match rx.try_recv().expect("return to regular app") {
+            PlatformEvent::AppActivated(entry) => {
+                assert_eq!(entry.id, "com.example.app100");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_accessibility_permission_opens_settings_only_when_not_granted() {
+        use objc2_foundation::{NSString, NSURL};
+
+        let url_str = NSString::from_str(ACCESSIBILITY_SETTINGS_URL);
+        assert!(
+            NSURL::URLWithString(&url_str).is_some(),
+            "accessibility settings deep link must parse as valid NSURL"
+        );
+
+        let mut opened = false;
+        let denied = request_permission_with(
+            || false,
+            || {
+                opened = true;
+            },
+        );
+        assert!(!denied);
+        assert!(opened);
+
+        let mut opened_when_granted = false;
+        let granted = request_permission_with(
+            || true,
+            || {
+                opened_when_granted = true;
+            },
+        );
+        assert!(granted);
+        assert!(!opened_when_granted);
     }
 }

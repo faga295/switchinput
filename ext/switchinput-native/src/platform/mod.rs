@@ -31,10 +31,14 @@ pub trait PlatformBackend: Send + Sync {
     fn list_installed_apps(&self) -> Vec<AppEntry>;
     fn permission_status(&self) -> PermissionStatus;
     fn request_input_monitoring_permission(&self) -> bool;
+    fn request_accessibility_permission(&self) -> bool;
     fn start_monitoring(&self, callback: EventCallback) -> Result<(), String>;
     fn stop_monitoring(&self);
     fn is_monitoring(&self) -> bool;
     fn has_key_listener(&self) -> bool {
+        self.is_monitoring()
+    }
+    fn has_focus_listener(&self) -> bool {
         self.is_monitoring()
     }
     fn pushes_input_source_changes(&self) -> bool {

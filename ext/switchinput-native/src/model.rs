@@ -407,6 +407,8 @@ pub struct PermissionStatus {
     pub platform: String,
     pub supported: bool,
     pub input_monitoring_granted: bool,
+    #[serde(default)]
+    pub accessibility_granted: bool,
     pub message: Option<String>,
 }
 

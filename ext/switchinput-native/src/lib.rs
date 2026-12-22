@@ -179,11 +179,16 @@ impl PlatformBackend for DemoBackend {
             platform: "macos".into(),
             supported: true,
             input_monitoring_granted: true,
+            accessibility_granted: true,
             message: None,
         }
     }
 
     fn request_input_monitoring_permission(&self) -> bool {
+        true
+    }
+
+    fn request_accessibility_permission(&self) -> bool {
         true
     }
 
@@ -623,9 +628,10 @@ impl SwitchInputBridge {
         self.inner.sync_platform_inputs();
         let permission = self.inner.backend.permission_status();
         if permission.supported
-            && permission.input_monitoring_granted
             && self.inner.backend.is_monitoring()
-            && !self.inner.backend.has_key_listener()
+            && ((permission.input_monitoring_granted && !self.inner.backend.has_key_listener())
+                || (permission.accessibility_granted
+                    && !self.inner.backend.has_focus_listener()))
         {
             self.inner.backend.stop_monitoring();
             self.inner.start_monitor();
@@ -797,6 +803,19 @@ impl SwitchInputBridge {
         granted
     }
 
+    /// Requests Accessibility permission on macOS (returns whether currently granted).
+    pub fn request_accessibility_permission(&self) -> bool {
+        let granted = self.inner.backend.request_accessibility_permission();
+        if granted
+            && self.inner.backend.is_monitoring()
+            && !self.inner.backend.has_focus_listener()
+        {
+            self.inner.backend.stop_monitoring();
+            self.inner.start_monitor();
+        }
+        granted
+    }
+
     /// Saves the selected sync backend configuration and secret, then starts automatic syncing.
     pub fn save_sync_config_json(&self, payload_json: String) -> String {
         let result = match serde_json::from_str::<SaveSyncConfigRequest>(&payload_json) {
@@ -918,11 +937,16 @@ mod tests {
                 platform: "test".into(),
                 supported: true,
                 input_monitoring_granted: true,
+                accessibility_granted: true,
                 message: None,
             }
         }
 
         fn request_input_monitoring_permission(&self) -> bool {
+            true
+        }
+
+        fn request_accessibility_permission(&self) -> bool {
             true
         }
 
@@ -944,6 +968,8 @@ mod tests {
         frontmost: Mutex<Option<AppEntry>>,
         monitoring: AtomicBool,
         key_listener_active: AtomicBool,
+        focus_listener_active: AtomicBool,
+        accessibility_granted: AtomicBool,
         start_calls: AtomicU32,
         stop_calls: AtomicU32,
         fail_select_target: Mutex<Option<String>>,
@@ -958,6 +984,8 @@ mod tests {
                 frontmost: Mutex::new(frontmost),
                 monitoring: AtomicBool::new(false),
                 key_listener_active: AtomicBool::new(true),
+                focus_listener_active: AtomicBool::new(true),
+                accessibility_granted: AtomicBool::new(true),
                 start_calls: AtomicU32::new(0),
                 stop_calls: AtomicU32::new(0),
                 fail_select_target: Mutex::new(None),
@@ -1033,11 +1061,17 @@ mod tests {
                 platform: "test".into(),
                 supported: true,
                 input_monitoring_granted: true,
+                accessibility_granted: self.accessibility_granted.load(Ordering::SeqCst),
                 message: None,
             }
         }
 
         fn request_input_monitoring_permission(&self) -> bool {
+            true
+        }
+
+        fn request_accessibility_permission(&self) -> bool {
+            self.accessibility_granted.store(true, Ordering::SeqCst);
             true
         }
 
@@ -1059,6 +1093,10 @@ mod tests {
 
         fn has_key_listener(&self) -> bool {
             self.is_monitoring() && self.key_listener_active.load(Ordering::SeqCst)
+        }
+
+        fn has_focus_listener(&self) -> bool {
+            self.is_monitoring() && self.focus_listener_active.load(Ordering::SeqCst)
         }
 
         fn pushes_input_source_changes(&self) -> bool {
@@ -1465,6 +1503,92 @@ mod tests {
 
         backend.key_listener_active.store(false, Ordering::SeqCst);
         let _ = bridge.refresh();
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn refresh_restarts_monitor_when_accessibility_listener_is_missing() {
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            None,
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend: backend.clone(),
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        let bridge = SwitchInputBridge { inner };
+        bridge.start();
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 0);
+
+        let _ = bridge.refresh();
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 0);
+
+        backend.focus_listener_active.store(false, Ordering::SeqCst);
+        let _ = bridge.refresh();
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn request_accessibility_permission_restarts_monitor_when_newly_granted() {
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            None,
+        ));
+        backend
+            .accessibility_granted
+            .store(false, Ordering::SeqCst);
+        backend
+            .focus_listener_active
+            .store(false, Ordering::SeqCst);
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend: backend.clone(),
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        let bridge = SwitchInputBridge { inner };
+        bridge.start();
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 0);
+
+        let _ = bridge.refresh();
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 0);
+
+        assert!(bridge.request_accessibility_permission());
+        assert!(backend.accessibility_granted.load(Ordering::SeqCst));
         assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
     }

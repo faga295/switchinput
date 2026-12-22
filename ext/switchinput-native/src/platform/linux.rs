@@ -39,6 +39,7 @@ impl PlatformBackend for LinuxStubBackend {
             platform: "linux".to_owned(),
             supported: false,
             input_monitoring_granted: false,
+            accessibility_granted: false,
             message: Some(
                 "Linux support (Wayland/X11 with IBus/Fcitx5) is not available yet.".to_owned(),
             ),
@@ -46,6 +47,10 @@ impl PlatformBackend for LinuxStubBackend {
     }
 
     fn request_input_monitoring_permission(&self) -> bool {
+        false
+    }
+
+    fn request_accessibility_permission(&self) -> bool {
         false
     }
 

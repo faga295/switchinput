@@ -1219,11 +1219,16 @@ impl PlatformBackend for WindowsBackend {
             platform: "windows".to_owned(),
             supported: true,
             input_monitoring_granted: true,
+            accessibility_granted: true,
             message: None,
         }
     }
 
     fn request_input_monitoring_permission(&self) -> bool {
+        true
+    }
+
+    fn request_accessibility_permission(&self) -> bool {
         true
     }
 

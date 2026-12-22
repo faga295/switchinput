@@ -22,6 +22,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     platform: "unknown",
     supported: false,
     input_monitoring_granted: false,
+    accessibility_granted: false,
     message: null,
   },
   listener_running: false,
@@ -134,6 +135,9 @@ export function createSwitchInputController(bridge: SwitchInputBridge): SwitchIn
     },
     requestPermission() {
       return bridge.requestPermission();
+    },
+    requestAccessibilityPermission() {
+      return bridge.requestAccessibilityPermission();
     },
     saveSyncConfig(req: SaveSyncConfigRequest) {
       return parseJson<SaveSyncConfigResult>(
