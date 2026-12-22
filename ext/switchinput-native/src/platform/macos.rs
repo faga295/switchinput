@@ -236,7 +236,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn pthread_main_np() -> c_int;
-    fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_async_f(
         queue: *const c_void,
         context: *mut c_void,
@@ -246,37 +245,6 @@ unsafe extern "C" {
 
 fn is_main_thread() -> bool {
     unsafe { pthread_main_np() != 0 }
-}
-
-fn run_on_main_sync<R: Send, F: FnOnce() -> R + Send>(func: F) -> R {
-    if is_main_thread() {
-        return func();
-    }
-
-    struct Context<F, R> {
-        func: Option<F>,
-        result: Option<R>,
-    }
-
-    extern "C" fn trampoline<F: FnOnce() -> R, R>(raw: *mut c_void) {
-        let ctx = unsafe { &mut *(raw as *mut Context<F, R>) };
-        if let Some(func) = ctx.func.take() {
-            ctx.result = Some(func());
-        }
-    }
-
-    let mut ctx = Context {
-        func: Some(func),
-        result: None,
-    };
-    unsafe {
-        dispatch_sync_f(
-            &_dispatch_main_q as *const c_void,
-            (&mut ctx as *mut Context<F, R>).cast::<c_void>(),
-            trampoline::<F, R>,
-        );
-    }
-    ctx.result.expect("main queue closure did not execute")
 }
 
 fn run_on_main_async<F: FnOnce() + Send + 'static>(func: F) {
@@ -457,9 +425,13 @@ fn write_cached_png(cache_dir: &Path, icon_path: &Path, hash: u64, png_bytes: &[
     true
 }
 
-fn extract_app_icon_png(bundle_path: &str) -> Option<Vec<u8>> {
-    run_on_main_sync(|| {
-        let ns_path = NSString::from_str(bundle_path);
+fn extract_app_icon_png(
+    bundle_path: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Option<Vec<u8>>, MainDispatchError> {
+    let bundle_path = bundle_path.to_owned();
+    run_on_main_timeout(MAIN_QUERY_TIMEOUT, cancel, move || {
+        let ns_path = NSString::from_str(&bundle_path);
         let image = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
         let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 64.0));
         image.setSize(rect.size);
@@ -474,8 +446,18 @@ fn extract_app_icon_png(bundle_path: &str) -> Option<Vec<u8>> {
 }
 
 fn cache_app_icon_uri(app_id: &str, bundle_path: &str) -> Option<String> {
+    cache_app_icon_uri_with_cancel(app_id, bundle_path, None)
+        .ok()
+        .flatten()
+}
+
+fn cache_app_icon_uri_with_cancel(
+    app_id: &str,
+    bundle_path: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Option<String>, MainDispatchError> {
     if app_id.trim().is_empty() || bundle_path.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let cache_dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -488,17 +470,19 @@ fn cache_app_icon_uri(app_id: &str, bundle_path: &str) -> Option<String> {
         .map(|metadata| metadata.len() > 0)
         .unwrap_or(false)
     {
-        return Some(format!("file://{}", icon_path.display()));
+        return Ok(Some(format!("file://{}", icon_path.display())));
     }
 
-    let png_bytes = extract_app_icon_png(bundle_path)?;
+    let Some(png_bytes) = extract_app_icon_png(bundle_path, cancel)? else {
+        return Ok(None);
+    };
     if png_bytes.is_empty() {
-        return None;
+        return Ok(None);
     }
     if !write_cached_png(&cache_dir, &icon_path, hash, &png_bytes) {
-        return None;
+        return Ok(None);
     }
-    Some(format!("file://{}", icon_path.display()))
+    Ok(Some(format!("file://{}", icon_path.display())))
 }
 
 fn cache_input_source_icon_uri(input_id: &str, icon_file_path: &str) -> Option<String> {
@@ -931,6 +915,7 @@ extern "C" fn event_tap_callback(
 
 struct InputSourceObserverContext {
     tx: mpsc::Sender<PlatformEvent>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 unsafe extern "C" fn input_source_changed_callback(
@@ -944,6 +929,9 @@ unsafe extern "C" fn input_source_changed_callback(
         return;
     }
     let context = unsafe { &*(observer as *const InputSourceObserverContext) };
+    if context.stop_flag.load(Ordering::SeqCst) {
+        return;
+    }
     let input_id = current_input_source_id_on_main();
     let _ = context
         .tx
@@ -1190,7 +1178,13 @@ impl MacOsBackend {
 
 impl PlatformBackend for MacOsBackend {
     fn list_input_sources(&self) -> Vec<InputSource> {
-        run_on_main_sync(list_input_sources_on_main)
+        let stop_flag = self.active_stop_flag();
+        run_on_main_timeout(
+            MAIN_QUERY_TIMEOUT,
+            stop_flag.as_ref(),
+            list_input_sources_on_main,
+        )
+        .unwrap_or_default()
     }
 
     fn current_input_source_id(&self) -> Option<String> {
@@ -1223,12 +1217,15 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn frontmost_app(&self) -> Option<AppEntry> {
-        run_on_main_sync(|| {
+        let stop_flag = self.active_stop_flag();
+        run_on_main_timeout(MAIN_QUERY_TIMEOUT, stop_flag.as_ref(), || {
             let workspace = NSWorkspace::sharedWorkspace();
             workspace
                 .frontmostApplication()
                 .and_then(|app| running_app_to_entry(&app))
         })
+        .ok()
+        .flatten()
     }
 
     fn self_app_id(&self) -> Option<String> {
@@ -1238,44 +1235,66 @@ impl PlatformBackend for MacOsBackend {
 
     fn list_installed_apps(&self) -> Vec<AppEntry> {
         let mut apps: BTreeMap<String, AppEntry> = BTreeMap::new();
+        let stop_flag = self.active_stop_flag();
+        let mut main_unavailable = false;
 
-        let running_raw: Vec<(String, String, Option<String>)> = run_on_main_sync(|| {
-            let workspace = NSWorkspace::sharedWorkspace();
-            let list = workspace.runningApplications();
-            let mut entries = Vec::new();
-            for idx in 0..list.count() {
-                let app = list.objectAtIndex(idx);
-                if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
-                    let id = app
-                        .bundleIdentifier()
-                        .map(|value| value.to_string())
-                        .or_else(|| {
-                            app.executableURL()
-                                .and_then(|url| url.path())
-                                .map(|path| path.to_string())
-                        });
-                    let Some(id) = id.filter(|value| !value.trim().is_empty()) else {
-                        continue;
-                    };
-                    let name = app
-                        .localizedName()
-                        .map(|value| value.to_string())
-                        .filter(|value| !value.trim().is_empty())
-                        .unwrap_or_else(|| id.clone());
-                    let bundle_path = app
-                        .bundleURL()
-                        .and_then(|url| url.path())
-                        .map(|path| path.to_string());
-                    entries.push((id, name, bundle_path));
+        let running_raw: Vec<(String, String, Option<String>)> = match run_on_main_timeout(
+            MAIN_QUERY_TIMEOUT,
+            stop_flag.as_ref(),
+            || {
+                let workspace = NSWorkspace::sharedWorkspace();
+                let list = workspace.runningApplications();
+                let mut entries = Vec::new();
+                for idx in 0..list.count() {
+                    let app = list.objectAtIndex(idx);
+                    if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
+                        let id = app
+                            .bundleIdentifier()
+                            .map(|value| value.to_string())
+                            .or_else(|| {
+                                app.executableURL()
+                                    .and_then(|url| url.path())
+                                    .map(|path| path.to_string())
+                            });
+                        let Some(id) = id.filter(|value| !value.trim().is_empty()) else {
+                            continue;
+                        };
+                        let name = app
+                            .localizedName()
+                            .map(|value| value.to_string())
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| id.clone());
+                        let bundle_path = app
+                            .bundleURL()
+                            .and_then(|url| url.path())
+                            .map(|path| path.to_string());
+                        entries.push((id, name, bundle_path));
+                    }
                 }
+                entries
+            },
+        ) {
+            Ok(entries) => entries,
+            Err(_) => {
+                main_unavailable = true;
+                Vec::new()
             }
-            entries
-        });
+        };
         for (id, name, bundle_path) in running_raw {
             let (use_count, last_used_ms, icon_uri) = match bundle_path.as_deref() {
                 Some(path) => {
                     let (use_count, last_used_ms) = read_md_item_usage(path);
-                    let icon_uri = cache_app_icon_uri(&id, path);
+                    let icon_uri = if main_unavailable {
+                        None
+                    } else {
+                        match cache_app_icon_uri_with_cancel(&id, path, stop_flag.as_ref()) {
+                            Ok(uri) => uri,
+                            Err(_) => {
+                                main_unavailable = true;
+                                None
+                            }
+                        }
+                    };
                     (use_count, last_used_ms, icon_uri)
                 }
                 None => (0, 0, None),
@@ -1341,7 +1360,17 @@ impl PlatformBackend for MacOsBackend {
                     .unwrap_or(fallback_name);
 
                 let (use_count, last_used_ms) = read_md_item_usage(path_str);
-                let icon_uri = cache_app_icon_uri(&bundle_id, path_str);
+                let icon_uri = if main_unavailable {
+                    None
+                } else {
+                    match cache_app_icon_uri_with_cancel(&bundle_id, path_str, stop_flag.as_ref()) {
+                        Ok(uri) => uri,
+                        Err(_) => {
+                            main_unavailable = true;
+                            None
+                        }
+                    }
+                };
                 merge_app(
                     &mut apps,
                     AppEntry {
@@ -1410,8 +1439,16 @@ impl PlatformBackend for MacOsBackend {
             .spawn(move || {
                 while !worker_stop.load(Ordering::SeqCst) {
                     match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                        Ok(event) => worker_cb(event),
+                        Ok(event) => {
+                            if worker_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            worker_cb(event);
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if worker_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
                             worker_cb(PlatformEvent::IdleTick);
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1420,12 +1457,41 @@ impl PlatformBackend for MacOsBackend {
             })
             .map_err(|err| format!("Failed to start event worker thread: {err}"))?;
 
-        // Register instant NSWorkspace activation observer
+        let cleanup_partial = |observer: Option<ObserverToken>,
+                               tx: mpsc::Sender<PlatformEvent>,
+                               worker_thread: JoinHandle<()>,
+                               stop_flag: &Arc<AtomicBool>| {
+            stop_flag.store(true, Ordering::SeqCst);
+            if let Some(observer) = observer {
+                run_on_main_async(move || {
+                    let token = observer;
+                    let workspace = NSWorkspace::sharedWorkspace();
+                    let center = workspace.notificationCenter();
+                    let raw: &AnyObject = token.0.as_ref();
+                    unsafe { center.removeObserver(raw) };
+                });
+            }
+            drop(tx);
+            let _ = worker_thread.join();
+            if let Ok(mut active_stop) = self.active_stop.lock() {
+                if active_stop
+                    .as_ref()
+                    .is_some_and(|flag| Arc::ptr_eq(flag, stop_flag))
+                {
+                    *active_stop = None;
+                }
+            }
+        };
+
         let ws_tx = tx.clone();
-        let observer = run_on_main_sync(move || {
+        let ws_stop = Arc::clone(&stop_flag);
+        let observer = match run_on_main_timeout(MAIN_QUERY_TIMEOUT, Some(&stop_flag), move || {
             let workspace = NSWorkspace::sharedWorkspace();
             let center = workspace.notificationCenter();
             let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+                if ws_stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let notification = unsafe { notification.as_ref() };
                 let entry = notification.userInfo().and_then(|info| {
                     let obj = info.objectForKey(unsafe { NSWorkspaceApplicationKey })?;
@@ -1445,22 +1511,42 @@ impl PlatformBackend for MacOsBackend {
                 )
             };
             ObserverToken(token)
-        });
+        }) {
+            Ok(observer) => observer,
+            Err(_) => {
+                cleanup_partial(None, tx, worker_thread, &stop_flag);
+                return Err("Timed out registering macOS workspace observer on main thread".to_owned());
+            }
+        };
 
-        let input_source_observer_context =
-            Box::into_raw(Box::new(InputSourceObserverContext { tx: tx.clone() })) as usize;
-        let input_source_observer = run_on_main_sync(move || unsafe {
-            let center = CFNotificationCenterGetDistributedCenter();
-            CFNotificationCenterAddObserver(
-                center,
-                input_source_observer_context as *const c_void,
-                input_source_changed_callback,
-                kTISNotifySelectedKeyboardInputSourceChanged,
-                ptr::null(),
-                K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_COALESCE,
-            );
-            input_source_observer_context
-        });
+        let is_tx = tx.clone();
+        let is_stop = Arc::clone(&stop_flag);
+        let input_source_observer =
+            match run_on_main_timeout(MAIN_QUERY_TIMEOUT, Some(&stop_flag), move || unsafe {
+                let raw = Box::into_raw(Box::new(InputSourceObserverContext {
+                    tx: is_tx,
+                    stop_flag: is_stop,
+                })) as usize;
+                let center = CFNotificationCenterGetDistributedCenter();
+                CFNotificationCenterAddObserver(
+                    center,
+                    raw as *const c_void,
+                    input_source_changed_callback,
+                    kTISNotifySelectedKeyboardInputSourceChanged,
+                    ptr::null(),
+                    K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_COALESCE,
+                );
+                raw
+            }) {
+                Ok(observer_context) => observer_context,
+                Err(_) => {
+                    cleanup_partial(Some(observer), tx, worker_thread, &stop_flag);
+                    return Err(
+                        "Timed out registering macOS input source observer on main thread"
+                            .to_owned(),
+                    );
+                }
+            };
 
         // Start CGEventTap thread if input monitoring permission is granted
         let event_tap = if unsafe { CGPreflightListenEventAccess() } {
@@ -1482,6 +1568,9 @@ impl PlatformBackend for MacOsBackend {
 
     fn stop_monitoring(&self) {
         self.monitoring.store(false, Ordering::SeqCst);
+        if let Some(flag) = self.active_stop_flag() {
+            flag.store(true, Ordering::SeqCst);
+        }
         let handles = self.handles.lock().ok().and_then(|mut guard| {
             if let Some(handles) = guard.as_ref() {
                 handles.stop_flag.store(true, Ordering::SeqCst);
@@ -1495,7 +1584,7 @@ impl PlatformBackend for MacOsBackend {
         handles.stop_flag.store(true, Ordering::SeqCst);
 
         if let Some(observer) = handles.observer.take() {
-            run_on_main_sync(move || {
+            run_on_main_async(move || {
                 let token = observer;
                 let workspace = NSWorkspace::sharedWorkspace();
                 let center = workspace.notificationCenter();
@@ -1505,7 +1594,7 @@ impl PlatformBackend for MacOsBackend {
         }
 
         if let Some(observer_context) = handles.input_source_observer.take() {
-            run_on_main_sync(move || unsafe {
+            run_on_main_async(move || unsafe {
                 let observer_ptr = observer_context as *const c_void;
                 let center = CFNotificationCenterGetDistributedCenter();
                 CFNotificationCenterRemoveObserver(
@@ -1577,8 +1666,9 @@ mod tests {
     use super::{
         CFDateCreate, CFNumberCreate, CFRelease, CFTypeRef, K_CF_NUMBER_SINT64_TYPE,
         CFURLCreateWithFileSystemPath, CFURLCreateWithFileSystemPathRelativeToBase,
-        CGPreflightListenEventAccess, EventTapHandle, MAIN_SWITCH_TIMEOUT, MacOsBackend,
-        MainDispatchError, PlatformBackend, cache_input_source_icon_uri_in_dir,
+        CGPreflightListenEventAccess, EventTapHandle, InputSourceObserverContext,
+        MAIN_SWITCH_TIMEOUT, MacOsBackend, MainDispatchError, MonitorHandles, ObserverToken,
+        PlatformBackend, cache_input_source_icon_uri_in_dir,
         cf_date_to_unix_ms, cf_number_to_u64, cf_url_to_file_path, create_cf_string,
         dispatch_and_wait, fnv1a64, fnv1a64_pair, is_macos_char_keycode, read_md_item_usage,
         unix_ms_from_cf_absolute_time,
@@ -1872,6 +1962,60 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(4),
             "select_input_source should finish promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn stop_monitoring_from_background_thread_does_not_deadlock_when_main_queue_is_blocked() {
+        use block2::RcBlock;
+        use objc2_app_kit::{NSWorkspace, NSWorkspaceDidActivateApplicationNotification};
+        use objc2_foundation::NSNotification;
+        use std::ptr::NonNull;
+
+        let backend = MacOsBackend::new();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_thread = thread::spawn(move || {
+            while !worker_stop.load(Ordering::SeqCst) {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+            }
+        });
+
+        let workspace = NSWorkspace::sharedWorkspace();
+        let center = workspace.notificationCenter();
+        let block = RcBlock::new(|_notification: NonNull<NSNotification>| {});
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        let observer_context = Box::into_raw(Box::new(InputSourceObserverContext {
+            tx,
+            stop_flag: Arc::clone(&stop_flag),
+        })) as usize;
+
+        *backend.active_stop.lock().expect("active_stop lock") = Some(Arc::clone(&stop_flag));
+        *backend.handles.lock().expect("handles lock") = Some(MonitorHandles {
+            observer: Some(ObserverToken(token)),
+            input_source_observer: Some(observer_context),
+            event_tap: None,
+            worker_thread: Some(worker_thread),
+            stop_flag: Arc::clone(&stop_flag),
+        });
+        backend.monitoring.store(true, Ordering::SeqCst);
+
+        let started = Instant::now();
+        backend.stop_monitoring();
+        assert!(!backend.is_monitoring());
+        assert!(stop_flag.load(Ordering::SeqCst));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop_monitoring must not block waiting on main queue, took {:?}",
             started.elapsed()
         );
     }
