@@ -26,7 +26,7 @@ use s3::S3Backend;
 use webdav::WebDavBackend;
 
 const PUSH_DEBOUNCE: Duration = Duration::from_secs(2);
-const SILENT_PULL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const SILENT_PULL_INTERVAL: Duration = Duration::from_secs(3 * 60);
 const MAX_SYNC_ATTEMPTS: usize = 3;
 
 enum SyncCommand {

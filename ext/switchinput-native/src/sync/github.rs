@@ -10,6 +10,9 @@ use crate::sync::backend::{
     remote_relative_path, status_error,
 };
 
+const GITHUB_COMMIT_AUTHOR_NAME: &str = "github-actions[bot]";
+const GITHUB_COMMIT_AUTHOR_EMAIL: &str = "41898282+github-actions[bot]@users.noreply.github.com";
+
 pub struct GitHubBackend {
     api_base: String,
     owner: String,
@@ -165,6 +168,10 @@ mod tests {
                     payload["sha"],
                     "0123456789abcdef0123456789abcdef01234567"
                 );
+                assert_eq!(payload["author"]["name"], GITHUB_COMMIT_AUTHOR_NAME);
+                assert_eq!(payload["author"]["email"], GITHUB_COMMIT_AUTHOR_EMAIL);
+                assert_eq!(payload["committer"]["name"], GITHUB_COMMIT_AUTHOR_NAME);
+                assert_eq!(payload["committer"]["email"], GITHUB_COMMIT_AUTHOR_EMAIL);
                 assert_eq!(
                     payload["content"].as_str().unwrap(),
                     STANDARD.encode(b"{\"schema_version\":1}")
@@ -230,6 +237,10 @@ mod tests {
                 let payload: Value = serde_json::from_slice(&request.body).unwrap();
                 assert_eq!(payload["branch"], "trunk");
                 assert!(payload.get("sha").is_none());
+                assert_eq!(payload["author"]["name"], GITHUB_COMMIT_AUTHOR_NAME);
+                assert_eq!(payload["author"]["email"], GITHUB_COMMIT_AUTHOR_EMAIL);
+                assert_eq!(payload["committer"]["name"], GITHUB_COMMIT_AUTHOR_NAME);
+                assert_eq!(payload["committer"]["email"], GITHUB_COMMIT_AUTHOR_EMAIL);
                 (201, vec![], b"{}".to_vec())
             }
         });
@@ -457,6 +468,14 @@ impl SyncBackend for GitHubBackend {
             "message": "Update SwitchInput rules",
             "content": STANDARD.encode(body),
             "branch": branch,
+            "author": {
+                "name": GITHUB_COMMIT_AUTHOR_NAME,
+                "email": GITHUB_COMMIT_AUTHOR_EMAIL,
+            },
+            "committer": {
+                "name": GITHUB_COMMIT_AUTHOR_NAME,
+                "email": GITHUB_COMMIT_AUTHOR_EMAIL,
+            },
         });
         if let Some(sha) = sha
             && let Some(object) = payload.as_object_mut()
