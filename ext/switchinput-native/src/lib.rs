@@ -14,8 +14,8 @@ use nsh_core::prelude::*;
 
 use crate::engine::SwitchEngine;
 use crate::model::{
-    ActionResult, AppEntry, InputCharStats, InputSource, PermissionStatus, PersistedConfig,
-    SaveSyncConfigRequest,
+    ActionResult, AppEntry, AppSnapshot, InputCharStats, InputSource, PermissionStatus,
+    PersistedConfig, SaveSyncConfigRequest, SaveSyncConfigResult,
 };
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent, create_platform_backend};
 use crate::storage::ConfigStorage;
@@ -346,6 +346,23 @@ impl BridgeInner {
         persist_config_parts(&self.engine, &self.storage, &self.stats_dirty);
     }
 
+    fn snapshot(&self) -> Option<AppSnapshot> {
+        let permission = self.backend.permission_status();
+        let running = self.backend.is_monitoring();
+        let (sync_state, last_synced_ms, last_error, secrets_present) =
+            self.sync.runtime_status();
+        self.engine.lock().ok().map(|engine| {
+            engine.snapshot(
+                permission,
+                running,
+                sync_state,
+                last_synced_ms,
+                last_error,
+                secrets_present,
+            )
+        })
+    }
+
     fn notify_rules_changed(&self) {
         self.sync.schedule_push();
     }
@@ -477,7 +494,7 @@ impl BridgeInner {
         }
     }
 
-    fn save_sync_config(&self, request: SaveSyncConfigRequest) {
+    fn save_sync_config(&self, request: SaveSyncConfigRequest) -> Result<(), String> {
         let new_secret = request
             .secret
             .as_deref()
@@ -503,29 +520,20 @@ impl BridgeInner {
             candidate.azure = azure;
         }
         candidate.active_backend = Some(request.backend);
+        candidate.last_active_backend = Some(request.backend);
 
-        match self
-            .sync
-            .validate_settings_with_secret(&candidate, new_secret)
-        {
-            Ok(()) => {
-                if let Some(secret) = new_secret
-                    && let Err(err) = self.sync.set_secret(request.backend, secret)
-                {
-                    self.sync.set_error(Some(err));
-                    return;
-                }
-                if let Ok(mut engine) = self.engine.lock() {
-                    engine.update_sync_settings(candidate);
-                    self.sync.invalidate_inflight();
-                }
-                self.persist_config();
-                self.sync.reconfigure();
-            }
-            Err(message) => {
-                self.sync.set_error(Some(message));
-            }
+        self.sync
+            .validate_settings_with_secret(&candidate, new_secret)?;
+        if let Some(secret) = new_secret {
+            self.sync.set_secret(request.backend, secret)?;
         }
+        if let Ok(mut engine) = self.engine.lock() {
+            engine.update_sync_settings(candidate);
+            self.sync.invalidate_inflight();
+        }
+        self.persist_config();
+        self.sync.reconfigure();
+        Ok(())
     }
 }
 
@@ -638,26 +646,7 @@ impl SwitchInputBridge {
 
     /// Full JSON snapshot of SwitchInput state for TSX.
     pub fn snapshot_json(&self) -> String {
-        let permission = self.inner.backend.permission_status();
-        let running = self.inner.backend.is_monitoring();
-        let (sync_state, last_synced_ms, last_error, secrets_present) =
-            self.inner.sync.runtime_status();
-        let snapshot = self
-            .inner
-            .engine
-            .lock()
-            .map(|engine| {
-                engine.snapshot(
-                    permission,
-                    running,
-                    sync_state,
-                    last_synced_ms,
-                    last_error,
-                    secrets_present,
-                )
-            })
-            .ok();
-        serde_json::to_string(&snapshot).unwrap_or_else(|_| "null".to_owned())
+        serde_json::to_string(&self.inner.snapshot()).unwrap_or_else(|_| "null".to_owned())
     }
 
     /// JSON list of installed or running apps available to add manually.
@@ -810,20 +799,29 @@ impl SwitchInputBridge {
 
     /// Saves the selected sync backend configuration and secret, then starts automatic syncing.
     pub fn save_sync_config_json(&self, payload_json: String) -> String {
-        match serde_json::from_str::<SaveSyncConfigRequest>(&payload_json) {
+        let result = match serde_json::from_str::<SaveSyncConfigRequest>(&payload_json) {
             Ok(request) => self.inner.save_sync_config(request),
-            Err(err) => self
-                .inner
-                .sync
-                .set_error(Some(format!("Invalid sync config request: {err}"))),
-        }
-        self.snapshot_json()
+            Err(err) => Err(format!("Invalid sync config request: {err}")),
+        };
+        let (ok, error) = match result {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+        let response = self.inner.snapshot().map(|snapshot| SaveSyncConfigResult {
+            ok,
+            error,
+            snapshot,
+        });
+        serde_json::to_string(&response).unwrap_or_else(|_| "null".to_owned())
     }
 
     /// Disables automatic cross-device syncing while preserving saved backend fields.
     pub fn disable_sync_json(&self) -> String {
         if let Ok(mut engine) = self.inner.engine.lock() {
             let mut settings = engine.sync_settings();
+            if let Some(previous) = settings.active_backend {
+                settings.last_active_backend = Some(previous);
+            }
             settings.active_backend = None;
             engine.update_sync_settings(settings);
             self.inner.sync.invalidate_inflight();
@@ -866,6 +864,24 @@ mod tests {
             icon_uri: None,
             is_running: false,
         }
+    }
+
+    fn save_sync_payload(
+        bridge: &SwitchInputBridge,
+        payload: serde_json::Value,
+    ) -> SaveSyncConfigResult {
+        serde_json::from_str(&bridge.save_sync_config_json(payload.to_string()))
+            .expect("valid save sync config result")
+    }
+
+    fn save_sync_request(
+        bridge: &SwitchInputBridge,
+        request: &SaveSyncConfigRequest,
+    ) -> SaveSyncConfigResult {
+        save_sync_payload(
+            bridge,
+            serde_json::to_value(request).expect("serialize save sync config request"),
+        )
     }
 
     struct RefreshBackend {
@@ -1470,54 +1486,53 @@ mod tests {
             "github": { "repo": "not-a-repo", "branch": "main", "folder": "" },
             "secret": "github-token"
         });
-        let failed: AppSnapshot = serde_json::from_str(
-            &bridge.save_sync_config_json(invalid_github.to_string()),
-        )
-        .expect("valid failed snapshot");
-        assert_eq!(failed.sync.state, SyncRuntimeState::Error);
-        assert_eq!(failed.sync.active_backend, None);
+        let failed = save_sync_payload(&bridge, invalid_github);
+        assert!(!failed.ok);
         assert!(
             failed
-                .sync
-                .last_error
+                .error
                 .as_deref()
                 .unwrap_or_default()
                 .contains("owner/repo")
         );
-        assert!(!failed.sync.secrets_present.github);
-        assert!(failed.sync.settings.github.repo.is_empty());
+        assert_eq!(failed.snapshot.sync.state, SyncRuntimeState::Idle);
+        assert_eq!(failed.snapshot.sync.last_error, None);
+        assert_eq!(failed.snapshot.sync.active_backend, None);
+        assert!(!failed.snapshot.sync.secrets_present.github);
+        assert!(failed.snapshot.sync.settings.github.repo.is_empty());
 
         let github = serde_json::json!({
             "backend": "github",
             "github": { "repo": "owner/repo", "branch": "main", "folder": "team" },
             "secret": "github-token"
         });
-        let synced: AppSnapshot =
-            serde_json::from_str(&bridge.save_sync_config_json(github.to_string()))
-                .expect("valid synced snapshot");
-        assert_eq!(synced.sync.state, SyncRuntimeState::Synced);
-        assert_eq!(synced.sync.active_backend, Some(SyncBackendKind::Github));
-        assert_eq!(synced.sync.last_error, None);
-        assert!(synced.sync.last_synced_ms.is_some());
+        let synced = save_sync_payload(&bridge, github);
+        assert!(synced.ok);
+        assert_eq!(synced.error, None);
+        assert_eq!(synced.snapshot.sync.state, SyncRuntimeState::Synced);
         assert_eq!(
-            synced.sync.target_summary.as_deref(),
+            synced.snapshot.sync.active_backend,
+            Some(SyncBackendKind::Github)
+        );
+        assert_eq!(synced.snapshot.sync.last_error, None);
+        assert!(synced.snapshot.sync.last_synced_ms.is_some());
+        assert_eq!(
+            synced.snapshot.sync.target_summary.as_deref(),
             Some("github://owner/repo · main")
         );
-        assert!(synced.sync.secrets_present.github);
+        assert!(synced.snapshot.sync.secrets_present.github);
 
         let update_without_secret = serde_json::json!({
             "backend": "github",
             "github": { "repo": "owner/repo2", "branch": "dev", "folder": "team" },
             "secret": null
         });
-        let updated: AppSnapshot = serde_json::from_str(
-            &bridge.save_sync_config_json(update_without_secret.to_string()),
-        )
-        .expect("valid updated snapshot");
-        assert_eq!(updated.sync.state, SyncRuntimeState::Synced);
-        assert_eq!(updated.sync.settings.github.repo, "owner/repo2");
-        assert_eq!(updated.sync.settings.github.branch, "dev");
-        assert!(updated.sync.secrets_present.github);
+        let updated = save_sync_payload(&bridge, update_without_secret);
+        assert!(updated.ok);
+        assert_eq!(updated.snapshot.sync.state, SyncRuntimeState::Synced);
+        assert_eq!(updated.snapshot.sync.settings.github.repo, "owner/repo2");
+        assert_eq!(updated.snapshot.sync.settings.github.branch, "dev");
+        assert!(updated.snapshot.sync.secrets_present.github);
 
         let invalid_s3 = serde_json::json!({
             "backend": "s3",
@@ -1530,20 +1545,22 @@ mod tests {
             },
             "secret": ""
         });
-        let rejected: AppSnapshot =
-            serde_json::from_str(&bridge.save_sync_config_json(invalid_s3.to_string()))
-                .expect("valid rejected snapshot");
-        assert_eq!(rejected.sync.state, SyncRuntimeState::Error);
+        let rejected = save_sync_payload(&bridge, invalid_s3);
+        assert!(!rejected.ok);
         assert_eq!(
-            rejected.sync.active_backend,
+            rejected.snapshot.sync.state,
+            SyncRuntimeState::Synced
+        );
+        assert_eq!(rejected.snapshot.sync.last_error, None);
+        assert_eq!(
+            rejected.snapshot.sync.active_backend,
             Some(SyncBackendKind::Github)
         );
-        assert!(rejected.sync.settings.s3.bucket.is_empty());
-        assert!(!rejected.sync.secrets_present.s3);
+        assert!(rejected.snapshot.sync.settings.s3.bucket.is_empty());
+        assert!(!rejected.snapshot.sync.secrets_present.s3);
         assert!(
             rejected
-                .sync
-                .last_error
+                .error
                 .as_deref()
                 .unwrap_or_default()
                 .contains("secret")
@@ -1560,17 +1577,19 @@ mod tests {
             },
             "secret": "s3-secret"
         });
-        let switched: AppSnapshot =
-            serde_json::from_str(&bridge.save_sync_config_json(s3.to_string()))
-                .expect("valid switched snapshot");
-        assert_eq!(switched.sync.state, SyncRuntimeState::Synced);
-        assert_eq!(switched.sync.active_backend, Some(SyncBackendKind::S3));
-        assert!(switched.sync.secrets_present.s3);
+        let switched = save_sync_payload(&bridge, s3);
+        assert!(switched.ok);
+        assert_eq!(switched.snapshot.sync.state, SyncRuntimeState::Synced);
         assert_eq!(
-            switched.sync.target_summary.as_deref(),
+            switched.snapshot.sync.active_backend,
+            Some(SyncBackendKind::S3)
+        );
+        assert!(switched.snapshot.sync.secrets_present.s3);
+        assert_eq!(
+            switched.snapshot.sync.target_summary.as_deref(),
             Some("s3://bucket · us-east-1")
         );
-        let before_rule_sync = switched.sync.last_synced_ms;
+        let before_rule_sync = switched.snapshot.sync.last_synced_ms;
 
         let result: ActionResult = serde_json::from_str(&bridge.set_rule_json(
             "com.figma.Desktop".into(),
@@ -1590,10 +1609,16 @@ mod tests {
         assert_eq!(disabled.sync.last_error, None);
         assert_eq!(disabled.sync.last_synced_ms, None);
         assert_eq!(disabled.sync.settings.s3.bucket, "bucket");
+        assert_eq!(
+            disabled.sync.settings.last_active_backend,
+            Some(SyncBackendKind::S3)
+        );
         assert!(disabled.sync.secrets_present.s3);
     }
 
-    fn make_isolated_sync_bridge(path: std::path::PathBuf) -> (BridgeInner, Arc<MemorySecretStore>) {
+    fn make_isolated_sync_bridge(
+        path: std::path::PathBuf,
+    ) -> (SwitchInputBridge, Arc<MemorySecretStore>) {
         let _ = std::fs::remove_file(&path);
         let storage = ConfigStorage::new(path);
         let backend: Arc<dyn PlatformBackend> = Arc::new(DemoBackend::new());
@@ -1620,12 +1645,19 @@ mod tests {
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
         };
-        (bridge, secrets)
+        (
+            SwitchInputBridge {
+                inner: Arc::new(bridge),
+            },
+            secrets,
+        )
     }
 
     #[test]
     fn save_sync_config_rejects_invalid_updates_without_clobbering_secret_or_active_settings() {
-        use crate::model::{AzureBlobConfig, GitHubConfig, SyncBackendKind};
+        use crate::model::{
+            AzureBlobConfig, GitHubConfig, SyncBackendKind, SyncRuntimeState,
+        };
         use crate::sync::{SecretStore, backend_secret_key};
 
         let unique = std::time::SystemTime::now()
@@ -1635,7 +1667,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("switchinput-c2-test-{unique}.json"));
         let (bridge, secrets) = make_isolated_sync_bridge(path.clone());
 
-        bridge.save_sync_config(SaveSyncConfigRequest {
+        let saved_github = save_sync_request(&bridge, &SaveSyncConfigRequest {
             backend: SyncBackendKind::Github,
             webdav: None,
             s3: None,
@@ -1647,7 +1679,14 @@ mod tests {
             azure: None,
             secret: Some("ghp_good_secret".to_owned()),
         });
-        bridge.save_sync_config(SaveSyncConfigRequest {
+        assert!(saved_github.ok);
+        assert_eq!(saved_github.snapshot.sync.state, SyncRuntimeState::Synced);
+        assert_eq!(
+            saved_github.snapshot.sync.active_backend,
+            Some(SyncBackendKind::Github)
+        );
+
+        let rejected_github = save_sync_request(&bridge, &SaveSyncConfigRequest {
             backend: SyncBackendKind::Github,
             webdav: None,
             s3: None,
@@ -1659,8 +1698,25 @@ mod tests {
             azure: None,
             secret: Some("ghp_clobbered_secret".to_owned()),
         });
+        assert!(!rejected_github.ok);
+        assert!(
+            rejected_github
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("owner/repo")
+        );
+        assert_eq!(
+            rejected_github.snapshot.sync.state,
+            SyncRuntimeState::Synced
+        );
+        assert_eq!(rejected_github.snapshot.sync.last_error, None);
+        assert_eq!(
+            rejected_github.snapshot.sync.active_backend,
+            Some(SyncBackendKind::Github)
+        );
 
-        let gh_settings = bridge.engine.lock().unwrap().sync_settings();
+        let gh_settings = bridge.inner.engine.lock().unwrap().sync_settings();
         assert_eq!(gh_settings.active_backend, Some(SyncBackendKind::Github));
         assert_eq!(gh_settings.github.repo, "octo/rules");
         assert_eq!(
@@ -1673,7 +1729,7 @@ mod tests {
         let disk = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(!disk.contains("\"broken\""));
 
-        bridge.save_sync_config(SaveSyncConfigRequest {
+        let saved_azure = save_sync_request(&bridge, &SaveSyncConfigRequest {
             backend: SyncBackendKind::Azure,
             webdav: None,
             s3: None,
@@ -1684,7 +1740,10 @@ mod tests {
             }),
             secret: Some("sv=2024&sig=valid".to_owned()),
         });
-        bridge.save_sync_config(SaveSyncConfigRequest {
+        assert!(saved_azure.ok);
+        assert_eq!(saved_azure.snapshot.sync.state, SyncRuntimeState::Synced);
+
+        let rejected_azure = save_sync_request(&bridge, &SaveSyncConfigRequest {
             backend: SyncBackendKind::Azure,
             webdav: None,
             s3: None,
@@ -1695,6 +1754,23 @@ mod tests {
             }),
             secret: Some("?".to_owned()),
         });
+        assert!(!rejected_azure.ok);
+        assert!(
+            rejected_azure
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SAS")
+        );
+        assert_eq!(
+            rejected_azure.snapshot.sync.state,
+            SyncRuntimeState::Synced
+        );
+        assert_eq!(rejected_azure.snapshot.sync.last_error, None);
+        assert_eq!(
+            rejected_azure.snapshot.sync.active_backend,
+            Some(SyncBackendKind::Azure)
+        );
         assert_eq!(
             secrets
                 .get(backend_secret_key(SyncBackendKind::Azure))
@@ -1703,7 +1779,7 @@ mod tests {
             Some("sv=2024&sig=valid")
         );
 
-        bridge.save_sync_config(SaveSyncConfigRequest {
+        let updated_azure = save_sync_request(&bridge, &SaveSyncConfigRequest {
             backend: SyncBackendKind::Azure,
             webdav: None,
             s3: None,
@@ -1714,8 +1790,9 @@ mod tests {
             }),
             secret: None,
         });
-        let (state, _, err, presence) = bridge.sync.runtime_status();
-        assert_eq!(state, crate::model::SyncRuntimeState::Synced);
+        assert!(updated_azure.ok);
+        let (state, _, err, presence) = bridge.inner.sync.runtime_status();
+        assert_eq!(state, SyncRuntimeState::Synced);
         assert_eq!(err, None);
         assert!(presence.azure);
 
@@ -1734,7 +1811,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("switchinput-c7-test-{unique}.json"));
         let (bridge, _secrets) = make_isolated_sync_bridge(path.clone());
 
-        bridge.save_sync_config(SaveSyncConfigRequest {
+        let rejected = save_sync_request(&bridge, &SaveSyncConfigRequest {
             backend: SyncBackendKind::Azure,
             webdav: None,
             s3: None,
@@ -1746,13 +1823,27 @@ mod tests {
             }),
             secret: Some("sv=2024&sig=TOPSECRET_SAS".to_owned()),
         });
+        assert!(!rejected.ok);
+        assert!(
+            rejected
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SAS")
+        );
+        assert_eq!(rejected.snapshot.sync.state, SyncRuntimeState::Idle);
+        assert_eq!(rejected.snapshot.sync.last_error, None);
+        assert_eq!(rejected.snapshot.sync.active_backend, None);
+        assert!(rejected.snapshot.sync.settings.azure.container_url.is_empty());
+        assert!(!rejected.snapshot.sync.secrets_present.azure);
 
-        let settings = bridge.engine.lock().unwrap().sync_settings();
-        let (state, _, err, presence) = bridge.sync.runtime_status();
-        assert_eq!(state, SyncRuntimeState::Error);
+        let settings = bridge.inner.engine.lock().unwrap().sync_settings();
+        let (state, _, err, presence) = bridge.inner.sync.runtime_status();
+        assert_eq!(state, SyncRuntimeState::Idle);
         assert_eq!(settings.active_backend, None);
+        assert_eq!(settings.last_active_backend, None);
         assert!(!presence.azure);
-        assert!(err.as_deref().unwrap_or_default().contains("SAS"));
+        assert_eq!(err, None);
         assert_eq!(target_summary(&settings), None);
         let persisted = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(!persisted.contains("TOPSECRET_SAS"));

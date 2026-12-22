@@ -74,6 +74,7 @@ export interface AzureBlobConfig {
 
 export interface SyncSettings {
   active_backend: SyncBackendKind | null;
+  last_active_backend: SyncBackendKind | null;
   webdav: WebDavConfig;
   s3: S3Config;
   github: GitHubConfig;
@@ -108,6 +109,12 @@ export interface SaveSyncConfigRequest {
   secret?: string | null;
 }
 
+export interface SaveSyncConfigResult {
+  ok: boolean;
+  error: string | null;
+  snapshot: AppSnapshot;
+}
+
 export interface AppSnapshot {
   revision: number;
   enabled: boolean;
@@ -138,6 +145,6 @@ export interface SwitchInputController {
   addApp(appId: string, appName: string, inputId: string | null): ActionResult;
   undo(): ActionResult;
   requestPermission(): boolean;
-  saveSyncConfig(req: SaveSyncConfigRequest): AppSnapshot;
+  saveSyncConfig(req: SaveSyncConfigRequest): SaveSyncConfigResult;
   disableSync(): AppSnapshot;
 }

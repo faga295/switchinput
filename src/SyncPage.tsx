@@ -43,12 +43,40 @@ function normalizePreviewFolder(folder: string): string {
   return folder.trim().replace(/^\/+|\/+$/g, "");
 }
 
-function normalizeGithubRepo(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^https?:\/\/github\.com\//i, "")
+function stripGithubSuffix(value: string): string {
+  return value
     .replace(/\/+$/, "")
     .replace(/\.git$/i, "");
+}
+
+function normalizeGithubRepo(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^(?:https?:\/\/)?(?:www\.)?github\.com\//i.test(trimmed)) {
+    return stripGithubSuffix(
+      trimmed
+        .replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, "")
+        .replace(/[?#].*$/, ""),
+    );
+  }
+  if (/^(?:ssh:\/\/)?git@github\.com[:/]/i.test(trimmed)) {
+    return stripGithubSuffix(
+      trimmed.replace(/^(?:ssh:\/\/)?git@github\.com[:/]/i, ""),
+    );
+  }
+  return stripGithubSuffix(trimmed);
+}
+
+function isValidGithubRepoSlug(value: string): boolean {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value)) return false;
+  const [owner, repo] = value.split("/");
+  return Boolean(
+    owner &&
+      repo &&
+      owner !== "." &&
+      owner !== ".." &&
+      repo !== "." &&
+      repo !== "..",
+  );
 }
 
 function hasSavedBackendConfig(
@@ -79,6 +107,7 @@ function defaultBackendFor(
   secrets: SyncSecretsPresence,
 ): SyncBackendKind {
   if (active) return active;
+  if (settings.last_active_backend) return settings.last_active_backend;
   const saved = BACKEND_ORDER.find((backend) =>
     hasSavedBackendConfig(backend, settings, secrets),
   );
@@ -148,6 +177,7 @@ export function SyncPage(props: SyncPageProps) {
 
   const statusDotColor = () => {
     const state = sync().state;
+    if (!isEnabled()) return "#a1a1aa";
     if (state === "error") return "#dc2626";
     if (state === "idle") return "#a1a1aa";
     return "#171717";
@@ -286,7 +316,7 @@ export function SyncPage(props: SyncPageProps) {
 
   const validate = (backend: SyncBackendKind): string | null => {
     if (backend === "github") {
-      if (!/^[^/\s]+\/[^/\s]+$/.test(normalizeGithubRepo(githubRepo()))) {
+      if (!isValidGithubRepoSlug(normalizeGithubRepo(githubRepo()))) {
         return "仓库格式应为 owner/repo。";
       }
       if (!sync().secrets_present.github && !githubSecret().trim()) {
@@ -310,6 +340,9 @@ export function SyncPage(props: SyncPageProps) {
       if (endpoint && !/^https?:\/\/.+/.test(endpoint)) {
         return "Endpoint 需以 https:// 或 http:// 开头。";
       }
+      if (endpoint && (endpoint.includes("?") || endpoint.includes("#"))) {
+        return "Endpoint 不要包含 ? 或 # 参数。";
+      }
       if (!s3Bucket().trim() || !s3AccessKey().trim()) {
         return "请填写存储桶与 Access Key。";
       }
@@ -326,6 +359,9 @@ export function SyncPage(props: SyncPageProps) {
         return "容器地址不要包含 ? 或 SAS 参数，请将 SAS 令牌填在下方输入框。";
       }
       const normalizedSas = azureSecret().trim().replace(/^\?+/, "");
+      if (/\s/.test(normalizedSas)) {
+        return "SAS 令牌不能包含空白字符。";
+      }
       if (azureSecret().trim() && !normalizedSas) {
         return "请填写有效的 SAS 令牌。";
       }
@@ -390,14 +426,16 @@ export function SyncPage(props: SyncPageProps) {
       };
     }
 
-    const next = props.controller.saveSyncConfig(request);
-    localError.set(null);
-    props.onSnapshotChange(next);
-    if (next.sync.state !== "error") {
-      clearAllSecrets();
-      openedFromSummary.set(true);
-      formOpen.set(false);
+    const result = props.controller.saveSyncConfig(request);
+    props.onSnapshotChange(result.snapshot);
+    if (!result.ok) {
+      localError.set(result.error ?? "保存配置失败。");
+      return;
     }
+    localError.set(null);
+    clearAllSecrets();
+    openedFromSummary.set(true);
+    formOpen.set(false);
   };
 
   const handleDisable = () => {
@@ -409,7 +447,7 @@ export function SyncPage(props: SyncPageProps) {
     formOpen.set(false);
   };
 
-  const errorMessage = () => localError() ?? sync().last_error;
+  const errorMessage = () => localError();
 
   const submitLabel = () => {
     const active = activeBackend();
@@ -758,7 +796,7 @@ export function SyncPage(props: SyncPageProps) {
             gap: 12,
           }}
         >
-          {snapshot.last_error ? (
+          {isEnabled() && snapshot.last_error ? (
             <View
               testID="sync-error-banner"
               style={{
@@ -900,7 +938,10 @@ export function SyncPage(props: SyncPageProps) {
               testID="sync-status-subtitle"
               style={{
                 fontSize: 11,
-                color: sync().state === "error" ? "#b91c1c" : "#737373",
+                color:
+                  isEnabled() && sync().state === "error"
+                    ? "#b91c1c"
+                    : "#737373",
                 numberOfLines: 1,
                 flex: 1,
               }}

@@ -73,6 +73,8 @@ pub struct SyncSettings {
     #[serde(default)]
     pub active_backend: Option<SyncBackendKind>,
     #[serde(default)]
+    pub last_active_backend: Option<SyncBackendKind>,
+    #[serde(default)]
     pub webdav: WebDavConfig,
     #[serde(default)]
     pub s3: S3Config,
@@ -138,6 +140,13 @@ pub struct SaveSyncConfigRequest {
     pub azure: Option<AzureBlobConfig>,
     #[serde(default)]
     pub secret: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSyncConfigResult {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub snapshot: AppSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

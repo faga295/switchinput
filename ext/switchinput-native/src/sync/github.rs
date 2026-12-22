@@ -37,13 +37,17 @@ impl GitHubBackend {
     ) -> Result<Self, SyncError> {
         let repo_value = config.repo.trim();
         let mut parts = repo_value.split('/');
-        let owner = parts.next().unwrap_or_default().trim();
-        let repo = parts.next().unwrap_or_default().trim();
-        if owner.is_empty()
-            || repo.is_empty()
-            || parts.next().is_some()
-            || repo_value.chars().any(char::is_whitespace)
-        {
+        let owner = parts.next().unwrap_or_default();
+        let repo = parts.next().unwrap_or_default();
+        let valid_component = |value: &str| {
+            !value.is_empty()
+                && value != "."
+                && value != ".."
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        };
+        if !valid_component(owner) || !valid_component(repo) || parts.next().is_some() {
             return Err(SyncError::InvalidConfig(
                 "GitHub repository must use owner/repo format".to_owned(),
             ));
@@ -385,6 +389,42 @@ mod tests {
             let requests = server.requests();
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].target, "/repos/owner/repo");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_repo_slugs() {
+        for repo in [
+            "git@github.com:owner/repo",
+            "owner/repo?tab=readme-ov-file",
+            "owner/repo#readme",
+            "owner/..",
+            "./repo",
+            "owner/.",
+            "owner/repo/extra",
+            "owner / repo",
+            "",
+        ] {
+            let config = GitHubConfig {
+                repo: repo.to_owned(),
+                branch: "main".into(),
+                folder: String::new(),
+            };
+            let err = GitHubBackend::with_api_base(
+                &config,
+                "macos",
+                "token",
+                "https://api.github.com",
+            )
+            .err()
+            .unwrap_or_else(|| panic!("expected repo {repo:?} to be rejected"));
+            assert_eq!(
+                err,
+                SyncError::InvalidConfig(
+                    "GitHub repository must use owner/repo format".to_owned()
+                ),
+                "unexpected error for repo {repo:?}"
+            );
         }
     }
 }

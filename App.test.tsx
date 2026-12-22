@@ -605,3 +605,209 @@ test("rejects Azure container URL containing a SAS query string without enabling
   expect(app.shows("id:sync-disable-btn")).toBe(false);
   expect(app.shows("id:sync-status-indicator")).toBe(false);
 });
+
+test("normalizes supported GitHub repo URLs to owner/repo", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.type("id:sync-github-repo", "https://www.github.com/owner/repo");
+  await app.type("id:sync-github-secret", "github-token");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-error-banner")).toBe(false);
+  expect(app.shows("id:sync-summary")).toBe(true);
+  expect(
+    app.texts().some((text) => text.includes("github://owner/repo · 默认分支")),
+  ).toBe(true);
+
+  for (const input of [
+    "owner/repo",
+    "https://github.com/owner/repo",
+    "https://github.com/owner/repo.git",
+    "github.com/owner/repo",
+    "https://github.com/owner/repo?tab=readme-ov-file",
+    "https://github.com/owner/repo#readme",
+    "git@github.com:owner/repo.git",
+  ]) {
+    await app.press("id:sync-edit-btn");
+    await app.clear("id:sync-github-repo");
+    await app.type("id:sync-github-repo", input);
+    await app.press("id:sync-save-btn");
+
+    expect(app.shows("id:sync-error-banner")).toBe(false);
+    expect(app.shows("id:sync-summary")).toBe(true);
+    expect(
+      app.texts().some((text) => text.includes("github://owner/repo · 默认分支")),
+    ).toBe(true);
+  }
+});
+
+test("rejects malformed GitHub repo slugs without enabling sync", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.type("id:sync-github-secret", "github-token");
+
+  for (const input of [
+    "git@gitlab.com:owner/repo.git",
+    "owner/repo?bad=1",
+    "owner/repo#frag",
+    "https://github.com/owner/repo/tree/main",
+    "./repo",
+    "owner/..",
+  ]) {
+    await app.clear("id:sync-github-repo");
+    await app.type("id:sync-github-repo", input);
+    await app.press("id:sync-save-btn");
+
+    expect(app.shows("id:sync-error-banner")).toBe(true);
+    expect(
+      app.texts().some((text) => text.includes("仓库格式应为 owner/repo。")),
+    ).toBe(true);
+    expect(app.shows("id:sync-form")).toBe(true);
+    expect(app.shows("id:sync-disable-btn")).toBe(false);
+    expect(app.shows("id:sync-status-indicator")).toBe(false);
+    expect(app.texts()).toContain("未开启 · 绑定后按当前系统自动同步");
+  }
+});
+
+test("keeps active GitHub sync healthy after a Rust-rejected S3 switch", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.type("id:sync-github-repo", "owner/repo");
+  await app.type("id:sync-github-secret", "github-token");
+  await app.press("id:sync-save-btn");
+  expect(app.shows("id:sync-summary")).toBe(true);
+  expect(app.viewStyle("id:sync-status-dot")?.backgroundColor).toBe("#171717ff");
+
+  await app.press("id:sync-edit-btn");
+  await app.press("id:sync-backend-s3");
+  await app.type("id:sync-s3-endpoint", "https://bad host");
+  await app.type("id:sync-s3-bucket", "bucket");
+  await app.type("id:sync-s3-access-key", "AKID");
+  await app.type("id:sync-s3-secret", "s3-secret");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-form")).toBe(true);
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(
+    app.texts().some((text) => text.includes("S3 endpoint has an invalid host")),
+  ).toBe(true);
+  expect(app.viewStyle("id:sync-status-dot")?.backgroundColor).toBe("#171717ff");
+
+  await app.press("id:sync-backend-github");
+  expect(app.shows("id:sync-error-banner")).toBe(false);
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+
+  await app.press("id:sync-cancel-btn");
+  expect(app.shows("id:sync-summary")).toBe(true);
+  expect(app.shows("id:sync-error-banner")).toBe(false);
+  expect(app.viewStyle("id:sync-status-dot")?.backgroundColor).toBe("#171717ff");
+  expect(app.texts().some((text) => text.includes("已自动同步"))).toBe(true);
+  expect(
+    app.texts().some((text) => text.includes("S3 endpoint has an invalid host")),
+  ).toBe(false);
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+});
+
+test("keeps disabled sync neutral after a Rust-rejected S3 setup save", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.press("id:sync-backend-s3");
+  await app.type("id:sync-s3-endpoint", "https://bad host");
+  await app.type("id:sync-s3-bucket", "bucket");
+  await app.type("id:sync-s3-access-key", "AKID");
+  await app.type("id:sync-s3-secret", "s3-secret");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-form")).toBe(true);
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(
+    app.texts().some((text) => text.includes("S3 endpoint has an invalid host")),
+  ).toBe(true);
+  expect(app.viewStyle("id:sync-status-dot")?.backgroundColor).toBe("#a1a1aaff");
+
+  await app.press("id:sync-cancel-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  expect(app.shows("id:sync-error-banner")).toBe(false);
+  expect(app.viewStyle("id:sync-status-dot")?.backgroundColor).toBe("#a1a1aaff");
+  expect(
+    app.texts().some((text) => text.includes("S3 endpoint has an invalid host")),
+  ).toBe(false);
+  expect(app.texts()).toContain("未开启 · 绑定后按当前系统自动同步");
+});
+
+test("rejects S3 endpoints containing query or fragment parameters", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.press("id:sync-backend-s3");
+  await app.type("id:sync-s3-endpoint", "https://s3.example.com?bad=1");
+  await app.type("id:sync-s3-bucket", "bucket");
+  await app.type("id:sync-s3-access-key", "AKID");
+  await app.type("id:sync-s3-secret", "s3-secret");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(
+    app.texts().some((text) => text.includes("Endpoint 不要包含 ? 或 # 参数。")),
+  ).toBe(true);
+  expect(app.shows("id:sync-disable-btn")).toBe(false);
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+});
+
+test("rejects Azure SAS tokens containing whitespace", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.press("id:sync-backend-azure");
+  await app.type("id:sync-azure-url", "https://acct.blob.core.windows.net/container");
+  await app.type("id:sync-azure-secret", "sv=2024 sig=TOPSECRET");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(
+    app.texts().some((text) => text.includes("SAS 令牌不能包含空白字符。")),
+  ).toBe(true);
+  expect(app.shows("id:sync-disable-btn")).toBe(false);
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+});
+
+test("restores the last active backend after disabling sync", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.press("id:sync-backend-webdav");
+  await app.type("id:sync-webdav-url", "https://dav.example.com/dav/");
+  await app.type("id:sync-webdav-secret", "dav-secret");
+  await app.press("id:sync-save-btn");
+  expect(app.shows("id:sync-summary")).toBe(true);
+  expect(app.texts()).toContain("WebDAV 同步");
+
+  await app.press("id:sync-edit-btn");
+  await app.press("id:sync-backend-github");
+  await app.type("id:sync-github-repo", "owner/repo");
+  await app.type("id:sync-github-secret", "github-token");
+  await app.press("id:sync-save-btn");
+  expect(app.shows("id:sync-summary")).toBe(true);
+  expect(app.texts()).toContain("GitHub 同步");
+
+  await app.press("id:sync-edit-btn");
+  await app.press("id:sync-disable-btn");
+  expect(app.shows("id:sync-summary")).toBe(true);
+  expect(app.texts()).toContain("跨设备同步");
+  expect(app.shows("id:sync-setup-btn")).toBe(true);
+
+  await app.press("id:sync-setup-btn");
+  expect(app.shows("id:sync-form")).toBe(true);
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+  expect(app.value("id:sync-github-repo")).toBe("owner/repo");
+  expect(app.shows("id:sync-webdav-url")).toBe(false);
+  expect(app.accessibility("id:sync-backend-github")?.label).toBe("GitHub");
+  expect(app.accessibility("id:sync-backend-webdav")?.label).toBe("WebDAV");
+});

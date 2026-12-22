@@ -4,6 +4,7 @@ import type {
   AppEntry,
   AppSnapshot,
   SaveSyncConfigRequest,
+  SaveSyncConfigResult,
   SwitchInputController,
 } from "./types";
 
@@ -35,6 +36,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     last_error: null,
     settings: {
       active_backend: null,
+      last_active_backend: null,
       webdav: { url: "", username: "", folder: "" },
       s3: {
         endpoint: "",
@@ -134,9 +136,13 @@ export function createSwitchInputController(bridge: SwitchInputBridge): SwitchIn
       return bridge.requestPermission();
     },
     saveSyncConfig(req: SaveSyncConfigRequest) {
-      return parseJson<AppSnapshot>(
+      return parseJson<SaveSyncConfigResult>(
         bridge.saveSyncConfigJson(JSON.stringify(req)),
-        FALLBACK_SNAPSHOT,
+        {
+          ok: false,
+          error: "Invalid sync save response",
+          snapshot: FALLBACK_SNAPSHOT,
+        },
       );
     },
     disableSync() {

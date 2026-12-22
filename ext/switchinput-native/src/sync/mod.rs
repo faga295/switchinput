@@ -1005,38 +1005,6 @@ impl SyncCoordinator {
         Ok(())
     }
 
-    pub fn set_error(&self, message: Option<String>) {
-        let mut changed = false;
-        if let Ok(mut runtime) = self.shared.runtime.lock() {
-            let previous = (
-                runtime.state,
-                runtime.last_synced_ms,
-                runtime.last_error.clone(),
-            );
-            match message {
-                Some(message) => {
-                    runtime.state = SyncRuntimeState::Error;
-                    runtime.last_error = Some(message);
-                }
-                None => {
-                    runtime.state = SyncRuntimeState::Idle;
-                    runtime.last_error = None;
-                }
-            }
-            changed = previous
-                != (
-                    runtime.state,
-                    runtime.last_synced_ms,
-                    runtime.last_error.clone(),
-                );
-        }
-        if changed
-            && let Ok(mut engine) = self.engine.lock()
-        {
-            engine.bump_revision();
-        }
-    }
-
     pub fn runtime_status(
         &self,
     ) -> (SyncRuntimeState, Option<u64>, Option<String>, SyncSecretsPresence) {
