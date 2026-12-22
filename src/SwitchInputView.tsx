@@ -423,48 +423,20 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             gap: 6,
           }}
         >
-          <View
-            testID="sync-settings-wrap"
-            style={{
-              position: "relative",
-              width: 28,
-              height: 28,
-            }}
-          >
-            <Button
-              testID="sync-settings-btn"
-              variant="ghost"
-              size="icon-sm"
-              icon={
-                props.snapshot().sync.state === "syncing"
-                  ? "loader-circle"
-                  : "cloud"
-              }
-              accessibilityLabel="Cross-device sync"
-              class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
-              style={{ cursor: "default" }}
-              onPress={toggleSyncPage}
-            />
-            {props.snapshot().sync.active_backend !== null ||
-            props.snapshot().sync.state === "error" ? (
-              <View
-                testID="sync-status-indicator"
-                style={{
-                  position: "absolute",
-                  top: 2,
-                  right: 2,
-                  width: 6,
-                  height: 6,
-                  borderRadius: 3,
-                  backgroundColor:
-                    props.snapshot().sync.state === "error"
-                      ? "#dc2626"
-                      : "#171717",
-                  pointerEvents: "none",
-                }}
-              />
-            ) : null}
-          </View>
+          <Button
+            testID="sync-settings-btn"
+            variant="ghost"
+            size="icon-sm"
+            icon={
+              props.snapshot().sync.state === "syncing"
+                ? "loader-circle"
+                : "cloud"
+            }
+            accessibilityLabel="Cross-device sync"
+            class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
+            style={{ cursor: "default" }}
+            onPress={toggleSyncPage}
+          />
           {props.snapshot().pending_recommend_count > 0 ? (
             <Button
               testID="apply-recommended-btn"
@@ -484,6 +456,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           controller={props.controller}
           snapshot={props.snapshot}
           onSnapshotChange={props.onSnapshotChange}
+          onClose={closeSyncPage}
         />
       ) : (
         <View

@@ -5,12 +5,15 @@ import type {
   SaveSyncConfigRequest,
   SwitchInputController,
   SyncBackendKind,
+  SyncSecretsPresence,
+  SyncSettings,
 } from "./types";
 
 export interface SyncPageProps {
   controller: SwitchInputController;
   snapshot: () => AppSnapshot;
   onSnapshotChange: (next: AppSnapshot) => void;
+  onClose?: () => void;
 }
 
 const BACKEND_ORDER: SyncBackendKind[] = ["webdav", "s3", "github", "azure"];
@@ -40,11 +43,59 @@ function normalizePreviewFolder(folder: string): string {
   return folder.trim().replace(/^\/+|\/+$/g, "");
 }
 
+function normalizeGithubRepo(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "");
+}
+
+function hasSavedBackendConfig(
+  backend: SyncBackendKind,
+  settings: SyncSettings,
+  secrets: SyncSecretsPresence,
+): boolean {
+  if (secrets[backend]) return true;
+  if (backend === "webdav") {
+    return Boolean(settings.webdav.url.trim() || settings.webdav.username.trim());
+  }
+  if (backend === "s3") {
+    return Boolean(
+      settings.s3.endpoint.trim() ||
+        settings.s3.bucket.trim() ||
+        settings.s3.access_key_id.trim(),
+    );
+  }
+  if (backend === "github") {
+    return Boolean(settings.github.repo.trim() || settings.github.branch.trim());
+  }
+  return Boolean(settings.azure.container_url.trim());
+}
+
+function defaultBackendFor(
+  active: SyncBackendKind | null,
+  settings: SyncSettings,
+  secrets: SyncSecretsPresence,
+): SyncBackendKind {
+  if (active) return active;
+  const saved = BACKEND_ORDER.find((backend) =>
+    hasSavedBackendConfig(backend, settings, secrets),
+  );
+  return saved ?? "github";
+}
+
 export function SyncPage(props: SyncPageProps) {
   const initialSync = props.snapshot().sync;
   const initialSettings = initialSync.settings;
+  const formOpen = signal(initialSync.active_backend === null);
+  const openedFromSummary = signal(false);
   const selectedBackend = signal<SyncBackendKind>(
-    initialSync.active_backend ?? "github",
+    defaultBackendFor(
+      initialSync.active_backend,
+      initialSettings,
+      initialSync.secrets_present,
+    ),
   );
   const localError = signal<string | null>(null);
 
@@ -85,10 +136,15 @@ export function SyncPage(props: SyncPageProps) {
 
   const isEnabled = () => sync().active_backend !== null;
 
+  const activeBackend = () => sync().active_backend;
+
   const isCurrentBackend = (backend: SyncBackendKind) =>
     sync().active_backend === backend;
 
-  const title = () => BACKEND_META[selectedBackend()].title;
+  const headerTitle = () => {
+    const active = activeBackend();
+    return active ? BACKEND_META[active].title : "跨设备同步";
+  };
 
   const statusDotColor = () => {
     const state = sync().state;
@@ -110,16 +166,24 @@ export function SyncPage(props: SyncPageProps) {
     return `${formatClock(snapshot.last_synced_ms)} 已自动同步${target}`;
   };
 
-  const remotePath = () => {
-    const backend = selectedBackend();
+  const remotePathFor = (backend: SyncBackendKind, useSaved: boolean) => {
+    const savedSettings = sync().settings;
     const raw =
       backend === "github"
-        ? githubFolder()
+        ? useSaved
+          ? savedSettings.github.folder
+          : githubFolder()
         : backend === "webdav"
-          ? webdavFolder()
+          ? useSaved
+            ? savedSettings.webdav.folder
+            : webdavFolder()
           : backend === "s3"
-            ? s3Folder()
-            : azureFolder();
+            ? useSaved
+              ? savedSettings.s3.folder
+              : s3Folder()
+            : useSaved
+              ? savedSettings.azure.folder
+              : azureFolder();
     const folder = normalizePreviewFolder(raw);
     const suffix = `switchinput/${platformName()}.json`;
     return folder ? `${folder}/${suffix}` : suffix;
@@ -134,16 +198,87 @@ export function SyncPage(props: SyncPageProps) {
       : fallback;
   };
 
-  const clearSecret = (backend: SyncBackendKind) => {
-    if (backend === "webdav") webdavSecret.set("");
-    if (backend === "s3") s3Secret.set("");
-    if (backend === "github") githubSecret.set("");
-    if (backend === "azure") azureSecret.set("");
+  const clearAllSecrets = () => {
+    webdavSecret.set("");
+    s3Secret.set("");
+    githubSecret.set("");
+    azureSecret.set("");
+  };
+
+  const hydrateFormFromSnapshot = () => {
+    const snapshot = sync();
+    const settings = snapshot.settings;
+    selectedBackend.set(
+      defaultBackendFor(
+        snapshot.active_backend,
+        settings,
+        snapshot.secrets_present,
+      ),
+    );
+    webdavUrl.set(settings.webdav.url);
+    webdavUsername.set(settings.webdav.username);
+    webdavFolder.set(settings.webdav.folder);
+    s3Endpoint.set(settings.s3.endpoint);
+    s3Bucket.set(settings.s3.bucket);
+    s3Region.set(settings.s3.region);
+    s3AccessKey.set(settings.s3.access_key_id);
+    s3Folder.set(settings.s3.folder);
+    githubRepo.set(settings.github.repo);
+    githubBranch.set(settings.github.branch);
+    githubFolder.set(settings.github.folder);
+    azureUrl.set(settings.azure.container_url);
+    azureFolder.set(settings.azure.folder);
+    clearAllSecrets();
+    localError.set(null);
+  };
+
+  const openForm = () => {
+    hydrateFormFromSnapshot();
+    openedFromSummary.set(true);
+    formOpen.set(true);
+  };
+
+  const handleCancel = () => {
+    localError.set(null);
+    if (isEnabled() || openedFromSummary()) {
+      hydrateFormFromSnapshot();
+      formOpen.set(false);
+      return;
+    }
+    props.onClose?.();
+  };
+
+  const keptOtherBackends = (exclude: SyncBackendKind | null) => {
+    const snapshot = sync();
+    return BACKEND_ORDER.filter(
+      (backend) =>
+        backend !== exclude &&
+        hasSavedBackendConfig(
+          backend,
+          snapshot.settings,
+          snapshot.secrets_present,
+        ),
+    );
+  };
+
+  const switchHint = () => {
+    const active = activeBackend();
+    if (!active) return null;
+    const selected = selectedBackend();
+    if (selected === active) {
+      const others = keptOtherBackends(active)
+        .map((backend) => BACKEND_META[backend].label)
+        .join(" / ");
+      return others
+        ? `当前正同步到这里。${others} 的配置已保留，切换即可查看。`
+        : "当前正同步到这里。";
+    }
+    const activeName = BACKEND_META[active].label;
+    return `当前同步到 ${activeName}。保存后将改为同步到这里，${activeName} 的配置仍会保留。`;
   };
 
   const selectBackend = (backend: SyncBackendKind) => {
     if (selectedBackend() !== backend) {
-      clearSecret(selectedBackend());
       selectedBackend.set(backend);
       localError.set(null);
     }
@@ -151,7 +286,7 @@ export function SyncPage(props: SyncPageProps) {
 
   const validate = (backend: SyncBackendKind): string | null => {
     if (backend === "github") {
-      if (!/^[^/\s]+\/[^/\s]+$/.test(githubRepo().trim())) {
+      if (!/^[^/\s]+\/[^/\s]+$/.test(normalizeGithubRepo(githubRepo()))) {
         return "仓库格式应为 owner/repo。";
       }
       if (!sync().secrets_present.github && !githubSecret().trim()) {
@@ -211,10 +346,12 @@ export function SyncPage(props: SyncPageProps) {
 
     let request: SaveSyncConfigRequest;
     if (backend === "github") {
+      const normalizedRepo = normalizeGithubRepo(githubRepo());
+      githubRepo.set(normalizedRepo);
       request = {
         backend,
         github: {
-          repo: githubRepo().trim(),
+          repo: normalizedRepo,
           branch: githubBranch().trim(),
           folder: githubFolder().trim(),
         },
@@ -255,25 +392,31 @@ export function SyncPage(props: SyncPageProps) {
 
     const next = props.controller.saveSyncConfig(request);
     localError.set(null);
-    if (next.sync.state !== "error") {
-      clearSecret(backend);
-    }
     props.onSnapshotChange(next);
+    if (next.sync.state !== "error") {
+      clearAllSecrets();
+      openedFromSummary.set(true);
+      formOpen.set(false);
+    }
   };
 
   const handleDisable = () => {
     const next = props.controller.disableSync();
     localError.set(null);
     props.onSnapshotChange(next);
+    clearAllSecrets();
+    openedFromSummary.set(true);
+    formOpen.set(false);
   };
 
   const errorMessage = () => localError() ?? sync().last_error;
 
-  const saveLabel = () => {
+  const submitLabel = () => {
+    const active = activeBackend();
     const backend = selectedBackend();
-    return isCurrentBackend(backend)
-      ? "保存配置"
-      : `启用 ${BACKEND_META[backend].label} 自动同步`;
+    if (!active) return "开启同步";
+    if (active === backend) return "保存";
+    return `改为同步到 ${BACKEND_META[backend].label}`;
   };
 
   const inputClass =
@@ -338,7 +481,7 @@ export function SyncPage(props: SyncPageProps) {
           lineHeight: 16,
         }}
       >
-        {remotePath()}
+        {remotePathFor(selectedBackend(), false)}
       </Text>
     </View>
   );
@@ -566,6 +709,141 @@ export function SyncPage(props: SyncPageProps) {
     </View>
   );
 
+  const summaryRow = (label: string, value: any, help?: string) => (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "flex-start",
+        gap: 11,
+      }}
+    >
+      <View
+        style={{
+          width: 74,
+          alignItems: "flex-end",
+          paddingTop: 1,
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 12,
+            color: "#737373",
+            numberOfLines: 1,
+          }}
+        >
+          {label}
+        </Text>
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        {value}
+        {help ? helpText(help) : null}
+      </View>
+    </View>
+  );
+
+  const renderSummary = () => {
+    const snapshot = sync();
+    const active = activeBackend();
+    const keptOthers = keptOtherBackends(active).map(
+      (backend) => BACKEND_META[backend].label,
+    );
+    return (
+      <ScrollArea class="flex-1">
+        <View
+          testID="sync-summary"
+          style={{
+            paddingHorizontal: 18,
+            paddingTop: 14,
+            paddingBottom: 16,
+            gap: 12,
+          }}
+        >
+          {snapshot.last_error ? (
+            <View
+              testID="sync-error-banner"
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 7,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderRadius: 8,
+                backgroundColor: "#fef2f2",
+                borderWidth: 1,
+                borderColor: "#fecaca",
+              }}
+            >
+              <Text
+                style={{
+                  flex: 1,
+                  fontSize: 11.5,
+                  lineHeight: 16,
+                  color: "#991b1b",
+                }}
+              >
+                {snapshot.last_error}
+              </Text>
+            </View>
+          ) : null}
+
+          {active ? (
+            <View style={{ gap: 12 }}>
+              {summaryRow(
+                "同步文件",
+                <Text
+                  testID="sync-remote-path"
+                  style={{
+                    fontSize: 12,
+                    color: "#171717",
+                    fontFamily: MONO_FONT,
+                    lineHeight: 17,
+                  }}
+                >
+                  {remotePathFor(active, true)}
+                </Text>,
+                `仅同步 ${platformLabel()} 规则，不与另一系统混用。`,
+              )}
+              {summaryRow(
+                "同步方式",
+                <Text style={{ fontSize: 12, color: "#171717", lineHeight: 17 }}>
+                  改规则自动推送 · 启动与聚焦静默拉取
+                </Text>,
+              )}
+              {keptOthers.length > 0
+                ? summaryRow(
+                    "已保留配置",
+                    <Text style={{ fontSize: 12, color: "#171717", lineHeight: 17 }}>
+                      {keptOthers.join(" / ")}
+                    </Text>,
+                    "点击右上角「编辑」可切换回去。",
+                  )
+                : null}
+            </View>
+          ) : (
+            <View style={{ gap: 12 }}>
+              {summaryRow(
+                "同步方式",
+                <Text style={{ fontSize: 12, color: "#171717", lineHeight: 17 }}>
+                  改规则自动推送 · 启动与聚焦静默拉取
+                </Text>,
+                `支持 WebDAV、S3、GitHub、Azure Blob，按 ${platformLabel()} 分文件隔离。`,
+              )}
+              {keptOthers.length > 0
+                ? summaryRow(
+                    "已保留配置",
+                    <Text style={{ fontSize: 12, color: "#171717", lineHeight: 17 }}>
+                      {keptOthers.join(" / ")}
+                    </Text>,
+                    "点击右上角「设置」可直接恢复并开启。",
+                  )
+                : null}
+            </View>
+          )}
+        </View>
+      </ScrollArea>
+    );
+  };
+
   return (
     <View
       testID="sync-page"
@@ -598,7 +876,7 @@ export function SyncPage(props: SyncPageProps) {
               numberOfLines: 1,
             }}
           >
-            {title()}
+            {headerTitle()}
           </Text>
           <View
             style={{
@@ -631,29 +909,97 @@ export function SyncPage(props: SyncPageProps) {
             </Text>
           </View>
         </View>
-        {isEnabled() ? (
+        {!formOpen() ? (
           <Button
-            testID="sync-disable-btn"
-            variant="ghost"
+            testID={isEnabled() ? "sync-edit-btn" : "sync-setup-btn"}
+            variant={isEnabled() ? "outline" : "default"}
             size="xs"
-            class="h-7 px-2 text-xs font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 cursor-default"
+            class="h-7 px-2.5 text-xs font-medium cursor-default"
             style={{ cursor: "default" }}
-            label="关闭"
-            onPress={handleDisable}
+            label={isEnabled() ? "编辑" : "设置"}
+            onPress={openForm}
           />
         ) : null}
       </View>
       <Separator />
 
-      <ScrollArea class="flex-1">
-        <View
-          style={{
-            paddingHorizontal: 18,
-            paddingTop: 14,
-            paddingBottom: 16,
-            gap: 12,
-          }}
-        >
+      {!formOpen() ? (
+        renderSummary()
+      ) : (
+        <View testID="sync-form" style={{ flex: 1 }}>
+          <ScrollArea class="flex-1">
+            <View
+              style={{
+                paddingHorizontal: 18,
+                paddingTop: 14,
+                paddingBottom: 16,
+                gap: 12,
+              }}
+            >
+              {formRow(
+                "同步到",
+                <View style={{ gap: 4 }}>
+                  <View
+                    testID="sync-backend-segmented"
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      padding: 2,
+                      gap: 2,
+                      borderRadius: 8,
+                      backgroundColor: "#f0f0f2",
+                      alignSelf: "flex-start",
+                    }}
+                  >
+                    {BACKEND_ORDER.map((backend) => {
+                      const selected = () => selectedBackend() === backend;
+                      return (
+                        <Button
+                          testID={`sync-backend-${backend}`}
+                          variant="ghost"
+                          size="xs"
+                          class={
+                            selected()
+                              ? "h-6 px-2 rounded-md bg-white text-neutral-900 font-medium shadow-sm hover:bg-white cursor-default"
+                              : "h-6 px-2 rounded-md bg-transparent text-neutral-600 hover:bg-white/70 hover:text-neutral-900 cursor-default"
+                          }
+                          style={{ cursor: "default" }}
+                          label={`${BACKEND_META[backend].label}${isCurrentBackend(backend) ? " · 使用中" : ""}`}
+                          onPress={() => selectBackend(backend)}
+                        />
+                      );
+                    })}
+                  </View>
+                  {switchHint() ? (
+                    <Text
+                      testID="sync-switch-hint"
+                      style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}
+                    >
+                      {switchHint()}
+                    </Text>
+                  ) : null}
+                </View>,
+              )}
+
+              {selectedBackend() === "github"
+                ? renderGithubFields()
+                : selectedBackend() === "webdav"
+                  ? renderWebdavFields()
+                  : selectedBackend() === "s3"
+                    ? renderS3Fields()
+                    : renderAzureFields()}
+
+              {formRow(
+                "",
+                <Text style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}>
+                  改规则自动推送 · 启动与聚焦静默拉取
+                </Text>,
+              )}
+            </View>
+          </ScrollArea>
+
+          <Separator />
           {errorMessage() ? (
             <View
               testID="sync-error-banner"
@@ -661,12 +1007,11 @@ export function SyncPage(props: SyncPageProps) {
                 flexDirection: "row",
                 alignItems: "flex-start",
                 gap: 7,
-                paddingHorizontal: 10,
+                paddingHorizontal: 18,
                 paddingVertical: 8,
-                borderRadius: 8,
                 backgroundColor: "#fef2f2",
-                borderWidth: 1,
-                borderColor: "#fecaca",
+                borderBottomWidth: 1,
+                borderBottomColor: "#fecaca",
               }}
             >
               <Text
@@ -681,93 +1026,60 @@ export function SyncPage(props: SyncPageProps) {
               </Text>
             </View>
           ) : null}
-
-          {formRow(
-            "同步到",
-            <View style={{ gap: 4 }}>
-              <View
-                testID="sync-backend-segmented"
-                style={{
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  padding: 2,
-                  gap: 2,
-                  borderRadius: 8,
-                  backgroundColor: "#f0f0f2",
-                  alignSelf: "flex-start",
-                }}
-              >
-                {BACKEND_ORDER.map((backend) => {
-                  const selected = () => selectedBackend() === backend;
-                  return (
-                    <Button
-                      testID={`sync-backend-${backend}`}
-                      variant="ghost"
-                      size="xs"
-                      class={
-                        selected()
-                          ? "h-6 px-2 rounded-md bg-white text-neutral-900 font-medium shadow-sm hover:bg-white cursor-default"
-                          : "h-6 px-2 rounded-md bg-transparent text-neutral-600 hover:bg-white/70 hover:text-neutral-900 cursor-default"
-                      }
-                      style={{ cursor: "default" }}
-                      label={`${BACKEND_META[backend].label}${isCurrentBackend(backend) ? " · 使用中" : ""}`}
-                      onPress={() => selectBackend(backend)}
-                    />
-                  );
-                })}
-              </View>
-              <Text style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}>
-                {isCurrentBackend(selectedBackend())
-                  ? `当前正自动同步到这里（按 ${platformLabel()} 分文件隔离）。`
-                  : `切换到 ${BACKEND_META[selectedBackend()].label} 并保存后，将自动迁移并开启后台同步。`}
-              </Text>
-            </View>,
-          )}
-
-          {selectedBackend() === "github"
-            ? renderGithubFields()
-            : selectedBackend() === "webdav"
-              ? renderWebdavFields()
-              : selectedBackend() === "s3"
-                ? renderS3Fields()
-                : renderAzureFields()}
+          <View
+            testID="sync-footer"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 18,
+              paddingVertical: 10,
+              backgroundColor: "#fafafa",
+            }}
+          >
+            {isEnabled() ? (
+              <Button
+                testID="sync-disable-btn"
+                variant="ghost"
+                size="xs"
+                class="h-7 px-2 text-xs font-medium text-red-600 hover:bg-red-50 hover:text-red-700 cursor-default"
+                style={{ cursor: "default" }}
+                label="关闭同步"
+                onPress={handleDisable}
+              />
+            ) : (
+              <View />
+            )}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <Button
+                testID="sync-cancel-btn"
+                variant="ghost"
+                size="xs"
+                class="h-7 px-2.5 text-xs font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 cursor-default"
+                style={{ cursor: "default" }}
+                label="取消"
+                onPress={handleCancel}
+              />
+              <Button
+                testID="sync-save-btn"
+                variant="default"
+                size="xs"
+                class="h-7 px-3 text-xs font-medium rounded-md cursor-default"
+                style={{ cursor: "default" }}
+                label={submitLabel()}
+                onPress={handleSave}
+              />
+            </View>
+          </View>
         </View>
-      </ScrollArea>
-
-      <Separator />
-      <View
-        testID="sync-footer"
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 18,
-          paddingVertical: 10,
-          backgroundColor: "#fafafa",
-        }}
-      >
-        <Text
-          style={{
-            flex: 1,
-            fontSize: 11,
-            color: "#737373",
-            numberOfLines: 1,
-          }}
-        >
-          改规则自动推送 · 启动与聚焦静默拉取
-        </Text>
-        <Button
-          testID="sync-save-btn"
-          variant="default"
-          size="xs"
-          class="h-7 px-3 text-xs font-medium rounded-md cursor-default"
-          style={{ cursor: "default" }}
-          label={saveLabel()}
-          onPress={handleSave}
-        />
-      </View>
+      )}
     </View>
   );
 }
