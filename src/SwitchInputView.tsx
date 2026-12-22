@@ -18,6 +18,7 @@ import {
   Separator,
 } from "nsh-shadcn";
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
+import { SyncPage } from "./SyncPage";
 import type {
   AppRowSnapshot,
   AppSnapshot,
@@ -76,9 +77,21 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   });
   const query = signal("");
   const searchFocused = signal(false);
+  const syncPageOpen = signal(false);
 
   const syncSnapshot = () => {
     props.onSnapshotChange(props.controller.snapshot());
+  };
+
+  const toggleSyncPage = () => {
+    syncPageOpen.set(!syncPageOpen());
+    syncSnapshot();
+  };
+
+  const closeSyncPage = () => {
+    syncPageOpen.set(false);
+    searchFocused.set(false);
+    syncSnapshot();
   };
 
   const rowMap = computed<Map<string, AppRowSnapshot>>(
@@ -346,138 +359,212 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           paddingRight: titleBar().right,
         }}
       >
+        {syncPageOpen() ? (
+          <Button
+            testID="sync-back-btn"
+            variant="ghost"
+            size="xs"
+            icon="chevron-left"
+            class="h-7 px-2 text-xs font-medium text-neutral-700 hover:bg-neutral-100 cursor-default"
+            style={{ cursor: "default" }}
+            label="返回"
+            onPress={closeSyncPage}
+          />
+        ) : (
+          <View
+            testID="app-search-group"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+            }}
+            class={
+              searchFocused()
+                ? "h-7 w-48 max-w-[200px] overflow-hidden rounded-md bg-white border border-neutral-400"
+                : "h-7 w-48 max-w-[200px] overflow-hidden rounded-md bg-transparent border border-transparent hover:bg-white focus-within:bg-white focus-within:border-neutral-400"
+            }
+          >
+            <InputGroup class="flex-1 h-full border-0 bg-transparent shadow-none focus-within:border-transparent focus-within:ring-0">
+              <InputGroupAddon
+                align="inline-start"
+                icon="search"
+                class="py-0 pl-2 pr-0 text-muted-foreground"
+              />
+              <InputGroupInput
+                testID="app-search-input"
+                value={query()}
+                placeholder="Search"
+                class="h-7 px-1.5 py-0 text-[13px] md:text-[13px]"
+                style={{ fontSize: 13 } as unknown as ViewStyle}
+                onChange={({ value }) => query.set(value)}
+                onFocus={() => searchFocused.set(true)}
+                onBlur={() => searchFocused.set(false)}
+              />
+              {query().length > 0 ? (
+                <InputGroupAddon align="inline-end" class="py-0 pr-1.5">
+                  <InputGroupButton
+                    testID="clear-search-btn"
+                    size="icon-xs"
+                    icon="x"
+                    class="cursor-default"
+                    style={{ cursor: "default" }}
+                    accessibilityLabel="Clear search"
+                    onPress={() => query.set("")}
+                  />
+                </InputGroupAddon>
+              ) : null}
+            </InputGroup>
+          </View>
+        )}
         <View
-          testID="app-search-group"
+          testID="titlebar-actions"
           style={{
             flexDirection: "row",
             alignItems: "center",
+            gap: 6,
           }}
-          class={
-            searchFocused()
-              ? "h-7 w-48 max-w-[200px] overflow-hidden rounded-md bg-white border border-neutral-400"
-              : "h-7 w-48 max-w-[200px] overflow-hidden rounded-md bg-transparent border border-transparent hover:bg-white focus-within:bg-white focus-within:border-neutral-400"
-          }
         >
-          <InputGroup class="flex-1 h-full border-0 bg-transparent shadow-none focus-within:border-transparent focus-within:ring-0">
-            <InputGroupAddon
-              align="inline-start"
-              icon="search"
-              class="py-0 pl-2 pr-0 text-muted-foreground"
-            />
-            <InputGroupInput
-              testID="app-search-input"
-              value={query()}
-              placeholder="Search"
-              class="h-7 px-1.5 py-0 text-[13px] md:text-[13px]"
-              style={{ fontSize: 13 } as unknown as ViewStyle}
-              onChange={({ value }) => query.set(value)}
-              onFocus={() => searchFocused.set(true)}
-              onBlur={() => searchFocused.set(false)}
-            />
-            {query().length > 0 ? (
-              <InputGroupAddon align="inline-end" class="py-0 pr-1.5">
-                <InputGroupButton
-                  testID="clear-search-btn"
-                  size="icon-xs"
-                  icon="x"
-                  class="cursor-default"
-                  style={{ cursor: "default" }}
-                  accessibilityLabel="Clear search"
-                  onPress={() => query.set("")}
-                />
-              </InputGroupAddon>
-            ) : null}
-          </InputGroup>
-        </View>
-        {props.snapshot().pending_recommend_count > 0 ? (
-          <Button
-            testID="apply-recommended-btn"
-            variant="default"
-            size="xs"
-            class="h-7 px-2.5 text-xs cursor-default"
-            style={{ cursor: "default" }}
-            label={`Apply (${props.snapshot().pending_recommend_count})`}
-            onPress={handleApplyRecommended}
-          />
-        ) : null}
-      </View>
-
-      <View
-        style={{
-          flex: 1,
-          paddingHorizontal: 14,
-          paddingBottom: 14,
-          gap: 10,
-        }}
-      >
-        {!props.snapshot().permission.supported ||
-        !props.snapshot().permission.input_monitoring_granted ? (
-          <Alert testID="permission-banner" icon="triangle-alert">
-            <AlertDescription
-              description={
-                props.snapshot().permission.message ||
-                "Input Monitoring permission is required to record typed input source habits."
-              }
-            >
-              {props.snapshot().permission.supported ? (
-                <View style={{ flexDirection: "row", gap: 8 }}>
-                  <Button
-                    testID="request-permission-btn"
-                    size="xs"
-                    variant="default"
-                    class="cursor-default"
-                    style={{ cursor: "default" }}
-                    label="Grant Access"
-                    onPress={() => {
-                      props.controller.requestPermission();
-                      props.onSnapshotChange(props.controller.refresh());
-                    }}
-                  />
-                  <Button
-                    testID="recheck-permission-btn"
-                    size="xs"
-                    variant="outline"
-                    class="cursor-default"
-                    style={{ cursor: "default" }}
-                    label="Recheck"
-                    onPress={() => {
-                      props.onSnapshotChange(props.controller.refresh());
-                    }}
-                  />
-                </View>
-              ) : null}
-            </AlertDescription>
-          </Alert>
-        ) : null}
-
-        <Card class="flex-1 py-0 gap-0 overflow-hidden">
-          <ScrollArea
-            class="flex-1"
-            style={{ display: isEmpty() ? "none" : "flex" }}
+          <View
+            testID="sync-settings-wrap"
+            style={{
+              position: "relative",
+              width: 28,
+              height: 28,
+            }}
           >
-            <View>
-              {filteredRowIds().map((rowId, index) => renderRow(rowId, index))}
-            </View>
-          </ScrollArea>
-          {isEmpty() ? (
-            <Empty class="flex-1">
-              <EmptyHeader>
-                <EmptyMedia variant="icon" icon="search" />
-                <EmptyTitle
-                  title={query().trim() ? "No matching apps" : "No apps yet"}
-                />
-                <EmptyDescription
-                  description={
-                    query().trim()
-                      ? "Try a different keyword or clear the search."
-                      : "Switch to any app and start typing to record its input source."
-                  }
-                />
-              </EmptyHeader>
-            </Empty>
+            <Button
+              testID="sync-settings-btn"
+              variant="ghost"
+              size="icon-sm"
+              icon={
+                props.snapshot().sync.state === "syncing"
+                  ? "loader-circle"
+                  : "cloud"
+              }
+              accessibilityLabel="Cross-device sync"
+              class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
+              style={{ cursor: "default" }}
+              onPress={toggleSyncPage}
+            />
+            {props.snapshot().sync.active_backend !== null ||
+            props.snapshot().sync.state === "error" ? (
+              <View
+                testID="sync-status-indicator"
+                style={{
+                  position: "absolute",
+                  top: 2,
+                  right: 2,
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor:
+                    props.snapshot().sync.state === "error"
+                      ? "#dc2626"
+                      : "#171717",
+                  pointerEvents: "none",
+                }}
+              />
+            ) : null}
+          </View>
+          {props.snapshot().pending_recommend_count > 0 ? (
+            <Button
+              testID="apply-recommended-btn"
+              variant="default"
+              size="xs"
+              class="h-7 px-2.5 text-xs cursor-default"
+              style={{ cursor: "default" }}
+              label={`Apply (${props.snapshot().pending_recommend_count})`}
+              onPress={handleApplyRecommended}
+            />
           ) : null}
-        </Card>
+        </View>
       </View>
+
+      {syncPageOpen() ? (
+        <SyncPage
+          controller={props.controller}
+          snapshot={props.snapshot}
+          onSnapshotChange={props.onSnapshotChange}
+        />
+      ) : (
+        <View
+          style={{
+            flex: 1,
+            paddingHorizontal: 14,
+            paddingBottom: 14,
+            gap: 10,
+          }}
+        >
+          {!props.snapshot().permission.supported ||
+          !props.snapshot().permission.input_monitoring_granted ? (
+            <Alert testID="permission-banner" icon="triangle-alert">
+              <AlertDescription
+                description={
+                  props.snapshot().permission.message ||
+                  "Input Monitoring permission is required to record typed input source habits."
+                }
+              >
+                {props.snapshot().permission.supported ? (
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <Button
+                      testID="request-permission-btn"
+                      size="xs"
+                      variant="default"
+                      class="cursor-default"
+                      style={{ cursor: "default" }}
+                      label="Grant Access"
+                      onPress={() => {
+                        props.controller.requestPermission();
+                        props.onSnapshotChange(props.controller.refresh());
+                      }}
+                    />
+                    <Button
+                      testID="recheck-permission-btn"
+                      size="xs"
+                      variant="outline"
+                      class="cursor-default"
+                      style={{ cursor: "default" }}
+                      label="Recheck"
+                      onPress={() => {
+                        props.onSnapshotChange(props.controller.refresh());
+                      }}
+                    />
+                  </View>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          <Card class="flex-1 py-0 gap-0 overflow-hidden">
+            <ScrollArea
+              class="flex-1"
+              style={{ display: isEmpty() ? "none" : "flex" }}
+            >
+              <View>
+                {filteredRowIds().map((rowId, index) =>
+                  renderRow(rowId, index),
+                )}
+              </View>
+            </ScrollArea>
+            {isEmpty() ? (
+              <Empty class="flex-1">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon" icon="search" />
+                  <EmptyTitle
+                    title={query().trim() ? "No matching apps" : "No apps yet"}
+                  />
+                  <EmptyDescription
+                    description={
+                      query().trim()
+                        ? "Try a different keyword or clear the search."
+                        : "Switch to any app and start typing to record its input source."
+                    }
+                  />
+                </EmptyHeader>
+              </Empty>
+            ) : null}
+          </Card>
+        </View>
+      )}
     </View>
   );
 }

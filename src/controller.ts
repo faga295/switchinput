@@ -1,5 +1,11 @@
 import type { SwitchInputBridge } from "switchinput-native";
-import type { ActionResult, AppEntry, AppSnapshot, SwitchInputController } from "./types";
+import type {
+  ActionResult,
+  AppEntry,
+  AppSnapshot,
+  SaveSyncConfigRequest,
+  SwitchInputController,
+} from "./types";
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
   revision: 0,
@@ -19,6 +25,34 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   },
   listener_running: false,
   last_error: null,
+  sync: {
+    platform: "unknown",
+    remote_file_name: "unknown.json",
+    active_backend: null,
+    state: "idle",
+    target_summary: null,
+    last_synced_ms: null,
+    last_error: null,
+    settings: {
+      active_backend: null,
+      webdav: { url: "", username: "", folder: "" },
+      s3: {
+        endpoint: "",
+        bucket: "",
+        region: "",
+        access_key_id: "",
+        folder: "",
+      },
+      github: { repo: "", branch: "", folder: "" },
+      azure: { container_url: "", folder: "" },
+    },
+    secrets_present: {
+      webdav: false,
+      s3: false,
+      github: false,
+      azure: false,
+    },
+  },
 };
 
 function parseJson<T>(raw: string, fallback: T): T {
@@ -98,6 +132,15 @@ export function createSwitchInputController(bridge: SwitchInputBridge): SwitchIn
     },
     requestPermission() {
       return bridge.requestPermission();
+    },
+    saveSyncConfig(req: SaveSyncConfigRequest) {
+      return parseJson<AppSnapshot>(
+        bridge.saveSyncConfigJson(JSON.stringify(req)),
+        FALLBACK_SNAPSHOT,
+      );
+    },
+    disableSync() {
+      return parseJson<AppSnapshot>(bridge.disableSyncJson(), FALLBACK_SNAPSHOT);
     },
   };
 }

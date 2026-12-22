@@ -43,6 +43,71 @@ export interface ActionResult {
   can_undo: boolean;
 }
 
+export type SyncBackendKind = "webdav" | "s3" | "github" | "azure";
+
+export type SyncRuntimeState = "idle" | "syncing" | "synced" | "error";
+
+export interface WebDavConfig {
+  url: string;
+  username: string;
+  folder: string;
+}
+
+export interface S3Config {
+  endpoint: string;
+  bucket: string;
+  region: string;
+  access_key_id: string;
+  folder: string;
+}
+
+export interface GitHubConfig {
+  repo: string;
+  branch: string;
+  folder: string;
+}
+
+export interface AzureBlobConfig {
+  container_url: string;
+  folder: string;
+}
+
+export interface SyncSettings {
+  active_backend: SyncBackendKind | null;
+  webdav: WebDavConfig;
+  s3: S3Config;
+  github: GitHubConfig;
+  azure: AzureBlobConfig;
+}
+
+export interface SyncSecretsPresence {
+  webdav: boolean;
+  s3: boolean;
+  github: boolean;
+  azure: boolean;
+}
+
+export interface SyncStatusSnapshot {
+  platform: string;
+  remote_file_name: string;
+  active_backend: SyncBackendKind | null;
+  state: SyncRuntimeState;
+  target_summary: string | null;
+  last_synced_ms: number | null;
+  last_error: string | null;
+  settings: SyncSettings;
+  secrets_present: SyncSecretsPresence;
+}
+
+export interface SaveSyncConfigRequest {
+  backend: SyncBackendKind;
+  webdav?: WebDavConfig;
+  s3?: S3Config;
+  github?: GitHubConfig;
+  azure?: AzureBlobConfig;
+  secret?: string | null;
+}
+
 export interface AppSnapshot {
   revision: number;
   enabled: boolean;
@@ -56,6 +121,7 @@ export interface AppSnapshot {
   permission: PermissionStatus;
   listener_running: boolean;
   last_error: string | null;
+  sync: SyncStatusSnapshot;
 }
 
 export interface SwitchInputController {
@@ -72,4 +138,6 @@ export interface SwitchInputController {
   addApp(appId: string, appName: string, inputId: string | null): ActionResult;
   undo(): ActionResult;
   requestPermission(): boolean;
+  saveSyncConfig(req: SaveSyncConfigRequest): AppSnapshot;
+  disableSync(): AppSnapshot;
 }

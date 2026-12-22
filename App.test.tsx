@@ -381,3 +381,174 @@ test("keeps scroll position and row order when toggling a tile in a short window
   expectDemoOrder(app);
   expect(app.shows("id:feedback-banner")).toBe(false);
 });
+
+test("places the cross-device sync trigger left of Apply in the titlebar", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  expect(app.shows("id:sync-settings-btn")).toBe(true);
+  expect(app.accessibility("id:sync-settings-btn")?.label).toBe("Cross-device sync");
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+
+  const syncLayout = app.layout("id:sync-settings-btn");
+  const applyLayout = app.layout("id:apply-recommended-btn");
+  expect(syncLayout).not.toBeNull();
+  expect(applyLayout).not.toBeNull();
+  expect(syncLayout!.height).toBeLessThanOrEqual(32);
+  expect(syncLayout!.width).toBeLessThanOrEqual(32);
+  expect(syncLayout!.y).toBeGreaterThanOrEqual(0);
+  expect(syncLayout!.y + syncLayout!.height).toBeLessThanOrEqual(48);
+  expect(applyLayout!.y).toBeGreaterThanOrEqual(0);
+  expect(applyLayout!.y + applyLayout!.height).toBeLessThanOrEqual(48);
+  expect(syncLayout!.x + syncLayout!.width).toBeLessThanOrEqual(applyLayout!.x + 0.5);
+  expect(
+    Math.abs(
+      syncLayout!.y +
+        syncLayout!.height / 2 -
+        (applyLayout!.y + applyLayout!.height / 2),
+    ),
+  ).toBeLessThan(2);
+
+  expectNoRemovedOrRecommendationWording(app);
+});
+
+test("opens the in-window sync page with four backend forms and live path previews", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  expect(app.shows("id:sync-back-btn")).toBe(true);
+  expect(app.accessibility("id:sync-back-btn")?.label).toBe("返回");
+  expect(app.shows("id:app-search-input")).toBe(false);
+  expect(app.shows("id:sync-disable-btn")).toBe(false);
+  expect(app.texts()).toContain("GitHub 同步");
+  expect(app.texts()).toContain("未开启 · 绑定后按当前系统自动同步");
+  expect(app.texts()).toContain("改规则自动推送 · 启动与聚焦静默拉取");
+  expect(app.shows("text:立即同步")).toBe(false);
+  expect(app.shows("text:手动同步")).toBe(false);
+  expect(app.shows("text:口令")).toBe(false);
+  expect(app.shows("text:启用 GitHub 自动同步")).toBe(true);
+
+  for (const backend of ["webdav", "s3", "github", "azure"]) {
+    expect(app.shows(`id:sync-backend-${backend}`)).toBe(true);
+  }
+
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+  expect(app.shows("id:sync-github-branch")).toBe(true);
+  expect(app.shows("id:sync-github-folder")).toBe(true);
+  expect(app.shows("id:sync-github-secret")).toBe(true);
+  expect(app.texts()).toContain("switchinput/macos.json");
+  await app.type("id:sync-github-folder", "team");
+  expect(app.texts()).toContain("team/switchinput/macos.json");
+
+  await app.press("id:sync-backend-webdav");
+  expect(app.texts()).toContain("WebDAV 同步");
+  expect(app.shows("id:sync-webdav-url")).toBe(true);
+  expect(app.shows("id:sync-webdav-username")).toBe(true);
+  expect(app.shows("id:sync-webdav-secret")).toBe(true);
+  expect(app.shows("id:sync-webdav-folder")).toBe(true);
+  expect(app.shows("id:sync-github-repo")).toBe(false);
+  await app.type("id:sync-webdav-folder", "dav");
+  expect(app.texts()).toContain("dav/switchinput/macos.json");
+
+  await app.press("id:sync-backend-s3");
+  expect(app.texts()).toContain("S3 同步");
+  expect(app.shows("id:sync-s3-endpoint")).toBe(true);
+  expect(app.shows("id:sync-s3-bucket")).toBe(true);
+  expect(app.shows("id:sync-s3-region")).toBe(true);
+  expect(app.shows("id:sync-s3-access-key")).toBe(true);
+  expect(app.shows("id:sync-s3-secret")).toBe(true);
+  expect(app.shows("id:sync-s3-folder")).toBe(true);
+  await app.type("id:sync-s3-folder", "backup");
+  expect(app.texts()).toContain("backup/switchinput/macos.json");
+
+  await app.press("id:sync-backend-azure");
+  expect(app.texts()).toContain("Azure Blob 同步");
+  expect(app.shows("id:sync-azure-url")).toBe(true);
+  expect(app.shows("id:sync-azure-secret")).toBe(true);
+  expect(app.shows("id:sync-azure-folder")).toBe(true);
+  await app.type("id:sync-azure-folder", "azure");
+  expect(app.texts()).toContain("azure/switchinput/macos.json");
+});
+
+test("validates and saves GitHub sync, shows enabled status, and disables sync", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.type("id:sync-github-repo", "not-a-repo");
+  await app.type("id:sync-github-secret", "github-token");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(app.texts().some((text) => text.includes("仓库格式应为 owner/repo。"))).toBe(true);
+  expect(app.shows("id:sync-disable-btn")).toBe(false);
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+
+  await app.clear("id:sync-github-repo");
+  await app.type("id:sync-github-repo", "owner/repo");
+  await app.type("id:sync-github-folder", "team");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-error-banner")).toBe(false);
+  expect(app.shows("id:sync-disable-btn")).toBe(true);
+  expect(app.shows("text:保存配置")).toBe(true);
+  expect(app.accessibility("id:sync-backend-github")?.label).toBe("GitHub · 使用中");
+  expect(
+    app
+      .texts()
+      .some(
+        (text) =>
+          text.includes("已自动同步") &&
+          text.includes("github://owner/repo · 默认分支"),
+      ),
+  ).toBe(true);
+  expect(app.shows("id:sync-status-indicator")).toBe(true);
+  expect(app.viewStyle("id:sync-status-indicator")?.backgroundColor).toBe("#171717ff");
+  expect(app.value("id:sync-github-secret")).toBe("");
+  expect(app.shows("text:已保存 · 输入新的即可替换")).toBe(true);
+  expect(app.texts()).toContain("team/switchinput/macos.json");
+
+  await app.press("id:sync-disable-btn");
+  expect(app.shows("id:sync-disable-btn")).toBe(false);
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+  expect(app.accessibility("id:sync-backend-github")?.label).toBe("GitHub");
+  expect(app.texts()).toContain("未开启 · 绑定后按当前系统自动同步");
+  expect(app.shows("text:启用 GitHub 自动同步")).toBe(true);
+  expect(app.texts().some((text) => text.includes("已自动同步"))).toBe(false);
+});
+
+test("returns to the app list with the back button and with the sync trigger", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  await app.press("id:sync-back-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+  expect(app.shows("id:apply-recommended-btn")).toBe(true);
+});
+
+test("rejects Azure container URL containing a SAS query string without enabling sync", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.press("id:sync-backend-azure");
+  await app.type(
+    "id:sync-azure-url",
+    "https://acct.blob.core.windows.net/container?sv=2024&sig=TOPSECRET",
+  );
+  await app.type("id:sync-azure-secret", "sv=2024&sig=TOPSECRET");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(app.texts().some((text) => text.includes("容器地址不要包含"))).toBe(true);
+  expect(app.shows("id:sync-disable-btn")).toBe(false);
+  expect(app.shows("id:sync-status-indicator")).toBe(false);
+});

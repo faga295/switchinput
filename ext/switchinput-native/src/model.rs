@@ -8,6 +8,138 @@ pub const HABIT_CHANGE_MIN_CHARS: u32 = 30;
 pub const HABIT_CHANGE_RATIO_NUM: u32 = 3;
 pub const HABIT_CHANGE_RATIO_DEN: u32 = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncBackendKind {
+    Webdav,
+    S3,
+    Github,
+    Azure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncRuntimeState {
+    Idle,
+    Syncing,
+    Synced,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDavConfig {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3Config {
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub access_key_id: String,
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubConfig {
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AzureBlobConfig {
+    #[serde(default)]
+    pub container_url: String,
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSettings {
+    #[serde(default)]
+    pub active_backend: Option<SyncBackendKind>,
+    #[serde(default)]
+    pub webdav: WebDavConfig,
+    #[serde(default)]
+    pub s3: S3Config,
+    #[serde(default)]
+    pub github: GitHubConfig,
+    #[serde(default)]
+    pub azure: AzureBlobConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleRevision {
+    #[serde(default)]
+    pub input_id: Option<String>,
+    #[serde(default)]
+    pub app_name: String,
+    pub updated_at_ms: u64,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDocument {
+    pub schema_version: u32,
+    pub platform: String,
+    #[serde(default)]
+    pub rules: BTreeMap<String, RuleRevision>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSecretsPresence {
+    #[serde(default)]
+    pub webdav: bool,
+    #[serde(default)]
+    pub s3: bool,
+    #[serde(default)]
+    pub github: bool,
+    #[serde(default)]
+    pub azure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusSnapshot {
+    pub platform: String,
+    pub remote_file_name: String,
+    pub active_backend: Option<SyncBackendKind>,
+    pub state: SyncRuntimeState,
+    pub target_summary: Option<String>,
+    pub last_synced_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub settings: SyncSettings,
+    pub secrets_present: SyncSecretsPresence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSyncConfigRequest {
+    pub backend: SyncBackendKind,
+    #[serde(default)]
+    pub webdav: Option<WebDavConfig>,
+    #[serde(default)]
+    pub s3: Option<S3Config>,
+    #[serde(default)]
+    pub github: Option<GitHubConfig>,
+    #[serde(default)]
+    pub azure: Option<AzureBlobConfig>,
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputSource {
     pub id: String,
@@ -171,6 +303,12 @@ pub struct PersistedConfig {
     pub apps: BTreeMap<String, AppEntry>,
     pub rules: BTreeMap<String, String>,
     pub stats: BTreeMap<String, InputCharStats>,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub rule_revisions: BTreeMap<String, RuleRevision>,
+    #[serde(default)]
+    pub sync: SyncSettings,
 }
 
 impl Default for PersistedConfig {
@@ -181,6 +319,9 @@ impl Default for PersistedConfig {
             apps: BTreeMap::new(),
             rules: BTreeMap::new(),
             stats: BTreeMap::new(),
+            device_id: String::new(),
+            rule_revisions: BTreeMap::new(),
+            sync: SyncSettings::default(),
         }
     }
 }
@@ -282,6 +423,7 @@ pub struct AppSnapshot {
     pub permission: PermissionStatus,
     pub listener_running: bool,
     pub last_error: Option<String>,
+    pub sync: SyncStatusSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
