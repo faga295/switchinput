@@ -1,7 +1,7 @@
 import { effect, mount, signal } from "nsh";
 import { Application, Tray, Window, isAvailable as desktopAvailable } from "nsh/desktop";
 import { SwitchInputBridge } from "switchinput-native";
-import trayIcon from "./assets/icon.svg";
+import trayIcon from "./assets/tray-icon.svg";
 import { createSwitchInputController } from "./src/controller";
 import { SwitchInputView } from "./src/SwitchInputView";
 

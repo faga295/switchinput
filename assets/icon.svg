@@ -1,4 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0891b2"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">S</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <clipPath id="icon-shape">
+      <rect width="128" height="128" rx="28"/>
+    </clipPath>
+    <clipPath id="left-half">
+      <rect x="0" y="0" width="64" height="128"/>
+    </clipPath>
+    <clipPath id="right-half">
+      <rect x="64" y="0" width="64" height="128"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#icon-shape)">
+    <rect x="0" y="0" width="64" height="128" fill="#F5F4F0"/>
+    <rect x="64" y="0" width="64" height="128" fill="#18181B"/>
+    <g clip-path="url(#left-half)">
+      <path d="M 46 31 C 55 31 61 35 61 43 V 85 C 61 93 55 97 46 97" fill="none" stroke="#18181B" stroke-width="8.5" stroke-linecap="round"/>
+      <rect x="59.5" y="34" width="4.5" height="60" fill="#18181B"/>
+    </g>
+    <g clip-path="url(#right-half)">
+      <path d="M 82 31 C 73 31 67 35 67 43 V 85 C 67 93 73 97 82 97" fill="none" stroke="#F5F4F0" stroke-width="8.5" stroke-linecap="round"/>
+      <rect x="64" y="34" width="4.5" height="60" fill="#F5F4F0"/>
+    </g>
+    <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.25" fill="none" stroke="#18181B" stroke-opacity="0.08" stroke-width="1.5"/>
+  </g>
 </svg>
