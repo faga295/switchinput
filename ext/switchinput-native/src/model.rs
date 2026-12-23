@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 1;
 pub const PREFERENCE_WINDOW_CAPACITY: u32 = 20;
 pub const UNCONFIGURED_MIN_SAMPLES: u32 = 3;
 pub const UNCONFIGURED_RATIO_NUM: u32 = 7;
@@ -173,11 +173,8 @@ pub struct InputSource {
 pub struct AppEntry {
     pub id: String,
     pub name: String,
-    #[serde(default)]
     pub use_count: u64,
-    #[serde(default)]
     pub last_used_ms: u64,
-    #[serde(default)]
     pub icon_uri: Option<String>,
     #[serde(default, skip_serializing)]
     pub is_running: bool,
@@ -186,17 +183,13 @@ pub struct AppEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreferenceSample {
     pub input_id: String,
-    #[serde(default)]
     pub explicit: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputPreferenceStats {
-    #[serde(default)]
     pub samples: VecDeque<PreferenceSample>,
-    #[serde(default)]
     pub total: u32,
-    #[serde(default)]
     pub last_seen_ms: u64,
 }
 
@@ -280,11 +273,8 @@ pub struct PersistedConfig {
     pub apps: BTreeMap<String, AppEntry>,
     pub rules: BTreeMap<String, String>,
     pub stats: BTreeMap<String, InputPreferenceStats>,
-    #[serde(default)]
     pub device_id: String,
-    #[serde(default)]
     pub rule_revisions: BTreeMap<String, RuleRevision>,
-    #[serde(default)]
     pub sync: SyncSettings,
 }
 
@@ -305,9 +295,6 @@ impl Default for PersistedConfig {
 
 impl PersistedConfig {
     pub fn normalize(&mut self) {
-        if self.version < CONFIG_VERSION {
-            self.stats.clear();
-        }
         self.version = CONFIG_VERSION;
         for app in self.apps.values_mut() {
             app.is_running = false;
@@ -611,42 +598,19 @@ mod tests {
     }
 
     #[test]
-    fn persisted_config_normalize_migrates_v1_and_v2_by_clearing_legacy_stats() {
-        for legacy_version in [1, 2] {
-            let mut config = PersistedConfig::default();
-            config.version = legacy_version;
-            config.enabled = false;
-            config.apps.insert(
-                "app.keep".into(),
-                AppEntry {
-                    id: "app.keep".into(),
-                    name: "Keep".into(),
-                    use_count: 12,
-                    last_used_ms: 123,
-                    icon_uri: None,
-                    is_running: true,
-                },
-            );
-            config
-                .rules
-                .insert("app.keep".into(), "com.apple.keylayout.ABC".into());
-            let mut legacy_stats = InputPreferenceStats::default();
-            legacy_stats.record_preferences("com.apple.keylayout.ABC", 5, true, 100);
-            config.stats.insert("app.keep".into(), legacy_stats);
-
-            config.normalize();
-
-            assert_eq!(config.version, CONFIG_VERSION);
-            assert!(!config.enabled);
-            assert!(config.stats.is_empty());
-            assert_eq!(
-                config.rules.get("app.keep").map(String::as_str),
-                Some("com.apple.keylayout.ABC")
-            );
-            assert!(!config.apps["app.keep"].is_running);
-        }
-
+    fn persisted_config_normalize_prunes_empty_stats_and_resets_running_flag() {
         let mut config = PersistedConfig::default();
+        config.apps.insert(
+            "app.valid".into(),
+            AppEntry {
+                id: "app.valid".into(),
+                name: "Valid".into(),
+                use_count: 12,
+                last_used_ms: 123,
+                icon_uri: None,
+                is_running: true,
+            },
+        );
         config.stats.insert(
             "app.empty".into(),
             InputPreferenceStats {
@@ -662,6 +626,7 @@ mod tests {
         config.normalize();
 
         assert_eq!(config.version, CONFIG_VERSION);
+        assert!(!config.apps["app.valid"].is_running);
         assert!(!config.stats.contains_key("app.empty"));
         let valid = &config.stats["app.valid"];
         assert_eq!(valid.total, 4);
