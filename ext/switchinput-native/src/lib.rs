@@ -14,7 +14,7 @@ use nsh_core::prelude::*;
 
 use crate::engine::SwitchEngine;
 use crate::model::{
-    ActionResult, AppEntry, AppSnapshot, InputCharStats, InputSource, PermissionStatus,
+    ActionResult, AppEntry, AppSnapshot, InputPreferenceStats, InputSource, PermissionStatus,
     PersistedConfig, SaveSyncConfigRequest, SaveSyncConfigResult,
 };
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent, create_platform_backend};
@@ -242,13 +242,14 @@ fn demo_config() -> PersistedConfig {
     );
     cfg.rules
         .insert("com.microsoft.VSCode".into(), "com.apple.keylayout.ABC".into());
-    let mut vscode_stats = InputCharStats::default();
-    vscode_stats.record_chars(
+    let mut vscode_stats = InputPreferenceStats::default();
+    vscode_stats.record_preferences(
         "com.apple.inputmethod.SCIM.ITABC",
-        40,
+        10,
+        false,
         1_700_000_000_000,
     );
-    vscode_stats.record_chars("com.apple.keylayout.ABC", 5, 1_700_000_000_000);
+    vscode_stats.record_preferences("com.apple.keylayout.ABC", 2, false, 1_700_000_000_000);
     cfg.stats.insert("com.microsoft.VSCode".into(), vscode_stats);
 
     cfg.apps.insert(
@@ -262,13 +263,14 @@ fn demo_config() -> PersistedConfig {
             is_running: false,
         },
     );
-    let mut wechat_stats = InputCharStats::default();
-    wechat_stats.record_chars(
+    let mut wechat_stats = InputPreferenceStats::default();
+    wechat_stats.record_preferences(
         "com.apple.inputmethod.SCIM.ITABC",
-        20,
+        8,
+        false,
         1_700_000_100_000,
     );
-    wechat_stats.record_chars("com.apple.keylayout.ABC", 2, 1_700_000_100_000);
+    wechat_stats.record_preferences("com.apple.keylayout.ABC", 1, false, 1_700_000_100_000);
     cfg.stats.insert("com.tencent.xinWeChat".into(), wechat_stats);
 
     cfg.apps.insert(
@@ -282,8 +284,8 @@ fn demo_config() -> PersistedConfig {
             is_running: false,
         },
     );
-    let mut term_stats = InputCharStats::default();
-    term_stats.record_chars("com.apple.keylayout.ABC", 15, 1_700_000_200_000);
+    let mut term_stats = InputPreferenceStats::default();
+    term_stats.record_preferences("com.apple.keylayout.ABC", 6, false, 1_700_000_200_000);
     cfg.stats.insert("com.apple.Terminal".into(), term_stats);
 
     cfg.apps.insert(
@@ -429,7 +431,7 @@ impl BridgeInner {
         if let Some(app) = initial_frontmost
             && let Ok(mut engine) = self.engine.lock()
         {
-            let _ = engine.on_app_activated(app);
+            let _ = engine.on_app_activated(app, now_ms());
         }
 
         let engine_ref = Arc::clone(&self.engine);
@@ -440,30 +442,31 @@ impl BridgeInner {
 
         let callback: EventCallback = Arc::new(move |event| match event {
             PlatformEvent::AppActivated(app) => {
-                flush_dirty_config_parts(&engine_ref, &storage_ref, &stats_dirty_ref);
-                let target_input = {
+                let outcome = {
                     let Ok(mut engine) = engine_ref.lock() else {
                         return;
                     };
-                    engine.on_app_activated(app)
+                    engine.on_app_activated(app, now_ms())
                 };
-                if let Some(input_id) = target_input {
+                if outcome.stats_recorded {
+                    stats_dirty_ref.store(true, Ordering::SeqCst);
+                }
+                flush_dirty_config_parts(&engine_ref, &storage_ref, &stats_dirty_ref);
+                if let Some(input_id) = outcome.target_input {
                     match backend_ref.select_input_source(&input_id) {
                         Ok(()) => {
                             let actual = backend_ref
                                 .current_input_source_id()
                                 .or(Some(input_id));
                             if let Ok(mut engine) = engine_ref.lock() {
-                                engine.set_current_input_id(actual);
+                                engine.on_programmatic_input_source_sync(actual, now_ms(), true);
                                 engine.set_last_error(None);
                             }
                         }
                         Err(err) => {
                             let actual = backend_ref.current_input_source_id();
                             if let Ok(mut engine) = engine_ref.lock() {
-                                if actual.is_some() {
-                                    engine.set_current_input_id(actual);
-                                }
+                                engine.on_programmatic_input_source_sync(actual, now_ms(), false);
                                 engine.set_last_error(Some(err));
                             }
                         }
@@ -471,8 +474,17 @@ impl BridgeInner {
                 }
             }
             PlatformEvent::InputSourceChanged(input_id) => {
-                if let Ok(mut engine) = engine_ref.lock() {
-                    engine.set_current_input_id(input_id);
+                let recorded = {
+                    let Ok(mut engine) = engine_ref.lock() else {
+                        return;
+                    };
+                    engine.on_input_source_changed(input_id, now_ms())
+                };
+                if recorded {
+                    stats_dirty_ref.store(true, Ordering::SeqCst);
+                    if let Ok(mut last_key_at) = last_key_at_ref.lock() {
+                        *last_key_at = Some(Instant::now());
+                    }
                 }
             }
             PlatformEvent::KeyPressed(key_info) => {
@@ -503,7 +515,33 @@ impl BridgeInner {
                 }
             }
             PlatformEvent::IdleTick => {
-                if stats_dirty_ref.load(Ordering::SeqCst) {
+                if !backend_ref.pushes_input_source_changes() {
+                    let needs_poll = engine_ref
+                        .lock()
+                        .map(|engine| engine.needs_input_source_poll())
+                        .unwrap_or(false);
+                    if needs_poll {
+                        let polled = backend_ref.current_input_source_id();
+                        let polled_recorded = engine_ref
+                            .lock()
+                            .map(|mut engine| engine.on_input_source_changed(polled, now_ms()))
+                            .unwrap_or(false);
+                        if polled_recorded {
+                            stats_dirty_ref.store(true, Ordering::SeqCst);
+                            if let Ok(mut last_key_at) = last_key_at_ref.lock() {
+                                *last_key_at = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+                let idle_recorded = engine_ref
+                    .lock()
+                    .map(|mut engine| engine.on_idle_tick(now_ms()))
+                    .unwrap_or(false);
+                if idle_recorded {
+                    stats_dirty_ref.store(true, Ordering::SeqCst);
+                    flush_dirty_config_parts(&engine_ref, &storage_ref, &stats_dirty_ref);
+                } else if stats_dirty_ref.load(Ordering::SeqCst) {
                     let should_flush = last_key_at_ref
                         .lock()
                         .ok()
@@ -1025,6 +1063,7 @@ mod tests {
         start_calls: AtomicU32,
         stop_calls: AtomicU32,
         fail_select_target: Mutex<Option<String>>,
+        pushes_input_changes: AtomicBool,
     }
 
     impl EventBackend {
@@ -1046,6 +1085,7 @@ mod tests {
                 start_calls: AtomicU32::new(0),
                 stop_calls: AtomicU32::new(0),
                 fail_select_target: Mutex::new(None),
+                pushes_input_changes: AtomicBool::new(true),
             }
         }
 
@@ -1172,7 +1212,7 @@ mod tests {
         }
 
         fn pushes_input_source_changes(&self) -> bool {
-            true
+            self.pushes_input_changes.load(Ordering::SeqCst)
         }
     }
 
@@ -1216,10 +1256,10 @@ mod tests {
             snap.rows[0].recommended_input_id.as_deref(),
             Some("com.apple.inputmethod.SCIM.ITABC")
         );
-        assert_eq!(snap.rows[0].recommended_count, 40);
-        assert_eq!(snap.rows[0].total_samples, 45);
-        assert_eq!(snap.rows[1].total_samples, 22);
-        assert_eq!(snap.rows[2].total_samples, 15);
+        assert_eq!(snap.rows[0].recommended_count, 10);
+        assert_eq!(snap.rows[0].total_samples, 12);
+        assert_eq!(snap.rows[1].total_samples, 9);
+        assert_eq!(snap.rows[2].total_samples, 6);
         assert_eq!(snap.rows[0].icon_uri.as_deref(), Some(DEMO_VSCODE_ICON));
         assert!(snap.rows.iter().all(|row| {
             row.icon_uri
@@ -1264,7 +1304,7 @@ mod tests {
             vscode.recommended_input_id.as_deref(),
             Some("com.apple.inputmethod.SCIM.ITABC")
         );
-        assert_eq!(vscode.recommended_count, 40);
+        assert_eq!(vscode.recommended_count, 10);
         let wechat = after_apply
             .rows
             .iter()
@@ -1396,7 +1436,9 @@ mod tests {
             is_autorepeat: false,
         };
 
-        callback(PlatformEvent::KeyPressed(key));
+        for _ in 0..6 {
+            callback(PlatformEvent::KeyPressed(key));
+        }
         assert!(inner.stats_dirty.load(Ordering::SeqCst));
         assert!(!path.exists());
         assert_eq!(backend.current_queries.load(Ordering::SeqCst), 1);
@@ -1417,27 +1459,15 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(saved.stats["com.tencent.xinWeChat"].total, 1);
 
-        callback(PlatformEvent::KeyPressed(key));
-        assert!(inner.stats_dirty.load(Ordering::SeqCst));
-        assert_eq!(backend.current_queries.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            storage.load().0.stats["com.tencent.xinWeChat"].total,
-            1
-        );
-
         callback(PlatformEvent::AppActivated(app_entry(
             "com.microsoft.VSCode",
             "VS Code",
             0,
         )));
-        assert!(!inner.stats_dirty.load(Ordering::SeqCst));
-        assert_eq!(
-            storage.load().0.stats["com.tencent.xinWeChat"].total,
-            2
-        );
-
+        assert_eq!(backend.current_queries.load(Ordering::SeqCst), 1);
         callback(PlatformEvent::KeyPressed(key));
-        assert!(inner.stats_dirty.load(Ordering::SeqCst));
+        callback(PlatformEvent::KeyPressed(key));
+        assert!(!inner.stats_dirty.load(Ordering::SeqCst));
         assert_eq!(
             storage.load()
                 .0
@@ -1448,6 +1478,21 @@ mod tests {
             0
         );
 
+        callback(PlatformEvent::AppActivated(app_entry(
+            "com.apple.Safari",
+            "Safari",
+            0,
+        )));
+        assert!(!inner.stats_dirty.load(Ordering::SeqCst));
+        assert_eq!(
+            storage.load().0.stats["com.microsoft.VSCode"].total,
+            1
+        );
+
+        for _ in 0..6 {
+            callback(PlatformEvent::KeyPressed(key));
+        }
+        assert!(inner.stats_dirty.load(Ordering::SeqCst));
         let bridge = SwitchInputBridge {
             inner: Arc::clone(&inner),
         };
@@ -1457,7 +1502,7 @@ mod tests {
             storage.load()
                 .0
                 .stats
-                .get("com.microsoft.VSCode")
+                .get("com.apple.Safari")
                 .map(|stats| stats.total),
             Some(1)
         );
@@ -1506,13 +1551,16 @@ mod tests {
             "Example",
             0,
         )));
-        callback(PlatformEvent::KeyPressed(KeyEventInfo {
+        let key = KeyEventInfo {
             is_char_key: true,
             has_cmd: false,
             has_ctrl: false,
             has_alt: false,
             is_autorepeat: false,
-        }));
+        };
+        for _ in 0..6 {
+            callback(PlatformEvent::KeyPressed(key));
+        }
 
         let engine = inner.engine.lock().expect("engine lock");
         assert_eq!(
@@ -1537,6 +1585,74 @@ mod tests {
             engine.config().stats["com.example.App"].counts(),
             std::collections::BTreeMap::from([("com.apple.keylayout.ABC".into(), 1)])
         );
+    }
+
+    #[test]
+    fn polling_backend_detects_manual_switch_on_idle_tick() {
+        let path = temp_config_path("idle-poll");
+        let storage = ConfigStorage::new(path.clone());
+        let mut frontmost = app_entry("com.tencent.xinWeChat", "WeChat", 0);
+        frontmost.is_running = true;
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            Some(frontmost),
+        ));
+        backend
+            .pushes_input_changes
+            .store(false, Ordering::SeqCst);
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            Some(storage.clone()),
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend: backend.clone(),
+            storage: Some(storage.clone()),
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+        inner.start_monitor();
+        let callback = backend.callback();
+
+        let key = KeyEventInfo {
+            is_char_key: true,
+            has_cmd: false,
+            has_ctrl: false,
+            has_alt: false,
+            is_autorepeat: false,
+        };
+        for _ in 0..3 {
+            callback(PlatformEvent::KeyPressed(key));
+        }
+        *backend.current.lock().expect("current lock") =
+            Some("com.apple.inputmethod.SCIM.ITABC".into());
+        callback(PlatformEvent::IdleTick);
+        callback(PlatformEvent::AppActivated(app_entry(
+            "com.apple.Safari",
+            "Safari",
+            0,
+        )));
+
+        let (saved, warning) = storage.load();
+        assert!(warning.is_none());
+        assert_eq!(saved.stats["com.tencent.xinWeChat"].total, 1);
+        assert_eq!(
+            saved.stats["com.tencent.xinWeChat"].counts(),
+            std::collections::BTreeMap::from([("com.apple.inputmethod.SCIM.ITABC".into(), 1)])
+        );
+        assert!(saved.stats["com.tencent.xinWeChat"].samples[0].explicit);
+
+        drop(inner);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

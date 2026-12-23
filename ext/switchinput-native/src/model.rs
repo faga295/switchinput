@@ -2,11 +2,21 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-pub const CHAR_WINDOW_CAPACITY: u32 = 500;
-pub const UNCONFIGURED_MIN_CHARS: u32 = 10;
-pub const HABIT_CHANGE_MIN_CHARS: u32 = 30;
+pub const CONFIG_VERSION: u32 = 3;
+pub const PREFERENCE_WINDOW_CAPACITY: u32 = 20;
+pub const UNCONFIGURED_MIN_SAMPLES: u32 = 3;
+pub const UNCONFIGURED_RATIO_NUM: u32 = 7;
+pub const UNCONFIGURED_RATIO_DEN: u32 = 10;
+pub const HABIT_CHANGE_MIN_SAMPLES: u32 = 6;
 pub const HABIT_CHANGE_RATIO_NUM: u32 = 3;
 pub const HABIT_CHANGE_RATIO_DEN: u32 = 5;
+pub const HABIT_OVERRIDE_STREAK_MIN: u32 = 3;
+pub const IMPLICIT_MIN_CHARS: u32 = 2;
+pub const VISIT_SETTLE_CHARS: u32 = 6;
+pub const VISIT_IDLE_SETTLE_MS: u64 = 3_000;
+pub const EARLY_SWITCH_WINDOW_MS: u64 = 5_000;
+pub const PRE_LEAVE_SWITCH_GUARD_MS: u64 = 1_000;
+pub const AUTO_SWITCH_SUPPRESS_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -174,132 +184,90 @@ pub struct AppEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputCharRun {
+pub struct PreferenceSample {
     pub input_id: String,
-    pub count: u32,
+    #[serde(default)]
+    pub explicit: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputCharStats {
+pub struct InputPreferenceStats {
     #[serde(default)]
-    pub runs: VecDeque<InputCharRun>,
+    pub samples: VecDeque<PreferenceSample>,
     #[serde(default)]
     pub total: u32,
     #[serde(default)]
     pub last_seen_ms: u64,
 }
 
-impl InputCharStats {
-    pub fn record_char(&mut self, input_id: &str, now_ms: u64) {
-        self.record_chars(input_id, 1, now_ms);
+impl InputPreferenceStats {
+    pub fn record_preference(&mut self, input_id: &str, explicit: bool, now_ms: u64) {
+        if input_id.trim().is_empty() {
+            return;
+        }
+        self.samples.push_back(PreferenceSample {
+            input_id: input_id.to_owned(),
+            explicit,
+        });
+        while self.samples.len() > PREFERENCE_WINDOW_CAPACITY as usize {
+            self.samples.pop_front();
+        }
+        self.total = self.samples.len() as u32;
+        self.last_seen_ms = now_ms;
     }
 
-    pub fn record_chars(&mut self, input_id: &str, count: u32, now_ms: u64) {
+    pub fn record_preferences(&mut self, input_id: &str, count: u32, explicit: bool, now_ms: u64) {
         if input_id.trim().is_empty() || count == 0 {
             return;
         }
-
-        let added = count.min(CHAR_WINDOW_CAPACITY);
-        if count >= CHAR_WINDOW_CAPACITY {
-            self.runs.clear();
-            self.runs.push_back(InputCharRun {
-                input_id: input_id.to_owned(),
-                count: added,
-            });
-            self.total = CHAR_WINDOW_CAPACITY;
-            self.last_seen_ms = now_ms;
-            return;
+        let bounded = count.min(PREFERENCE_WINDOW_CAPACITY);
+        for _ in 0..bounded {
+            self.record_preference(input_id, explicit, now_ms);
         }
-
-        if let Some(last) = self.runs.back_mut()
-            && last.input_id == input_id
-        {
-            last.count = last.count.saturating_add(added);
-        } else {
-            self.runs.push_back(InputCharRun {
-                input_id: input_id.to_owned(),
-                count: added,
-            });
-        }
-
-        let mut total = u64::from(self.total).saturating_add(u64::from(added));
-        let mut excess = total.saturating_sub(u64::from(CHAR_WINDOW_CAPACITY));
-        while excess > 0 {
-            let Some(front) = self.runs.front_mut() else {
-                total = 0;
-                break;
-            };
-            if u64::from(front.count) <= excess {
-                excess -= u64::from(front.count);
-                total = total.saturating_sub(u64::from(front.count));
-                self.runs.pop_front();
-            } else {
-                front.count -= excess as u32;
-                total -= excess;
-                excess = 0;
-            }
-        }
-        self.total = total as u32;
-        self.last_seen_ms = now_ms;
     }
 
     pub fn counts(&self) -> BTreeMap<String, u32> {
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        for run in &self.runs {
-            let entry = counts.entry(run.input_id.clone()).or_insert(0);
-            *entry = (*entry).saturating_add(run.count);
+        for sample in &self.samples {
+            let entry = counts.entry(sample.input_id.clone()).or_insert(0);
+            *entry = (*entry).saturating_add(1);
         }
         counts
     }
 
+    pub fn trailing_explicit_streak(&self) -> Option<(String, u32)> {
+        let last = self.samples.back()?;
+        if !last.explicit {
+            return None;
+        }
+        let target_id = last.input_id.as_str();
+        let mut streak = 0u32;
+        for sample in self.samples.iter().rev() {
+            if sample.explicit && sample.input_id == target_id {
+                streak = streak.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        Some((target_id.to_owned(), streak))
+    }
+
     pub fn clear_window(&mut self) {
-        self.runs.clear();
+        self.samples.clear();
         self.total = 0;
     }
 
     pub fn normalize(&mut self) {
-        let mut normalized: VecDeque<(String, u64)> = VecDeque::new();
-        let mut total = 0u64;
-
-        for mut run in self.runs.drain(..) {
-            if run.input_id.trim().is_empty() || run.count == 0 {
-                continue;
-            }
-            run.count = run.count.min(CHAR_WINDOW_CAPACITY);
-            let count = u64::from(run.count);
-            total = total.saturating_add(count);
-            if let Some(last) = normalized.back_mut()
-                && last.0 == run.input_id
-            {
-                last.1 = last.1.saturating_add(count);
-            } else {
-                normalized.push_back((run.input_id, count));
-            }
-        }
-
-        let mut excess = total.saturating_sub(u64::from(CHAR_WINDOW_CAPACITY));
-        while excess > 0 {
-            let Some(front) = normalized.front_mut() else {
-                break;
-            };
-            if front.1 <= excess {
-                excess -= front.1;
-                normalized.pop_front();
-            } else {
-                front.1 -= excess;
-                excess = 0;
-            }
-        }
-
-        self.runs = normalized
-            .into_iter()
-            .map(|(input_id, count)| InputCharRun {
-                input_id,
-                count: count as u32,
-            })
+        self.samples = self
+            .samples
+            .drain(..)
+            .filter(|sample| !sample.input_id.trim().is_empty())
             .collect();
-        self.total = self.runs.iter().map(|run| run.count).sum();
-        if self.runs.is_empty() {
+        while self.samples.len() > PREFERENCE_WINDOW_CAPACITY as usize {
+            self.samples.pop_front();
+        }
+        self.total = self.samples.len() as u32;
+        if self.samples.is_empty() {
             self.last_seen_ms = 0;
         }
     }
@@ -311,7 +279,7 @@ pub struct PersistedConfig {
     pub enabled: bool,
     pub apps: BTreeMap<String, AppEntry>,
     pub rules: BTreeMap<String, String>,
-    pub stats: BTreeMap<String, InputCharStats>,
+    pub stats: BTreeMap<String, InputPreferenceStats>,
     #[serde(default)]
     pub device_id: String,
     #[serde(default)]
@@ -323,7 +291,7 @@ pub struct PersistedConfig {
 impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: CONFIG_VERSION,
             enabled: true,
             apps: BTreeMap::new(),
             rules: BTreeMap::new(),
@@ -337,7 +305,10 @@ impl Default for PersistedConfig {
 
 impl PersistedConfig {
     pub fn normalize(&mut self) {
-        self.version = 2;
+        if self.version < CONFIG_VERSION {
+            self.stats.clear();
+        }
+        self.version = CONFIG_VERSION;
         for app in self.apps.values_mut() {
             app.is_running = false;
         }
@@ -543,145 +514,158 @@ mod tests {
     }
 
     #[test]
-    fn char_stats_normalizes_runs_merges_neighbors_and_trims_fifo() {
-        let mut stats = InputCharStats {
-            runs: VecDeque::from([
-                InputCharRun {
-                    input_id: "   ".into(),
-                    count: 50,
-                },
-                InputCharRun {
-                    input_id: "com.apple.keylayout.ABC".into(),
-                    count: 0,
-                },
-                InputCharRun {
-                    input_id: "com.apple.keylayout.ABC".into(),
-                    count: 200,
-                },
-                InputCharRun {
-                    input_id: "com.apple.keylayout.ABC".into(),
-                    count: 200,
-                },
-                InputCharRun {
-                    input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
-                    count: 200,
-                },
-            ]),
+    fn preference_stats_normalizes_and_trims_fifo_at_capacity() {
+        let mut samples = VecDeque::new();
+        samples.push_back(PreferenceSample {
+            input_id: "   ".into(),
+            explicit: true,
+        });
+        for _ in 0..15 {
+            samples.push_back(PreferenceSample {
+                input_id: "com.apple.keylayout.ABC".into(),
+                explicit: false,
+            });
+        }
+        for _ in 0..10 {
+            samples.push_back(PreferenceSample {
+                input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
+                explicit: true,
+            });
+        }
+        let mut stats = InputPreferenceStats {
+            samples,
             total: 9_999,
             last_seen_ms: 777,
         };
 
         stats.normalize();
 
-        assert_eq!(stats.total, CHAR_WINDOW_CAPACITY);
+        assert_eq!(stats.total, PREFERENCE_WINDOW_CAPACITY);
         assert_eq!(stats.last_seen_ms, 777);
-        assert_eq!(
-            stats.runs,
-            VecDeque::from([
-                InputCharRun {
-                    input_id: "com.apple.keylayout.ABC".into(),
-                    count: 300,
-                },
-                InputCharRun {
-                    input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
-                    count: 200,
-                },
-            ])
-        );
         assert_eq!(
             stats.counts(),
             BTreeMap::from([
-                ("com.apple.keylayout.ABC".into(), 300),
-                ("com.apple.inputmethod.SCIM.ITABC".into(), 200),
+                ("com.apple.keylayout.ABC".into(), 10),
+                ("com.apple.inputmethod.SCIM.ITABC".into(), 10),
             ])
         );
 
         stats.clear_window();
-        assert!(stats.runs.is_empty());
+        assert!(stats.samples.is_empty());
         assert_eq!(stats.total, 0);
     }
 
     #[test]
-    fn char_stats_normalizes_legacy_counts_only_entry_to_empty() {
-        let mut stats = InputCharStats {
-            runs: VecDeque::new(),
+    fn preference_stats_normalizes_empty_entry_and_resets_last_seen() {
+        let mut stats = InputPreferenceStats {
+            samples: VecDeque::new(),
             total: 9,
             last_seen_ms: 1_700_000_000_000,
         };
 
         stats.normalize();
 
-        assert!(stats.runs.is_empty());
+        assert!(stats.samples.is_empty());
         assert_eq!(stats.total, 0);
         assert_eq!(stats.last_seen_ms, 0);
         assert!(stats.counts().is_empty());
+        assert_eq!(stats.trailing_explicit_streak(), None);
     }
 
     #[test]
-    fn record_chars_ignores_invalid_input_and_replaces_on_full_window_burst() {
-        let mut stats = InputCharStats::default();
-        stats.record_chars("", 3, 10);
-        stats.record_chars("   ", 3, 20);
-        stats.record_chars("abc", 0, 30);
-        assert!(stats.runs.is_empty());
+    fn record_preferences_and_trailing_explicit_streak() {
+        let mut stats = InputPreferenceStats::default();
+        stats.record_preference("", true, 10);
+        stats.record_preference("   ", false, 20);
+        stats.record_preferences("abc", 0, true, 30);
+        assert!(stats.samples.is_empty());
         assert_eq!(stats.total, 0);
         assert_eq!(stats.last_seen_ms, 0);
 
-        stats.record_chars("com.apple.keylayout.ABC", 10, 40);
-        stats.record_chars("com.apple.inputmethod.SCIM.ITABC", 600, 50);
-        assert_eq!(
-            stats.runs,
-            VecDeque::from([InputCharRun {
-                input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
-                count: CHAR_WINDOW_CAPACITY,
-            }])
-        );
-        assert_eq!(stats.total, CHAR_WINDOW_CAPACITY);
+        stats.record_preferences("com.apple.keylayout.ABC", 19, false, 40);
+        stats.record_preferences("com.apple.inputmethod.SCIM.ITABC", 2, true, 50);
+        assert_eq!(stats.total, PREFERENCE_WINDOW_CAPACITY);
         assert_eq!(stats.last_seen_ms, 50);
+        assert_eq!(stats.counts()["com.apple.keylayout.ABC"], 18);
+        assert_eq!(stats.counts()["com.apple.inputmethod.SCIM.ITABC"], 2);
+        assert_eq!(
+            stats.trailing_explicit_streak(),
+            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 2))
+        );
+
+        stats.record_preference("com.apple.inputmethod.SCIM.ITABC", false, 60);
+        assert_eq!(stats.trailing_explicit_streak(), None);
+
+        stats.record_preference("com.apple.inputmethod.SCIM.ITABC", true, 70);
+        assert_eq!(
+            stats.trailing_explicit_streak(),
+            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 1))
+        );
+
+        stats.record_preferences("com.apple.inputmethod.SCIM.WBX", 30, true, 80);
+        assert_eq!(stats.total, PREFERENCE_WINDOW_CAPACITY);
+        assert_eq!(
+            stats.trailing_explicit_streak(),
+            Some(("com.apple.inputmethod.SCIM.WBX".into(), PREFERENCE_WINDOW_CAPACITY))
+        );
     }
 
     #[test]
-    fn persisted_config_normalize_drops_empty_stats() {
+    fn persisted_config_normalize_migrates_v1_and_v2_by_clearing_legacy_stats() {
+        for legacy_version in [1, 2] {
+            let mut config = PersistedConfig::default();
+            config.version = legacy_version;
+            config.enabled = false;
+            config.apps.insert(
+                "app.keep".into(),
+                AppEntry {
+                    id: "app.keep".into(),
+                    name: "Keep".into(),
+                    use_count: 12,
+                    last_used_ms: 123,
+                    icon_uri: None,
+                    is_running: true,
+                },
+            );
+            config
+                .rules
+                .insert("app.keep".into(), "com.apple.keylayout.ABC".into());
+            let mut legacy_stats = InputPreferenceStats::default();
+            legacy_stats.record_preferences("com.apple.keylayout.ABC", 5, true, 100);
+            config.stats.insert("app.keep".into(), legacy_stats);
+
+            config.normalize();
+
+            assert_eq!(config.version, CONFIG_VERSION);
+            assert!(!config.enabled);
+            assert!(config.stats.is_empty());
+            assert_eq!(
+                config.rules.get("app.keep").map(String::as_str),
+                Some("com.apple.keylayout.ABC")
+            );
+            assert!(!config.apps["app.keep"].is_running);
+        }
+
         let mut config = PersistedConfig::default();
-        config.version = 1;
         config.stats.insert(
             "app.empty".into(),
-            InputCharStats {
-                runs: VecDeque::new(),
-                total: 9,
+            InputPreferenceStats {
+                samples: VecDeque::new(),
+                total: 3,
                 last_seen_ms: 50,
             },
         );
-        config.stats.insert(
-            "app.valid".into(),
-            InputCharStats {
-                runs: VecDeque::from([
-                    InputCharRun {
-                        input_id: "com.apple.keylayout.ABC".into(),
-                        count: 200,
-                    },
-                    InputCharRun {
-                        input_id: "com.apple.keylayout.ABC".into(),
-                        count: 200,
-                    },
-                    InputCharRun {
-                        input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
-                        count: 200,
-                    },
-                ]),
-                total: 600,
-                last_seen_ms: 100,
-            },
-        );
+        let mut valid_stats = InputPreferenceStats::default();
+        valid_stats.record_preferences("com.apple.keylayout.ABC", 4, false, 100);
+        config.stats.insert("app.valid".into(), valid_stats);
 
         config.normalize();
 
-        assert_eq!(config.version, 2);
+        assert_eq!(config.version, CONFIG_VERSION);
         assert!(!config.stats.contains_key("app.empty"));
         let valid = &config.stats["app.valid"];
-        assert_eq!(valid.total, CHAR_WINDOW_CAPACITY);
-        assert_eq!(valid.counts()["com.apple.keylayout.ABC"], 300);
-        assert_eq!(valid.counts()["com.apple.inputmethod.SCIM.ITABC"], 200);
+        assert_eq!(valid.total, 4);
+        assert_eq!(valid.counts()["com.apple.keylayout.ABC"], 4);
     }
 
     #[test]

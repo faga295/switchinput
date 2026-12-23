@@ -3,11 +3,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
-    ActionResult, AppEntry, AppRowSnapshot, AppSnapshot, HABIT_CHANGE_MIN_CHARS,
-    HABIT_CHANGE_RATIO_DEN, HABIT_CHANGE_RATIO_NUM, InputCharStats, InputSource, KeyEventInfo,
-    PermissionStatus, PersistedConfig, RuleRevision, SyncBackendKind, SyncDocument,
-    SyncRuntimeState, SyncSecretsPresence, SyncSettings, SyncStatusSnapshot,
-    UNCONFIGURED_MIN_CHARS, merge_app_entry, normalized_icon_uri,
+    AUTO_SWITCH_SUPPRESS_MS, ActionResult, AppEntry, AppRowSnapshot, AppSnapshot,
+    EARLY_SWITCH_WINDOW_MS, HABIT_CHANGE_MIN_SAMPLES, HABIT_CHANGE_RATIO_DEN,
+    HABIT_CHANGE_RATIO_NUM, HABIT_OVERRIDE_STREAK_MIN, IMPLICIT_MIN_CHARS, InputPreferenceStats,
+    InputSource, KeyEventInfo, PRE_LEAVE_SWITCH_GUARD_MS, PermissionStatus, PersistedConfig,
+    RuleRevision, SyncBackendKind, SyncDocument, SyncRuntimeState, SyncSecretsPresence,
+    SyncSettings, SyncStatusSnapshot, UNCONFIGURED_MIN_SAMPLES, UNCONFIGURED_RATIO_DEN,
+    UNCONFIGURED_RATIO_NUM, VISIT_IDLE_SETTLE_MS, VISIT_SETTLE_CHARS, merge_app_entry,
+    normalized_icon_uri,
 };
 
 const TOMBSTONE_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1000;
@@ -21,16 +24,44 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppActivationOutcome {
+    pub target_input: Option<String>,
+    pub stats_recorded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AutoSwitchSuppression {
+    target_input_id: String,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPreference {
+    input_id: String,
+    explicit: bool,
+    char_count: u32,
+    typed_any_char: bool,
+    early_switch: bool,
+    last_activity_ms: u64,
+    last_manual_switch_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 struct AppVisit {
     app: AppEntry,
+    entered_at_ms: u64,
+    entry_input_id: Option<String>,
+    settled: bool,
+    pending: Option<PendingPreference>,
+    auto_switch: Option<AutoSwitchSuppression>,
 }
 
 #[derive(Debug, Clone)]
 struct UndoAppSnapshot {
     previous_rule: Option<String>,
     previous_app: Option<AppEntry>,
-    previous_stats: Option<InputCharStats>,
+    previous_stats: Option<InputPreferenceStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +82,7 @@ pub struct SwitchEngine {
     current_input_id: Option<String>,
     current_visit: Option<AppVisit>,
     self_app_id: Option<String>,
+    self_app_active: bool,
     undo_state: Option<UndoState>,
     revision: u64,
     last_error: Option<String>,
@@ -103,6 +135,7 @@ impl SwitchEngine {
             current_input_id: None,
             current_visit: None,
             self_app_id,
+            self_app_active: false,
             undo_state: None,
             revision: 1,
             last_error: None,
@@ -348,7 +381,7 @@ impl SwitchEngine {
         }
     }
 
-    pub fn set_current_input_id(&mut self, input_id: Option<String>) {
+    fn update_current_input_id(&mut self, input_id: Option<String>) {
         if self.current_input_id != input_id {
             self.current_input_id = input_id.clone();
             for source in &mut self.input_sources {
@@ -358,26 +391,78 @@ impl SwitchEngine {
         }
     }
 
+    pub fn on_programmatic_input_source_sync(
+        &mut self,
+        input_id: Option<String>,
+        now_ms: u64,
+        switch_succeeded: bool,
+    ) {
+        let normalized = input_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if switch_succeeded || normalized.is_some() {
+            self.update_current_input_id(normalized.clone());
+        }
+        if self.self_app_active {
+            return;
+        }
+        let Some(visit) = self.current_visit.as_mut() else {
+            return;
+        };
+        if switch_succeeded {
+            let suppressed_target = visit
+                .auto_switch
+                .as_ref()
+                .map(|suppression| suppression.target_input_id.clone())
+                .or_else(|| normalized.clone());
+            if visit.pending.is_none() && !visit.settled && suppressed_target.is_some() {
+                visit.entry_input_id = suppressed_target.clone();
+            }
+            if let Some(target_id) = suppressed_target {
+                visit.auto_switch = Some(AutoSwitchSuppression {
+                    target_input_id: target_id,
+                    expires_at_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
+                });
+            }
+        } else {
+            if normalized.is_some() && visit.pending.is_none() && !visit.settled {
+                visit.entry_input_id = normalized;
+            }
+            visit.auto_switch = None;
+        }
+    }
+
+    pub fn needs_input_source_poll(&self) -> bool {
+        !self.self_app_active
+            && self
+                .current_visit
+                .as_ref()
+                .is_some_and(|visit| !visit.settled)
+    }
+
+    pub fn on_idle_tick(&mut self, now_ms: u64) -> bool {
+        if self.self_app_active {
+            return false;
+        }
+        let should_settle = self
+            .current_visit
+            .as_ref()
+            .and_then(|visit| visit.pending.as_ref())
+            .is_some_and(|pending| {
+                now_ms.saturating_sub(pending.last_activity_ms) >= VISIT_IDLE_SETTLE_MS
+            });
+        if should_settle {
+            self.settle_current_visit(now_ms, false)
+        } else {
+            false
+        }
+    }
+
     pub fn current_input_id(&self) -> Option<&str> {
         self.current_input_id.as_deref()
     }
 
-    pub fn on_app_activated(&mut self, app: AppEntry) -> Option<String> {
-        if app.id.trim().is_empty() {
-            return None;
-        }
-        if self.self_app_id.as_deref() == Some(app.id.as_str()) {
-            if self.current_visit.take().is_some() {
-                self.bump_revision();
-            }
-            return None;
-        }
-        if let Some(visit) = &self.current_visit
-            && visit.app.id == app.id
-        {
-            return None;
-        }
-
+    fn refresh_app_metadata(&mut self, app: &AppEntry) {
         if let Some(existing) = self.config.apps.get_mut(&app.id) {
             if !app.name.trim().is_empty() && existing.name != app.name {
                 existing.name = app.name.clone();
@@ -388,16 +473,219 @@ impl SwitchEngine {
                 existing.icon_uri = Some(icon_uri);
             }
         }
+    }
+
+    pub fn on_app_activated(&mut self, app: AppEntry, now_ms: u64) -> AppActivationOutcome {
+        if app.id.trim().is_empty() {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+        if self.self_app_id.as_deref() == Some(app.id.as_str()) {
+            if !self.self_app_active {
+                self.self_app_active = true;
+                if self.current_visit.is_some() {
+                    self.bump_revision();
+                }
+            }
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+
+        let same_as_current = self
+            .current_visit
+            .as_ref()
+            .is_some_and(|visit| visit.app.id == app.id);
+
+        if self.self_app_active && same_as_current {
+            self.self_app_active = false;
+            self.refresh_app_metadata(&app);
+            let target_input = if self.config.enabled {
+                self.config.rules.get(&app.id).cloned()
+            } else {
+                None
+            };
+            if let Some(visit) = self.current_visit.as_mut() {
+                if !app.name.trim().is_empty() && visit.app.name != app.name {
+                    visit.app.name = app.name;
+                }
+                if normalized_icon_uri(visit.app.icon_uri.as_deref()).is_none()
+                    && let Some(icon_uri) = normalized_icon_uri(app.icon_uri.as_deref())
+                {
+                    visit.app.icon_uri = Some(icon_uri);
+                }
+                if let Some(target_id) = target_input.as_ref() {
+                    visit.auto_switch = Some(AutoSwitchSuppression {
+                        target_input_id: target_id.clone(),
+                        expires_at_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
+                    });
+                    visit.entry_input_id = Some(target_id.clone());
+                }
+            }
+            self.bump_revision();
+            return AppActivationOutcome {
+                target_input,
+                stats_recorded: false,
+            };
+        }
+
+        if !self.self_app_active && same_as_current {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+
+        self.self_app_active = false;
+        let stats_recorded = self.settle_current_visit(now_ms, true);
+        self.refresh_app_metadata(&app);
 
         let target_input = if self.config.enabled {
             self.config.rules.get(&app.id).cloned()
         } else {
             None
         };
+        let entry_input_id = target_input
+            .clone()
+            .or_else(|| self.current_input_id.clone());
+        let auto_switch = target_input.as_ref().map(|target_id| AutoSwitchSuppression {
+            target_input_id: target_id.clone(),
+            expires_at_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
+        });
 
-        self.current_visit = Some(AppVisit { app });
+        self.current_visit = Some(AppVisit {
+            app,
+            entered_at_ms: now_ms,
+            entry_input_id,
+            settled: false,
+            pending: None,
+            auto_switch,
+        });
         self.bump_revision();
-        target_input
+        AppActivationOutcome {
+            target_input,
+            stats_recorded,
+        }
+    }
+
+    pub fn on_input_source_changed(&mut self, input_id: Option<String>, now_ms: u64) -> bool {
+        let new_id = input_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let previous_input_id = self.current_input_id.clone();
+        self.update_current_input_id(new_id.clone());
+
+        if self.self_app_active {
+            return false;
+        }
+        let Some(new_id) = new_id else {
+            return false;
+        };
+        if self
+            .current_visit
+            .as_ref()
+            .is_none_or(|visit| visit.settled)
+        {
+            return false;
+        }
+
+        if let Some(visit) = self.current_visit.as_mut()
+            && let Some(suppression) = visit.auto_switch.clone()
+        {
+            if now_ms <= suppression.expires_at_ms && suppression.target_input_id == new_id {
+                if visit.pending.is_none() {
+                    visit.entry_input_id = Some(new_id);
+                }
+                return false;
+            }
+            visit.auto_switch = None;
+        }
+
+        if previous_input_id.is_none()
+            && let Some(visit) = self.current_visit.as_mut()
+            && visit.entry_input_id.is_none()
+            && visit.pending.is_none()
+        {
+            visit.entry_input_id = Some(new_id);
+            return false;
+        }
+
+        let unchanged = previous_input_id.as_deref() == Some(new_id.as_str())
+            && self
+                .current_visit
+                .as_ref()
+                .and_then(|visit| visit.pending.as_ref())
+                .is_none_or(|pending| pending.input_id == new_id);
+        if unchanged {
+            return false;
+        }
+
+        let pending_is_stale = self
+            .current_visit
+            .as_ref()
+            .and_then(|visit| visit.pending.as_ref())
+            .is_some_and(|pending| {
+                now_ms.saturating_sub(pending.last_activity_ms) >= VISIT_IDLE_SETTLE_MS
+            });
+        if pending_is_stale {
+            let stats_recorded = self.settle_current_visit(now_ms, false);
+            if self
+                .current_visit
+                .as_ref()
+                .is_none_or(|visit| visit.settled)
+            {
+                return stats_recorded;
+            }
+        }
+
+        let Some(visit) = self.current_visit.as_mut() else {
+            return false;
+        };
+        let typed_any_char = visit
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.typed_any_char);
+        if typed_any_char {
+            let same_pending_input = visit
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.input_id == new_id);
+            if !same_pending_input {
+                visit.pending = Some(PendingPreference {
+                    input_id: new_id,
+                    explicit: true,
+                    char_count: 0,
+                    typed_any_char: true,
+                    early_switch: false,
+                    last_activity_ms: now_ms,
+                    last_manual_switch_ms: Some(now_ms),
+                });
+            }
+            return false;
+        }
+
+        if visit.entry_input_id.as_deref() == Some(new_id.as_str()) {
+            visit.pending = None;
+            return false;
+        }
+        let is_early = visit
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.early_switch)
+            || now_ms.saturating_sub(visit.entered_at_ms) <= EARLY_SWITCH_WINDOW_MS;
+        visit.pending = Some(PendingPreference {
+            input_id: new_id,
+            explicit: true,
+            char_count: 0,
+            typed_any_char: false,
+            early_switch: is_early,
+            last_activity_ms: now_ms,
+            last_manual_switch_ms: Some(now_ms),
+        });
+        false
     }
 
     pub fn on_key_event(
@@ -406,28 +694,150 @@ impl SwitchEngine {
         observed_input_id: Option<&str>,
         now_ms: u64,
     ) -> bool {
-        if !key.is_real_char_input() {
+        if !key.is_real_char_input() || self.self_app_active {
             return false;
         }
-
-        let Some(visit_app) = self.current_visit.as_ref().map(|visit| visit.app.clone()) else {
+        if self
+            .current_visit
+            .as_ref()
+            .is_none_or(|visit| visit.settled)
+        {
             return false;
         };
 
-        let input_id = observed_input_id
+        let trimmed_observed = observed_input_id
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty());
+        if let Some(observed) = trimmed_observed
+            && self.current_input_id.as_deref() != Some(observed)
+        {
+            let recorded = self.on_input_source_changed(Some(observed.to_owned()), now_ms);
+            if self
+                .current_visit
+                .as_ref()
+                .is_none_or(|visit| visit.settled)
+            {
+                return recorded;
+            }
+        }
+
+        let input_id = trimmed_observed
             .or(self.current_input_id.as_deref())
             .map(str::to_owned);
         let Some(input_id) = input_id else {
             return false;
         };
 
+        let pending_is_stale = self
+            .current_visit
+            .as_ref()
+            .and_then(|visit| visit.pending.as_ref())
+            .is_some_and(|pending| {
+                now_ms.saturating_sub(pending.last_activity_ms) >= VISIT_IDLE_SETTLE_MS
+            });
+        if pending_is_stale {
+            let recorded = self.settle_current_visit(now_ms, false);
+            if self
+                .current_visit
+                .as_ref()
+                .is_none_or(|visit| visit.settled)
+            {
+                return recorded;
+            }
+        }
+
+        let should_lock_in = {
+            let Some(visit) = self.current_visit.as_mut() else {
+                return false;
+            };
+            match visit.pending.as_mut() {
+                Some(pending) if pending.input_id == input_id => {
+                    pending.char_count = pending.char_count.saturating_add(1);
+                    pending.typed_any_char = true;
+                    pending.last_activity_ms = now_ms;
+                }
+                Some(_) => {
+                    visit.pending = Some(PendingPreference {
+                        input_id,
+                        explicit: true,
+                        char_count: 1,
+                        typed_any_char: true,
+                        early_switch: false,
+                        last_activity_ms: now_ms,
+                        last_manual_switch_ms: Some(now_ms),
+                    });
+                }
+                None => {
+                    visit.pending = Some(PendingPreference {
+                        input_id,
+                        explicit: false,
+                        char_count: 1,
+                        typed_any_char: true,
+                        early_switch: false,
+                        last_activity_ms: now_ms,
+                        last_manual_switch_ms: None,
+                    });
+                }
+            }
+            visit
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.char_count >= VISIT_SETTLE_CHARS)
+        };
+
+        if should_lock_in {
+            return self.settle_current_visit(now_ms, false);
+        }
+        false
+    }
+
+    fn settle_current_visit(&mut self, now_ms: u64, is_leaving: bool) -> bool {
+        let Some((visit_app, pending)) = self.current_visit.as_mut().and_then(|visit| {
+            if visit.settled {
+                return None;
+            }
+            let pending = visit.pending.take()?;
+            Some((visit.app.clone(), pending))
+        }) else {
+            return false;
+        };
+
+        let qualifies = if pending.explicit {
+            if pending.typed_any_char {
+                true
+            } else if pending.early_switch {
+                if is_leaving {
+                    pending.last_manual_switch_ms.is_some_and(|switched_at| {
+                        now_ms.saturating_sub(switched_at) >= PRE_LEAVE_SWITCH_GUARD_MS
+                    })
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            pending.char_count >= IMPLICIT_MIN_CHARS
+        };
+
+        if !qualifies {
+            return false;
+        }
+
+        if let Some(visit) = self.current_visit.as_mut() {
+            visit.settled = true;
+        }
+
         let app_id = visit_app.id.clone();
         let previous_recommended = self
             .recommended_input_for(&app_id)
             .map(|(input_id, _)| input_id);
         let was_unseen = !self.config.apps.contains_key(&app_id);
+        let had_no_samples = self
+            .config
+            .stats
+            .get(&app_id)
+            .is_none_or(|stats| stats.total == 0);
 
         let mut config_app = visit_app;
         config_app.is_running = false;
@@ -439,12 +849,12 @@ impl SwitchEngine {
             .stats
             .entry(app_id.clone())
             .or_default()
-            .record_char(&input_id, now_ms);
+            .record_preference(&pending.input_id, pending.explicit, now_ms);
 
         let next_recommended = self
             .recommended_input_for(&app_id)
             .map(|(input_id, _)| input_id);
-        if previous_recommended != next_recommended || was_unseen {
+        if previous_recommended != next_recommended || was_unseen || had_no_samples {
             self.bump_revision();
         }
         true
@@ -495,21 +905,52 @@ impl SwitchEngine {
     }
 
     fn apply_rule_and_reset_if_conflicting(&mut self, app_id: &str, new_input_id: String) {
-        let conflicts = self
+        let leading_conflicts = self
             .leading_input_for(app_id)
             .is_some_and(|(best_id, _, _)| best_id != new_input_id);
+        let streak_conflicts = self
+            .config
+            .stats
+            .get(app_id)
+            .and_then(InputPreferenceStats::trailing_explicit_streak)
+            .is_some_and(|(streak_id, _)| streak_id != new_input_id);
         self.config.rules.insert(app_id.to_owned(), new_input_id);
-        if conflicts {
+        if leading_conflicts || streak_conflicts {
             self.reset_stats_window(app_id);
         }
     }
 
-    pub fn recommended_input_for(&self, app_id: &str) -> Option<(String, u32)> {
-        let (best_id, best_count, considered_total) = self.leading_input_for(app_id)?;
+    fn clear_pending_for_app(&mut self, app_id: &str) {
+        if let Some(visit) = self.current_visit.as_mut()
+            && visit.app.id == app_id
+        {
+            visit.pending = None;
+        }
+    }
 
+    pub fn recommended_input_for(&self, app_id: &str) -> Option<(String, u32)> {
         if let Some(configured_id) = self.config.rules.get(app_id) {
+            if let Some(stats) = self.config.stats.get(app_id)
+                && let Some((streak_id, streak_len)) = stats.trailing_explicit_streak()
+                && streak_id != *configured_id
+                && streak_len >= HABIT_OVERRIDE_STREAK_MIN
+                && (self.input_sources.is_empty()
+                    || self
+                        .input_sources
+                        .iter()
+                        .any(|source| source.id == streak_id))
+            {
+                let count = stats
+                    .counts()
+                    .get(&streak_id)
+                    .copied()
+                    .unwrap_or(streak_len);
+                return Some((streak_id, count));
+            }
+
+            let (best_id, best_count, considered_total) = self.leading_input_for(app_id)?;
             if &best_id == configured_id
-                || considered_total < HABIT_CHANGE_MIN_CHARS
+                || considered_total < HABIT_CHANGE_MIN_SAMPLES
                 || best_count.saturating_mul(HABIT_CHANGE_RATIO_DEN)
                     < considered_total.saturating_mul(HABIT_CHANGE_RATIO_NUM)
             {
@@ -518,7 +959,12 @@ impl SwitchEngine {
             return Some((best_id, best_count));
         }
 
-        if considered_total >= UNCONFIGURED_MIN_CHARS && best_count > 0 {
+        let (best_id, best_count, considered_total) = self.leading_input_for(app_id)?;
+        if considered_total >= UNCONFIGURED_MIN_SAMPLES
+            && best_count > 0
+            && best_count.saturating_mul(UNCONFIGURED_RATIO_DEN)
+                >= considered_total.saturating_mul(UNCONFIGURED_RATIO_NUM)
+        {
             Some((best_id, best_count))
         } else {
             None
@@ -565,6 +1011,7 @@ impl SwitchEngine {
 
         for (app_id, input_id) in &to_apply {
             self.config.rules.insert(app_id.clone(), input_id.clone());
+            self.clear_pending_for_app(app_id);
             self.record_rule_revision(app_id, Some(input_id.clone()));
         }
         self.bump_revision();
@@ -625,6 +1072,7 @@ impl SwitchEngine {
                 self.record_rule_revision(app_id, None);
             }
         }
+        self.clear_pending_for_app(app_id);
         self.bump_revision();
 
         ActionResult {
@@ -689,6 +1137,7 @@ impl SwitchEngine {
                     self.record_rule_revision(app_id, None);
                 }
             }
+            self.clear_pending_for_app(app_id);
         }
         self.bump_revision();
 
@@ -747,6 +1196,7 @@ impl SwitchEngine {
         self.config.apps.insert(app_id.clone(), entry);
         if let Some(input_id) = normalized_input {
             self.apply_rule_and_reset_if_conflicting(&app_id, input_id.clone());
+            self.clear_pending_for_app(&app_id);
             self.record_rule_revision(&app_id, Some(input_id));
         }
         self.bump_revision();
@@ -817,10 +1267,13 @@ impl SwitchEngine {
         secrets_present: SyncSecretsPresence,
     ) -> AppSnapshot {
         let permission_platform = permission.platform.clone();
-        let active_app_id = self
-            .current_visit
-            .as_ref()
-            .map(|visit| visit.app.id.as_str());
+        let active_app_id = if self.self_app_active {
+            None
+        } else {
+            self.current_visit
+                .as_ref()
+                .map(|visit| visit.app.id.as_str())
+        };
 
         let mut merged_apps = self.discovered_apps.clone();
         for app in self.config.apps.values() {
@@ -943,7 +1396,11 @@ impl SwitchEngine {
             revision: self.revision,
             enabled: self.config.enabled,
             current_input_id: self.current_input_id.clone(),
-            active_app: self.current_visit.as_ref().map(|visit| visit.app.clone()),
+            active_app: if self.self_app_active {
+                None
+            } else {
+                self.current_visit.as_ref().map(|visit| visit.app.clone())
+            },
             input_sources: self.input_sources.clone(),
             rows,
             pending_recommend_count,
@@ -1116,11 +1573,10 @@ pub fn target_summary(settings: &SyncSettings) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
 
     use crate::model::{
-        CHAR_WINDOW_CAPACITY, InputCharRun, InputCharStats,
-        HABIT_CHANGE_MIN_CHARS, UNCONFIGURED_MIN_CHARS,
+        HABIT_CHANGE_MIN_SAMPLES, InputPreferenceStats, PREFERENCE_WINDOW_CAPACITY,
+        PreferenceSample, UNCONFIGURED_MIN_SAMPLES,
     };
 
     fn sample_sources() -> Vec<InputSource> {
@@ -1186,10 +1642,21 @@ mod tests {
         }
     }
 
-    fn stats_from_runs(runs: &[(&str, u32)], last_seen_ms: u64) -> InputCharStats {
-        let mut stats = InputCharStats::default();
+    fn stats_from_samples(runs: &[(&str, u32)], last_seen_ms: u64) -> InputPreferenceStats {
+        let mut stats = InputPreferenceStats::default();
         for (input_id, count) in runs {
-            stats.record_chars(input_id, *count, last_seen_ms);
+            stats.record_preferences(input_id, *count, false, last_seen_ms);
+        }
+        stats
+    }
+
+    fn stats_from_explicit_samples(
+        runs: &[(&str, u32, bool)],
+        last_seen_ms: u64,
+    ) -> InputPreferenceStats {
+        let mut stats = InputPreferenceStats::default();
+        for (input_id, count, explicit) in runs {
+            stats.record_preferences(input_id, *count, *explicit, last_seen_ms);
         }
         stats
     }
@@ -1205,14 +1672,20 @@ mod tests {
     }
 
     #[test]
-    fn records_every_real_char_input_and_filters_autorepeat_and_shortcuts() {
+    fn records_one_preference_per_visit_and_filters_autorepeat_and_shortcuts() {
         let mut engine = SwitchEngine::new(
             PersistedConfig::default(),
             Some("com.switchinput.app".into()),
         );
         engine.sync_input_sources(sample_sources(), Some("com.apple.keylayout.ABC".into()));
 
-        assert_eq!(engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat")), None);
+        assert_eq!(
+            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 1_000),
+            AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            }
+        );
 
         let pinyin = Some("com.apple.inputmethod.SCIM.ITABC");
         assert!(!engine.on_key_event(
@@ -1270,70 +1743,54 @@ mod tests {
             pinyin,
             1004,
         ));
+        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
+        assert_eq!(engine.current_input_id(), Some("com.apple.keylayout.ABC"));
 
-        assert!(engine.on_key_event(char_key(), pinyin, 1010));
-        assert!(engine.on_key_event(char_key(), pinyin, 1020));
-        assert!(engine.on_key_event(
-            char_key(),
-            Some("com.apple.keylayout.ABC"),
-            1030,
-        ));
-        assert!(engine.on_key_event(char_key(), None, 1040));
+        assert!(!engine.on_key_event(char_key(), pinyin, 1010));
+        assert!(!engine.on_key_event(char_key(), pinyin, 1020));
+        assert!(engine.on_idle_tick(4_020));
 
         let stats = engine
             .config()
             .stats
             .get("com.tencent.xinWeChat")
             .expect("stats should be recorded");
-        assert_eq!(stats.total, 4);
+        assert_eq!(stats.total, 1);
         assert_eq!(
-            stats.runs,
-            VecDeque::from([
-                InputCharRun {
-                    input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
-                    count: 2,
-                },
-                InputCharRun {
-                    input_id: "com.apple.keylayout.ABC".into(),
-                    count: 2,
-                },
-            ])
+            stats.samples.back(),
+            Some(&PreferenceSample {
+                input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
+                explicit: true,
+            })
         );
         assert_eq!(
             stats.counts(),
-            BTreeMap::from([
-                ("com.apple.keylayout.ABC".into(), 2),
-                ("com.apple.inputmethod.SCIM.ITABC".into(), 2),
-            ])
+            BTreeMap::from([("com.apple.inputmethod.SCIM.ITABC".into(), 1)])
         );
     }
 
     #[test]
-    fn char_window_evicts_oldest_chars_fifo_at_500() {
+    fn preference_window_evicts_oldest_samples_fifo_at_20() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
         let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
-        engine.sync_input_sources(sample_sources(), Some("com.apple.keylayout.ABC".into()));
-        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"));
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
 
-        for index in 0..300 {
-            assert!(engine.on_key_event(
-                char_key(),
-                Some("com.apple.keylayout.ABC"),
-                index,
-            ));
+        for visit_index in 0..12 {
+            let base = visit_index * 10_000;
+            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), base);
+            assert!(!engine.on_key_event(char_key(), Some(abc), base + 10));
+            assert!(!engine.on_key_event(char_key(), Some(abc), base + 20));
+            assert!(engine.on_idle_tick(base + 3_020));
+            engine.on_app_activated(app("com.apple.Safari", "Safari"), base + 5_000);
         }
-        for index in 0..250 {
-            assert!(engine.on_key_event(
-                char_key(),
-                Some("com.apple.inputmethod.SCIM.ITABC"),
-                1_000 + index,
-            ));
-        }
-        for index in 0..100 {
-            assert!(engine.on_key_event(
-                char_key(),
-                Some("com.apple.inputmethod.SCIM.ITABC"),
-                2_000 + index,
-            ));
+        for visit_index in 0..12 {
+            let base = 200_000 + visit_index * 10_000;
+            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), base);
+            assert!(!engine.on_key_event(char_key(), Some(pinyin), base + 10));
+            assert!(!engine.on_key_event(char_key(), Some(pinyin), base + 20));
+            assert!(engine.on_idle_tick(base + 3_020));
+            engine.on_app_activated(app("com.apple.Safari", "Safari"), base + 5_000);
         }
 
         let stats = engine
@@ -1341,100 +1798,129 @@ mod tests {
             .stats
             .get("com.tencent.xinWeChat")
             .expect("stats should be recorded");
-        assert_eq!(stats.total, CHAR_WINDOW_CAPACITY);
+        assert_eq!(stats.total, PREFERENCE_WINDOW_CAPACITY);
         assert_eq!(
             stats.counts(),
-            BTreeMap::from([
-                ("com.apple.keylayout.ABC".into(), 150),
-                ("com.apple.inputmethod.SCIM.ITABC".into(), 350),
-            ])
-        );
-        assert_eq!(
-            stats.runs,
-            VecDeque::from([
-                InputCharRun {
-                    input_id: "com.apple.keylayout.ABC".into(),
-                    count: 150,
-                },
-                InputCharRun {
-                    input_id: "com.apple.inputmethod.SCIM.ITABC".into(),
-                    count: 350,
-                },
-            ])
+            BTreeMap::from([(abc.into(), 8), (pinyin.into(), 12)])
         );
     }
 
     #[test]
     fn revision_only_bumps_for_new_app_or_recommendation_changes() {
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
         let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
-        engine.sync_input_sources(sample_sources(), Some("com.apple.keylayout.ABC".into()));
-        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"));
+        engine.sync_input_sources(sample_sources(), Some(pinyin.into()));
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 0);
         let after_activation = engine.revision();
 
-        assert!(engine.on_key_event(
-            char_key(),
-            Some("com.apple.inputmethod.SCIM.ITABC"),
-            1,
-        ));
+        assert!(!engine.on_key_event(char_key(), None, 10));
+        assert!(!engine.on_key_event(char_key(), None, 20));
+        assert_eq!(engine.revision(), after_activation);
+        assert!(engine.on_idle_tick(3_020));
         assert_eq!(engine.revision(), after_activation + 1);
 
-        let after_first_key = engine.revision();
-        for index in 0..8 {
-            assert!(engine.on_key_event(
-                char_key(),
-                Some("com.apple.inputmethod.SCIM.ITABC"),
-                10 + index,
-            ));
-            assert_eq!(engine.revision(), after_first_key);
-        }
+        let after_first_sample = engine.revision();
+        engine.on_app_activated(app("com.apple.Safari", "Safari"), 5_000);
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 10_000);
+        let after_reenter = engine.revision();
+        assert!(!engine.on_key_event(char_key(), None, 10_010));
+        assert!(!engine.on_key_event(char_key(), None, 10_020));
+        assert!(engine.on_idle_tick(13_020));
+        assert_eq!(engine.revision(), after_reenter);
         assert_eq!(
             engine.config().stats["com.tencent.xinWeChat"].total,
-            UNCONFIGURED_MIN_CHARS - 1
+            UNCONFIGURED_MIN_SAMPLES - 1
         );
+        assert!(after_reenter > after_first_sample);
 
-        assert!(engine.on_key_event(
-            char_key(),
-            Some("com.apple.inputmethod.SCIM.ITABC"),
-            100,
-        ));
-        assert_eq!(engine.revision(), after_first_key + 1);
+        engine.on_app_activated(app("com.apple.Safari", "Safari"), 15_000);
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 20_000);
+        let before_threshold = engine.revision();
+        assert!(!engine.on_key_event(char_key(), None, 20_010));
+        assert!(!engine.on_key_event(char_key(), None, 20_020));
+        assert!(engine.on_idle_tick(23_020));
+        assert_eq!(engine.revision(), before_threshold + 1);
 
-        let after_threshold = engine.revision();
-        assert!(engine.on_key_event(
-            char_key(),
-            Some("com.apple.inputmethod.SCIM.ITABC"),
-            200,
-        ));
-        assert_eq!(engine.revision(), after_threshold);
+        engine.on_app_activated(app("com.apple.Safari", "Safari"), 25_000);
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 30_000);
+        let after_threshold_enter = engine.revision();
+        assert!(!engine.on_key_event(char_key(), None, 30_010));
+        assert!(!engine.on_key_event(char_key(), None, 30_020));
+        assert!(engine.on_idle_tick(33_020));
+        assert_eq!(engine.revision(), after_threshold_enter);
     }
 
     #[test]
-    fn unconfigured_app_needs_ten_chars_and_prefers_known_input_sources() {
+    fn unconfigured_app_needs_three_samples_70_percent_and_prefers_known_sources() {
         let mut config = PersistedConfig::default();
         config.stats.insert(
             "app.below".into(),
-            stats_from_runs(&[("com.apple.keylayout.ABC", 9)], 100),
+            stats_from_samples(&[("com.apple.keylayout.ABC", 2)], 100),
         );
         config.stats.insert(
-            "app.reached".into(),
-            stats_from_runs(
-                &[("com.apple.inputmethod.SCIM.ITABC", 10)],
-                200,
+            "app.split-50".into(),
+            stats_from_samples(
+                &[
+                    ("com.apple.keylayout.ABC", 2),
+                    ("com.apple.inputmethod.SCIM.ITABC", 2),
+                ],
+                120,
+            ),
+        );
+        config.stats.insert(
+            "app.ratio-67".into(),
+            stats_from_samples(
+                &[
+                    ("com.apple.keylayout.ABC", 2),
+                    ("com.apple.inputmethod.SCIM.ITABC", 1),
+                ],
+                130,
+            ),
+        );
+        config.stats.insert(
+            "app.ratio-60".into(),
+            stats_from_samples(
+                &[
+                    ("com.apple.keylayout.ABC", 6),
+                    ("com.apple.inputmethod.SCIM.ITABC", 4),
+                ],
+                140,
+            ),
+        );
+        config.stats.insert(
+            "app.reached-3-of-3".into(),
+            stats_from_samples(&[("com.apple.inputmethod.SCIM.ITABC", 3)], 200),
+        );
+        config.stats.insert(
+            "app.reached-3-of-4".into(),
+            stats_from_samples(
+                &[
+                    ("com.apple.inputmethod.SCIM.ITABC", 3),
+                    ("com.apple.keylayout.ABC", 1),
+                ],
+                210,
+            ),
+        );
+        config.stats.insert(
+            "app.reached-7-of-10".into(),
+            stats_from_samples(
+                &[
+                    ("com.apple.inputmethod.SCIM.ITABC", 7),
+                    ("com.apple.keylayout.ABC", 3),
+                ],
+                220,
             ),
         );
         config.stats.insert(
             "app.unknown-only".into(),
-            stats_from_runs(
-                &[("com.apple.inputmethod.SCIM.WBX", 12)],
-                300,
-            ),
+            stats_from_samples(&[("com.apple.inputmethod.SCIM.WBX", 4)], 300),
         );
         config.stats.insert(
             "app.mixed".into(),
-            stats_from_runs(
+            stats_from_samples(
                 &[
-                    ("com.apple.inputmethod.SCIM.WBX", 40),
-                    ("com.apple.keylayout.ABC", 10),
+                    ("com.apple.inputmethod.SCIM.WBX", 10),
+                    ("com.apple.keylayout.ABC", 3),
                 ],
                 400,
             ),
@@ -1443,22 +1929,33 @@ mod tests {
         engine.sync_input_sources(sample_sources(), None);
 
         assert_eq!(engine.recommended_input_for("app.below"), None);
+        assert_eq!(engine.recommended_input_for("app.split-50"), None);
+        assert_eq!(engine.recommended_input_for("app.ratio-67"), None);
+        assert_eq!(engine.recommended_input_for("app.ratio-60"), None);
         assert_eq!(
-            engine.recommended_input_for("app.reached"),
-            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 10))
+            engine.recommended_input_for("app.reached-3-of-3"),
+            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 3))
+        );
+        assert_eq!(
+            engine.recommended_input_for("app.reached-3-of-4"),
+            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 3))
+        );
+        assert_eq!(
+            engine.recommended_input_for("app.reached-7-of-10"),
+            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 7))
         );
         assert_eq!(
             engine.recommended_input_for("app.unknown-only"),
-            Some(("com.apple.inputmethod.SCIM.WBX".into(), 12))
+            Some(("com.apple.inputmethod.SCIM.WBX".into(), 4))
         );
         assert_eq!(
             engine.recommended_input_for("app.mixed"),
-            Some(("com.apple.keylayout.ABC".into(), 10))
+            Some(("com.apple.keylayout.ABC".into(), 3))
         );
     }
 
     #[test]
-    fn configured_habit_change_requires_30_chars_and_60_percent() {
+    fn configured_habit_change_requires_6_samples_and_60_percent_or_override_streak() {
         let app_id = "com.microsoft.VSCode";
         let configured = "com.apple.keylayout.ABC";
         let pinyin = "com.apple.inputmethod.SCIM.ITABC";
@@ -1467,7 +1964,7 @@ mod tests {
         below_count.rules.insert(app_id.into(), configured.into());
         below_count
             .stats
-            .insert(app_id.into(), stats_from_runs(&[(pinyin, 29)], 100));
+            .insert(app_id.into(), stats_from_samples(&[(pinyin, 5)], 100));
         let below_count = SwitchEngine::new(below_count, None);
         assert_eq!(below_count.recommended_input_for(app_id), None);
 
@@ -1475,7 +1972,7 @@ mod tests {
         below_ratio.rules.insert(app_id.into(), configured.into());
         below_ratio.stats.insert(
             app_id.into(),
-            stats_from_runs(&[(pinyin, 30), (configured, 22)], 200),
+            stats_from_samples(&[(pinyin, 5), (configured, 4)], 200),
         );
         let below_ratio = SwitchEngine::new(below_ratio, None);
         assert_eq!(below_ratio.recommended_input_for(app_id), None);
@@ -1484,13 +1981,63 @@ mod tests {
         exact_ratio.rules.insert(app_id.into(), configured.into());
         exact_ratio.stats.insert(
             app_id.into(),
-            stats_from_runs(&[(pinyin, 30), (configured, 20)], 300),
+            stats_from_samples(&[(pinyin, 6), (configured, 4)], 300),
         );
         let exact_ratio = SwitchEngine::new(exact_ratio, None);
         assert_eq!(
             exact_ratio.recommended_input_for(app_id),
-            Some((pinyin.into(), HABIT_CHANGE_MIN_CHARS))
+            Some((pinyin.into(), HABIT_CHANGE_MIN_SAMPLES))
         );
+
+        let mut streak_cfg = PersistedConfig::default();
+        streak_cfg.rules.insert(app_id.into(), configured.into());
+        streak_cfg.stats.insert(
+            app_id.into(),
+            stats_from_explicit_samples(
+                &[(configured, 17, false), (pinyin, 3, true)],
+                400,
+            ),
+        );
+        let streak_engine = SwitchEngine::new(streak_cfg, None);
+        assert_eq!(
+            streak_engine.recommended_input_for(app_id),
+            Some((pinyin.into(), 3))
+        );
+
+        let mut broken_cfg = PersistedConfig::default();
+        broken_cfg.rules.insert(app_id.into(), configured.into());
+        broken_cfg.stats.insert(
+            app_id.into(),
+            stats_from_explicit_samples(
+                &[
+                    (configured, 16, false),
+                    (pinyin, 2, true),
+                    (configured, 1, false),
+                    (pinyin, 1, true),
+                ],
+                500,
+            ),
+        );
+        let broken_engine = SwitchEngine::new(broken_cfg, None);
+        assert_eq!(broken_engine.recommended_input_for(app_id), None);
+
+        let mut implicit_break_cfg = PersistedConfig::default();
+        implicit_break_cfg
+            .rules
+            .insert(app_id.into(), configured.into());
+        implicit_break_cfg.stats.insert(
+            app_id.into(),
+            stats_from_explicit_samples(
+                &[
+                    (configured, 16, false),
+                    (pinyin, 3, true),
+                    (pinyin, 1, false),
+                ],
+                600,
+            ),
+        );
+        let implicit_break_engine = SwitchEngine::new(implicit_break_cfg, None);
+        assert_eq!(implicit_break_engine.recommended_input_for(app_id), None);
     }
 
     #[test]
@@ -1501,7 +2048,13 @@ mod tests {
         );
         engine.sync_input_sources(sample_sources(), Some("com.apple.keylayout.ABC".into()));
 
-        assert_eq!(engine.on_app_activated(app("com.switchinput.app", "SwitchInput")), None);
+        assert_eq!(
+            engine.on_app_activated(app("com.switchinput.app", "SwitchInput"), 50),
+            AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            }
+        );
         assert!(!engine.on_key_event(char_key(), Some("com.apple.keylayout.ABC"), 100));
         assert!(engine.config().apps.is_empty());
     }
@@ -1513,14 +2066,18 @@ mod tests {
         engine.set_rule("com.tencent.xinWeChat", Some("com.apple.inputmethod.SCIM.ITABC".into()));
 
         assert_eq!(
-            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat")),
+            engine
+                .on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 100)
+                .target_input,
             Some("com.apple.inputmethod.SCIM.ITABC".into())
         );
 
         engine.set_enabled(false);
-        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"));
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 200);
         assert_eq!(
-            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat")),
+            engine
+                .on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 300)
+                .target_input,
             None
         );
     }
@@ -1533,19 +2090,19 @@ mod tests {
             .insert("com.tencent.xinWeChat".into(), "com.apple.keylayout.ABC".into());
         config.stats.insert(
             "com.tencent.xinWeChat".into(),
-            stats_from_runs(
+            stats_from_samples(
                 &[
-                    ("com.apple.inputmethod.SCIM.ITABC", 40),
-                    ("com.apple.keylayout.ABC", 5),
+                    ("com.apple.inputmethod.SCIM.ITABC", 10),
+                    ("com.apple.keylayout.ABC", 2),
                 ],
                 100,
             ),
         );
         config.stats.insert(
             "com.microsoft.VSCode".into(),
-            stats_from_runs(
+            stats_from_samples(
                 &[
-                    ("com.apple.keylayout.ABC", 10),
+                    ("com.apple.keylayout.ABC", 8),
                     ("com.apple.inputmethod.SCIM.ITABC", 1),
                 ],
                 200,
@@ -1580,7 +2137,7 @@ mod tests {
         );
         assert_eq!(
             engine.recommended_input_for("com.tencent.xinWeChat"),
-            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 40))
+            Some(("com.apple.inputmethod.SCIM.ITABC".into(), 10))
         );
         assert_eq!(engine.snapshot(permission(), true, SyncRuntimeState::Idle, None, None, SyncSecretsPresence::default()).pending_recommend_count, 0);
 
@@ -1597,7 +2154,7 @@ mod tests {
         );
         assert_eq!(
             engine.recommended_input_for("com.microsoft.VSCode"),
-            Some(("com.apple.keylayout.ABC".into(), 10))
+            Some(("com.apple.keylayout.ABC".into(), 8))
         );
     }
 
@@ -1636,11 +2193,11 @@ mod tests {
         let mut config = PersistedConfig::default();
         config.stats.insert(
             "app.conflict".into(),
-            stats_from_runs(&[(pinyin, 40), (abc, 5)], 100),
+            stats_from_samples(&[(pinyin, 10), (abc, 2)], 100),
         );
         config.stats.insert(
             "app.choose-current".into(),
-            stats_from_runs(&[(pinyin, 40), (abc, 5)], 200),
+            stats_from_samples(&[(pinyin, 10), (abc, 2)], 200),
         );
         let mut engine = SwitchEngine::new(config, None);
         engine.sync_input_sources(sample_sources(), None);
@@ -1655,23 +2212,23 @@ mod tests {
         assert!(!engine.config().rules.contains_key("app.conflict"));
         assert_eq!(
             engine.recommended_input_for("app.conflict"),
-            Some((pinyin.into(), 40))
+            Some((pinyin.into(), 10))
         );
 
         engine.set_rule("app.choose-current", Some(pinyin.into()));
         assert_eq!(
             engine.config().stats["app.choose-current"].total,
-            45
+            12
         );
         assert_eq!(engine.recommended_input_for("app.choose-current"), None);
         engine.set_rule("app.choose-current", None);
         assert_eq!(
             engine.config().stats["app.choose-current"].total,
-            45
+            12
         );
         assert_eq!(
             engine.recommended_input_for("app.choose-current"),
-            Some((pinyin.into(), 40))
+            Some((pinyin.into(), 10))
         );
     }
 
@@ -1683,7 +2240,7 @@ mod tests {
         for app_id in ["app.one", "app.two"] {
             config.stats.insert(
                 app_id.into(),
-                stats_from_runs(&[(pinyin, 40), (abc, 5)], 100),
+                stats_from_samples(&[(pinyin, 10), (abc, 2)], 100),
             );
         }
         let mut engine = SwitchEngine::new(config, None);
@@ -1704,11 +2261,11 @@ mod tests {
         assert_eq!(engine.undo().updated, 1);
         assert_eq!(
             engine.recommended_input_for("app.one"),
-            Some((pinyin.into(), 40))
+            Some((pinyin.into(), 10))
         );
         assert_eq!(
             engine.recommended_input_for("app.two"),
-            Some((pinyin.into(), 40))
+            Some((pinyin.into(), 10))
         );
     }
 
@@ -1778,7 +2335,7 @@ mod tests {
         );
         config.stats.insert(
             "com.example.app".into(),
-            stats_from_runs(&[("com.apple.keylayout.ABC", 5)], 900),
+            stats_from_samples(&[("com.apple.keylayout.ABC", 5)], 900),
         );
         let mut engine = SwitchEngine::new(config, None);
         engine.sync_discovered_apps(vec![app_with_usage(
@@ -1940,22 +2497,28 @@ mod tests {
         );
 
         let mut engine = SwitchEngine::new(config, None);
-        engine.on_app_activated(AppEntry {
-            id: "app.backfill".into(),
-            name: "Backfill".into(),
-            use_count: 0,
-            last_used_ms: 0,
-            icon_uri: Some("file:///backfilled@2x.png".into()),
-            is_running: false,
-        });
-        engine.on_app_activated(AppEntry {
-            id: "app.existing".into(),
-            name: "Existing".into(),
-            use_count: 0,
-            last_used_ms: 0,
-            icon_uri: Some("file:///replacement@2x.png".into()),
-            is_running: false,
-        });
+        engine.on_app_activated(
+            AppEntry {
+                id: "app.backfill".into(),
+                name: "Backfill".into(),
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri: Some("file:///backfilled@2x.png".into()),
+                is_running: false,
+            },
+            100,
+        );
+        engine.on_app_activated(
+            AppEntry {
+                id: "app.existing".into(),
+                name: "Existing".into(),
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri: Some("file:///replacement@2x.png".into()),
+                is_running: false,
+            },
+            200,
+        );
 
         assert_eq!(
             engine
@@ -1998,35 +2561,35 @@ mod tests {
         }
         config.stats.insert(
             "t0.habit".into(),
-            stats_from_runs(&[(pinyin, 40), (abc, 5)], 100),
+            stats_from_samples(&[(pinyin, 10), (abc, 2)], 100),
         );
         config.stats.insert(
             "t0.input-recent".into(),
-            stats_from_runs(&[(abc, 10)], 200),
+            stats_from_samples(&[(abc, 10)], 200),
         );
         config.stats.insert(
             "t0.input-old".into(),
-            stats_from_runs(&[(abc, 10)], 100),
+            stats_from_samples(&[(abc, 10)], 100),
         );
         config.stats.insert(
             "t0.input-five".into(),
-            stats_from_runs(&[(abc, 5)], 999),
+            stats_from_samples(&[(abc, 5)], 999),
         );
         config.stats.insert(
             "t1.rec-high".into(),
-            stats_from_runs(&[(pinyin, 10)], 500),
+            stats_from_samples(&[(pinyin, 10)], 500),
         );
         config.stats.insert(
             "t1.rec-low".into(),
-            stats_from_runs(&[(pinyin, 10)], 400),
+            stats_from_samples(&[(pinyin, 10)], 400),
         );
         config.stats.insert(
             "t1.input-8".into(),
-            stats_from_runs(&[(abc, 8)], 300),
+            stats_from_samples(&[(abc, 8)], 300),
         );
         config.stats.insert(
             "t1.input-3-high-use".into(),
-            stats_from_runs(&[(abc, 3)], 600),
+            stats_from_samples(&[(abc, 2)], 600),
         );
 
         let mut engine = SwitchEngine::new(config, None);
@@ -2092,7 +2655,7 @@ mod tests {
                 .expect("row should exist")
         };
         assert_eq!(row("t0.habit").use_count, 1);
-        assert_eq!(row("t0.habit").total_samples, 45);
+        assert_eq!(row("t0.habit").total_samples, 12);
         assert_eq!(
             row("t0.habit").recommended_input_id.as_deref(),
             Some(pinyin)
@@ -2103,7 +2666,7 @@ mod tests {
     }
 
     #[test]
-    fn self_activation_clears_current_visit_and_retriggers_return_auto_switch() {
+    fn self_activation_hides_active_app_preserves_settled_visit_and_retriggers_rule() {
         let abc = "com.apple.keylayout.ABC";
         let pinyin = "com.apple.inputmethod.SCIM.ITABC";
         let mut engine = SwitchEngine::new(
@@ -2114,23 +2677,61 @@ mod tests {
         engine.set_rule("com.tencent.xinWeChat", Some(pinyin.into()));
 
         assert_eq!(
-            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat")),
+            engine
+                .on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 1_000)
+                .target_input,
             Some(pinyin.into())
         );
+        engine.on_programmatic_input_source_sync(Some(pinyin.into()), 1_005, true);
+        for offset in 0..6 {
+            engine.on_key_event(char_key(), None, 1_100 + offset * 10);
+        }
+        assert_eq!(engine.config().stats["com.tencent.xinWeChat"].total, 1);
+
         let rev_before_self = engine.revision();
         assert_eq!(
-            engine.on_app_activated(app("com.switchinput.app", "SwitchInput")),
-            None
+            engine.on_app_activated(app("com.switchinput.app", "SwitchInput"), 2_000),
+            AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            }
         );
         assert_eq!(engine.revision(), rev_before_self + 1);
+        let snap_in_self = engine.snapshot(
+            permission(),
+            true,
+            SyncRuntimeState::Idle,
+            None,
+            None,
+            SyncSecretsPresence::default(),
+        );
+        assert_eq!(snap_in_self.active_app, None);
+        assert!(snap_in_self.rows.iter().all(|row| !row.is_active));
 
-        assert!(!engine.on_key_event(char_key(), Some(abc), 1_000));
-        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
+        assert!(!engine.on_key_event(char_key(), Some(abc), 2_100));
+        assert_eq!(engine.config().stats["com.tencent.xinWeChat"].total, 1);
 
         assert_eq!(
-            engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat")),
+            engine
+                .on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 3_000)
+                .target_input,
             Some(pinyin.into())
         );
+        engine.on_programmatic_input_source_sync(Some(pinyin.into()), 3_005, true);
+        assert!(!engine.on_input_source_changed(Some(abc.into()), 3_100));
+        for offset in 0..6 {
+            assert!(!engine.on_key_event(char_key(), Some(abc), 3_200 + offset * 10));
+        }
+        assert!(!engine.on_idle_tick(10_000));
+        assert_eq!(engine.config().stats["com.tencent.xinWeChat"].total, 1);
+
+        engine.on_app_activated(app("com.switchinput.app", "SwitchInput"), 11_000);
+        let switch_to_other = engine.on_app_activated(app("com.apple.Safari", "Safari"), 12_000);
+        assert!(!switch_to_other.stats_recorded);
+        assert!(!engine.on_key_event(char_key(), Some(abc), 12_100));
+        assert!(!engine.on_key_event(char_key(), Some(abc), 12_110));
+        assert!(engine.on_idle_tick(15_110));
+        assert_eq!(engine.config().stats["com.apple.Safari"].total, 1);
     }
 
     #[test]
@@ -2141,31 +2742,35 @@ mod tests {
         let mut config = PersistedConfig::default();
         config
             .stats
-            .insert("app.single".into(), stats_from_runs(&[(pinyin, 20)], 100));
+            .insert("app.single".into(), stats_from_samples(&[(pinyin, 5)], 100));
         config
             .stats
-            .insert("app.batch".into(), stats_from_runs(&[(pinyin, 20)], 100));
+            .insert("app.batch".into(), stats_from_samples(&[(pinyin, 5)], 100));
         config
             .stats
-            .insert("app.added".into(), stats_from_runs(&[(pinyin, 40)], 100));
+            .insert("app.added".into(), stats_from_samples(&[(pinyin, 10)], 100));
+        config.stats.insert(
+            "app.streak".into(),
+            stats_from_explicit_samples(&[(abc, 10, false), (pinyin, 2, true)], 100),
+        );
         let mut engine = SwitchEngine::new(config, None);
         engine.sync_input_sources(sample_sources(), None);
 
         assert_eq!(
             engine.recommended_input_for("app.single"),
-            Some((pinyin.into(), 20))
+            Some((pinyin.into(), 5))
         );
         engine.set_rule("app.single", Some(abc.into()));
         assert!(!engine.config().stats.contains_key("app.single"));
-        engine.on_app_activated(app("app.single", "Single"));
-        for offset in 0..10 {
-            assert!(engine.on_key_event(char_key(), Some(pinyin), 200 + offset));
-        }
+        engine.on_app_activated(app("app.single", "Single"), 200);
+        engine.on_key_event(char_key(), Some(pinyin), 210);
+        engine.on_key_event(char_key(), Some(pinyin), 220);
+        assert!(engine.on_idle_tick(3_220));
         assert_eq!(engine.recommended_input_for("app.single"), None);
         assert_eq!(engine.undo().updated, 1);
         assert_eq!(
             engine.recommended_input_for("app.single"),
-            Some((pinyin.into(), 20))
+            Some((pinyin.into(), 5))
         );
 
         engine.batch_set_rule(&["app.batch".into()], Some(abc.into()));
@@ -2173,7 +2778,7 @@ mod tests {
         assert_eq!(engine.undo().updated, 1);
         assert_eq!(
             engine.recommended_input_for("app.batch"),
-            Some((pinyin.into(), 20))
+            Some((pinyin.into(), 5))
         );
 
         engine.add_app(app("app.added", "Added"), Some(abc.into()));
@@ -2182,12 +2787,19 @@ mod tests {
         assert_eq!(engine.undo().updated, 1);
         assert_eq!(
             engine.recommended_input_for("app.added"),
-            Some((pinyin.into(), 40))
+            Some((pinyin.into(), 10))
         );
+
+        engine.on_app_activated(app("app.streak", "Streak"), 5_000);
+        engine.on_input_source_changed(Some(pinyin.into()), 5_100);
+        engine.set_rule("app.streak", Some(abc.into()));
+        assert!(!engine.config().stats.contains_key("app.streak"));
+        assert!(!engine.on_idle_tick(10_000));
+        assert!(!engine.config().stats.contains_key("app.streak"));
     }
 
     #[test]
-    fn configured_habit_change_uses_total_chars_for_30_char_threshold() {
+    fn configured_habit_change_uses_total_samples_for_6_sample_threshold() {
         let app_id = "com.microsoft.VSCode";
         let configured = "com.apple.keylayout.ABC";
         let pinyin = "com.apple.inputmethod.SCIM.ITABC";
@@ -2195,16 +2807,18 @@ mod tests {
         let case = |runs: &[(&str, u32)]| {
             let mut config = PersistedConfig::default();
             config.rules.insert(app_id.into(), configured.into());
-            config.stats.insert(app_id.into(), stats_from_runs(runs, 100));
+            config
+                .stats
+                .insert(app_id.into(), stats_from_samples(runs, 100));
             let mut engine = SwitchEngine::new(config, None);
             engine.sync_input_sources(sample_sources(), None);
             engine.recommended_input_for(app_id)
         };
 
-        assert_eq!(case(&[(pinyin, 24), (configured, 6)]), Some((pinyin.into(), 24)));
-        assert_eq!(case(&[(pinyin, 18), (configured, 12)]), Some((pinyin.into(), 18)));
-        assert_eq!(case(&[(pinyin, 17), (configured, 13)]), None);
-        assert_eq!(case(&[(pinyin, 29)]), None);
+        assert_eq!(case(&[(pinyin, 5), (configured, 1)]), Some((pinyin.into(), 5)));
+        assert_eq!(case(&[(pinyin, 4), (configured, 2)]), Some((pinyin.into(), 4)));
+        assert_eq!(case(&[(pinyin, 3), (configured, 3)]), None);
+        assert_eq!(case(&[(pinyin, 5)]), None);
     }
 
     #[test]
@@ -2410,7 +3024,7 @@ mod tests {
 
         engine.config.stats.insert(
             "app.recommended".into(),
-            stats_from_runs(&[("ime.recommended", 12)], 20_000),
+            stats_from_samples(&[("ime.recommended", 5)], 20_000),
         );
         let applied = engine.apply_recommended_all();
         assert_eq!(applied.updated, 1);
@@ -2540,5 +3154,289 @@ mod tests {
             target_summary(&settings).as_deref(),
             Some("webdav://dav.example.com/dav")
         );
+    }
+
+    #[test]
+    fn early_manual_switch_respects_pre_leave_guard_and_idle_settle() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 1_000);
+        assert!(!engine.on_input_source_changed(Some(pinyin.into()), 1_500));
+        let too_soon = engine.on_app_activated(app("com.apple.Safari", "Safari"), 2_200);
+        assert!(!too_soon.stats_recorded);
+        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
+
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 3_000);
+        engine.on_input_source_changed(Some(abc.into()), 3_200);
+        let dwell_ok = engine.on_app_activated(app("com.apple.Safari", "Safari"), 4_200);
+        assert!(dwell_ok.stats_recorded);
+        assert_eq!(
+            engine.config().stats["com.tencent.xinWeChat"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: abc.into(),
+                explicit: true,
+            })
+        );
+
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 10_000);
+        engine.on_input_source_changed(Some(pinyin.into()), 10_500);
+        assert!(!engine.on_idle_tick(13_499));
+        assert!(engine.on_idle_tick(13_500));
+        assert_eq!(engine.config().stats["com.tencent.xinWeChat"].total, 2);
+    }
+
+    #[test]
+    fn late_manual_switch_ignored_without_typing_but_recorded_when_typed() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 1_000);
+        assert!(!engine.on_input_source_changed(Some(pinyin.into()), 6_100));
+        assert!(!engine.on_idle_tick(9_200));
+        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
+
+        engine.on_input_source_changed(Some(abc.into()), 10_000);
+        let leave_late = engine.on_app_activated(app("com.apple.Safari", "Safari"), 15_000);
+        assert!(!leave_late.stats_recorded);
+        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
+
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 20_000);
+        engine.on_input_source_changed(Some(pinyin.into()), 26_000);
+        assert!(!engine.on_key_event(char_key(), None, 26_100));
+        let leave_after_type = engine.on_app_activated(app("com.apple.Safari", "Safari"), 26_300);
+        assert!(leave_after_type.stats_recorded);
+        assert_eq!(
+            engine.config().stats["com.tencent.xinWeChat"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: pinyin.into(),
+                explicit: true,
+            })
+        );
+    }
+
+    #[test]
+    fn cycling_multiple_imes_records_final_and_toggle_back_records_nothing() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let japanese = "com.apple.inputmethod.Kotoeri.Japanese";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+
+        engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 1_000);
+        engine.on_input_source_changed(Some(pinyin.into()), 1_200);
+        engine.on_input_source_changed(Some(japanese.into()), 1_500);
+        assert!(engine.on_idle_tick(4_500));
+        assert_eq!(engine.config().stats["com.tencent.xinWeChat"].total, 1);
+        assert_eq!(
+            engine.config().stats["com.tencent.xinWeChat"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: japanese.into(),
+                explicit: true,
+            })
+        );
+
+        engine.on_app_activated(app("com.apple.Safari", "Safari"), 10_000);
+        engine.on_input_source_changed(Some(abc.into()), 10_200);
+        engine.on_input_source_changed(Some(pinyin.into()), 10_400);
+        engine.on_input_source_changed(Some(japanese.into()), 10_600);
+        assert!(!engine.on_idle_tick(15_000));
+        assert!(!engine.config().stats.contains_key("com.apple.Safari"));
+    }
+
+    #[test]
+    fn opening_correction_after_fast_typing_records_corrected_explicit_preference() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(pinyin.into()));
+
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 1_000);
+        for offset in 0..3 {
+            assert!(!engine.on_key_event(char_key(), None, 1_100 + offset * 50));
+        }
+        assert!(!engine.on_input_source_changed(Some(abc.into()), 1_300));
+        let quick_leave = engine.on_app_activated(app("com.apple.Safari", "Safari"), 1_600);
+        assert!(quick_leave.stats_recorded);
+        assert_eq!(
+            engine.config().stats["com.microsoft.VSCode"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: abc.into(),
+                explicit: true,
+            })
+        );
+
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 5_000);
+        engine.on_input_source_changed(Some(pinyin.into()), 5_050);
+        for offset in 0..3 {
+            assert!(!engine.on_key_event(char_key(), None, 5_100 + offset * 50));
+        }
+        assert!(!engine.on_input_source_changed(Some(abc.into()), 5_300));
+        for offset in 0..4 {
+            assert!(!engine.on_key_event(char_key(), None, 5_400 + offset * 50));
+        }
+        assert!(engine.on_idle_tick(8_600));
+        assert_eq!(engine.config().stats["com.microsoft.VSCode"].total, 2);
+        assert_eq!(
+            engine.config().stats["com.microsoft.VSCode"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: abc.into(),
+                explicit: true,
+            })
+        );
+
+        engine.on_app_activated(app("app.chat", "Chat"), 10_000);
+        engine.on_input_source_changed(Some(abc.into()), 10_050);
+        for offset in 0..5 {
+            assert!(!engine.on_key_event(char_key(), None, 10_100 + offset * 40));
+        }
+        assert!(!engine.on_input_source_changed(Some(pinyin.into()), 10_350));
+        assert!(!engine.on_key_event(char_key(), None, 10_400));
+        assert!(!engine.on_key_event(char_key(), None, 10_440));
+        assert!(engine.on_idle_tick(13_440));
+        assert_eq!(
+            engine.config().stats["app.chat"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: pinyin.into(),
+                explicit: true,
+            })
+        );
+    }
+
+    #[test]
+    fn single_key_noise_is_discarded_without_locking_visit() {
+        let abc = "com.apple.keylayout.ABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+
+        engine.on_app_activated(app("com.apple.Terminal", "Terminal"), 1_000);
+        assert!(!engine.on_key_event(char_key(), None, 1_100));
+        assert!(!engine.on_idle_tick(4_200));
+        assert!(!engine.config().stats.contains_key("com.apple.Terminal"));
+
+        assert!(!engine.on_key_event(char_key(), None, 5_000));
+        assert!(!engine.on_key_event(char_key(), None, 5_050));
+        assert!(engine.on_idle_tick(8_050));
+        assert_eq!(engine.config().stats["com.apple.Terminal"].total, 1);
+        assert_eq!(
+            engine.config().stats["com.apple.Terminal"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: abc.into(),
+                explicit: false,
+            })
+        );
+
+        engine.on_app_activated(app("com.apple.Safari", "Safari"), 10_000);
+        assert!(!engine.on_key_event(char_key(), None, 10_100));
+        let leave_noise = engine.on_app_activated(app("com.apple.Terminal", "Terminal"), 10_500);
+        assert!(!leave_noise.stats_recorded);
+        assert!(!engine.config().stats.contains_key("com.apple.Safari"));
+    }
+
+    #[test]
+    fn visit_locks_in_at_six_chars_and_ignores_mid_session_switch() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 1_000);
+        for offset in 0..5 {
+            assert!(!engine.on_key_event(char_key(), None, 1_100 + offset * 20));
+        }
+        assert!(!engine.config().stats.contains_key("com.microsoft.VSCode"));
+        assert!(engine.on_key_event(char_key(), None, 1_200));
+        assert_eq!(engine.config().stats["com.microsoft.VSCode"].total, 1);
+
+        assert!(!engine.on_input_source_changed(Some(pinyin.into()), 1_300));
+        for offset in 0..200 {
+            assert!(!engine.on_key_event(char_key(), Some(pinyin), 1_350 + offset));
+        }
+        assert!(!engine.on_idle_tick(10_000));
+        let leave = engine.on_app_activated(app("com.apple.Safari", "Safari"), 12_000);
+        assert!(!leave.stats_recorded);
+
+        let stats = &engine.config().stats["com.microsoft.VSCode"];
+        assert_eq!(stats.total, 1);
+        assert_eq!(
+            stats.samples.back(),
+            Some(&PreferenceSample {
+                input_id: abc.into(),
+                explicit: false,
+            })
+        );
+    }
+
+    #[test]
+    fn programmatic_auto_switch_echo_is_suppressed_but_manual_override_records() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+        engine.set_rule("com.tencent.xinWeChat", Some(pinyin.into()));
+
+        let enter = engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 1_000);
+        assert_eq!(enter.target_input.as_deref(), Some(pinyin));
+        engine.on_programmatic_input_source_sync(Some(pinyin.into()), 1_005, true);
+        assert!(!engine.on_input_source_changed(Some(pinyin.into()), 1_100));
+        assert!(!engine.on_idle_tick(5_000));
+        let leave_browse = engine.on_app_activated(app("com.apple.Safari", "Safari"), 6_000);
+        assert!(!leave_browse.stats_recorded);
+        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
+
+        let reenter = engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 10_000);
+        assert_eq!(reenter.target_input.as_deref(), Some(pinyin));
+        engine.on_programmatic_input_source_sync(Some(pinyin.into()), 10_005, true);
+        assert!(!engine.on_input_source_changed(Some(abc.into()), 10_100));
+        assert!(engine.on_idle_tick(13_100));
+        assert_eq!(
+            engine.config().stats["com.tencent.xinWeChat"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: abc.into(),
+                explicit: true,
+            })
+        );
+    }
+
+    #[test]
+    fn initial_unknown_input_source_does_not_classify_first_key_as_explicit_switch() {
+        let abc = "com.apple.keylayout.ABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.on_app_activated(app("com.apple.Safari", "Safari"), 1_000);
+
+        assert!(!engine.on_key_event(char_key(), Some(abc), 1_100));
+        assert!(!engine.on_idle_tick(4_200));
+        assert!(!engine.config().stats.contains_key("com.apple.Safari"));
+
+        assert!(!engine.on_key_event(char_key(), Some(abc), 5_000));
+        assert!(!engine.on_key_event(char_key(), Some(abc), 5_100));
+        assert!(engine.on_idle_tick(8_200));
+        assert_eq!(
+            engine.config().stats["com.apple.Safari"].samples.back(),
+            Some(&PreferenceSample {
+                input_id: abc.into(),
+                explicit: false,
+            })
+        );
+    }
+
+    #[test]
+    fn async_programmatic_sync_preserves_target_suppression_when_query_returns_previous_ime() {
+        let abc = "com.apple.keylayout.ABC";
+        let pinyin = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(abc.into()));
+        engine.set_rule("com.tencent.xinWeChat", Some(pinyin.into()));
+
+        let enter = engine.on_app_activated(app("com.tencent.xinWeChat", "WeChat"), 1_000);
+        assert_eq!(enter.target_input.as_deref(), Some(pinyin));
+        engine.on_programmatic_input_source_sync(Some(abc.into()), 1_005, true);
+        assert!(!engine.on_input_source_changed(Some(pinyin.into()), 1_060));
+        assert!(!engine.on_idle_tick(5_000));
+        assert!(!engine.config().stats.contains_key("com.tencent.xinWeChat"));
     }
 }
