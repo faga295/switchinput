@@ -471,6 +471,13 @@ impl BridgeInner {
                             }
                         }
                     }
+                } else if outcome.needs_entry_input_sync
+                    && !backend_ref.pushes_input_source_changes()
+                {
+                    let actual = backend_ref.current_input_source_id();
+                    if let Ok(mut engine) = engine_ref.lock() {
+                        engine.on_programmatic_input_source_sync(actual, now_ms(), false);
+                    }
                 }
             }
             PlatformEvent::InputSourceChanged(input_id) => {
@@ -2278,5 +2285,149 @@ mod tests {
         assert!(!persisted.contains("TOPSECRET_SAS"));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn make_polling_bridge(
+        suffix: &str,
+        initial_current: &str,
+        frontmost: AppEntry,
+    ) -> (std::path::PathBuf, Arc<EventBackend>, Arc<BridgeInner>) {
+        let path = temp_config_path(suffix);
+        let storage = ConfigStorage::new(path.clone());
+        let backend = Arc::new(EventBackend::new(
+            Some(initial_current.into()),
+            Some(frontmost),
+        ));
+        backend
+            .pushes_input_changes
+            .store(false, Ordering::SeqCst);
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            Some(storage.clone()),
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend: backend.clone(),
+            storage: Some(storage),
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+        inner.start_monitor();
+        (path, backend, inner)
+    }
+
+    #[test]
+    fn polling_backend_syncs_entry_input_on_unconfigured_app_activation() {
+        let en = "hkl:00000409";
+        let zh = "hkl:00000804:native";
+        let key = KeyEventInfo {
+            is_char_key: true,
+            has_cmd: false,
+            has_ctrl: false,
+            has_alt: false,
+            is_autorepeat: false,
+        };
+
+        let mut vscode = app_entry("com.microsoft.VSCode", "VS Code", 0);
+        vscode.is_running = true;
+        let (path_a, backend_a, inner_a) =
+            make_polling_bridge("poll-entry-silent", en, vscode.clone());
+        let cb_a = backend_a.callback();
+        *backend_a.current.lock().expect("current lock") = Some(zh.into());
+        cb_a(PlatformEvent::AppActivated(app_entry(
+            "com.tencent.xinWeChat",
+            "WeChat",
+            0,
+        )));
+        cb_a(PlatformEvent::IdleTick);
+        std::thread::sleep(Duration::from_millis(1_150));
+        cb_a(PlatformEvent::AppActivated(app_entry(
+            "com.apple.Safari",
+            "Safari",
+            0,
+        )));
+        assert!(
+            !inner_a
+                .engine
+                .lock()
+                .expect("engine lock")
+                .config()
+                .stats
+                .contains_key("com.tencent.xinWeChat")
+        );
+        drop(inner_a);
+        let _ = std::fs::remove_file(path_a);
+
+        let (path_b, backend_b, inner_b) =
+            make_polling_bridge("poll-entry-switch", en, vscode.clone());
+        let cb_b = backend_b.callback();
+        *backend_b.current.lock().expect("current lock") = Some(zh.into());
+        cb_b(PlatformEvent::AppActivated(app_entry(
+            "com.tencent.xinWeChat",
+            "WeChat",
+            0,
+        )));
+        cb_b(PlatformEvent::IdleTick);
+        *backend_b.current.lock().expect("current lock") = Some(en.into());
+        cb_b(PlatformEvent::IdleTick);
+        std::thread::sleep(Duration::from_millis(1_150));
+        cb_b(PlatformEvent::AppActivated(app_entry(
+            "com.apple.Safari",
+            "Safari",
+            0,
+        )));
+        assert_eq!(
+            inner_b
+                .engine
+                .lock()
+                .expect("engine lock")
+                .config()
+                .stats["com.tencent.xinWeChat"]
+                .samples
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![crate::model::PreferenceSample {
+                input_id: en.into(),
+                explicit: true,
+            }]
+        );
+        drop(inner_b);
+        let _ = std::fs::remove_file(path_b);
+
+        let (path_c, backend_c, inner_c) = make_polling_bridge("poll-entry-single-key", en, vscode);
+        let cb_c = backend_c.callback();
+        *backend_c.current.lock().expect("current lock") = Some(zh.into());
+        cb_c(PlatformEvent::AppActivated(app_entry(
+            "com.tencent.xinWeChat",
+            "WeChat",
+            0,
+        )));
+        cb_c(PlatformEvent::KeyPressed(key));
+        cb_c(PlatformEvent::AppActivated(app_entry(
+            "com.apple.Safari",
+            "Safari",
+            0,
+        )));
+        assert!(
+            !inner_c
+                .engine
+                .lock()
+                .expect("engine lock")
+                .config()
+                .stats
+                .contains_key("com.tencent.xinWeChat")
+        );
+        drop(inner_c);
+        let _ = std::fs::remove_file(path_c);
     }
 }
