@@ -18,14 +18,10 @@ export interface ResolvePopoverOriginOptions {
 function containsPoint(bounds: Bounds, x: number, y: number): boolean {
   return (
     x >= bounds.origin.x &&
-    x <= bounds.origin.x + bounds.size.width &&
+    x < bounds.origin.x + bounds.size.width &&
     y >= bounds.origin.y &&
-    y <= bounds.origin.y + bounds.size.height
+    y < bounds.origin.y + bounds.size.height
   );
-}
-
-function containsX(bounds: Bounds, x: number): boolean {
-  return x >= bounds.origin.x && x <= bounds.origin.x + bounds.size.width;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -35,7 +31,7 @@ function clamp(value: number, min: number, max: number): number {
 function pickTargetDisplay(
   anchorBounds: Bounds | null,
   displays: readonly Display[],
-): Display | null {
+): { display: Display; matchedAnchor: boolean } | null {
   if (displays.length === 0) return null;
   if (anchorBounds) {
     const anchorCenterX = anchorBounds.origin.x + anchorBounds.size.width / 2;
@@ -43,28 +39,27 @@ function pickTargetDisplay(
     const exact = displays.find((display) =>
       containsPoint(display.bounds, anchorCenterX, anchorCenterY),
     );
-    if (exact) return exact;
-    const horizontal = displays.find((display) =>
-      containsX(display.bounds, anchorCenterX),
-    );
-    if (horizontal) return horizontal;
+    if (exact) {
+      return { display: exact, matchedAnchor: true };
+    }
   }
-  return displays.find((display) => display.primary) ?? displays[0] ?? null;
+  const fallback = displays.find((display) => display.primary) ?? displays[0] ?? null;
+  return fallback ? { display: fallback, matchedAnchor: false } : null;
 }
 
 export function resolvePopoverOrigin(
   options: ResolvePopoverOriginOptions,
 ): Point | null {
-  const targetDisplay = pickTargetDisplay(options.anchorBounds, options.displays);
-  if (!targetDisplay) return null;
+  const target = pickTargetDisplay(options.anchorBounds, options.displays);
+  if (!target) return null;
 
-  const visible = targetDisplay.visibleBounds;
+  const visible = target.display.visibleBounds;
   const gap = options.gap ?? POPOVER_GAP;
   const margin = options.margin ?? POPOVER_SCREEN_MARGIN;
 
   let rawX: number;
   let rawY: number;
-  if (options.anchorBounds) {
+  if (options.anchorBounds && target.matchedAnchor) {
     rawX =
       options.anchorBounds.origin.x +
       options.anchorBounds.size.width / 2 -
@@ -136,6 +131,7 @@ export interface SwitchInputUiState {
   query: Signal<string>;
   syncPageOpen: Signal<boolean>;
   syncDraft: SyncDraftState;
+  inputMonitoringRequested: Signal<boolean>;
 }
 
 export function createSyncDraftState(): SyncDraftState {
@@ -165,10 +161,36 @@ export function createSyncDraftState(): SyncDraftState {
   };
 }
 
+export function resetSyncDraftState(draft: SyncDraftState): void {
+  draft.initialized = false;
+  draft.formOpen.set(true);
+  draft.openedFromSummary.set(false);
+  draft.selectedBackend.set("github");
+  draft.localError.set(null);
+  draft.webdavUrl.set("");
+  draft.webdavUsername.set("");
+  draft.webdavFolder.set("");
+  draft.webdavSecret.set("");
+  draft.s3Endpoint.set("");
+  draft.s3Bucket.set("");
+  draft.s3Region.set("");
+  draft.s3AccessKey.set("");
+  draft.s3Folder.set("");
+  draft.s3Secret.set("");
+  draft.githubRepo.set("");
+  draft.githubBranch.set("");
+  draft.githubFolder.set("");
+  draft.githubSecret.set("");
+  draft.azureUrl.set("");
+  draft.azureFolder.set("");
+  draft.azureSecret.set("");
+}
+
 export function createSwitchInputUiState(): SwitchInputUiState {
   return {
     query: signal(""),
     syncPageOpen: signal(false),
     syncDraft: createSyncDraftState(),
+    inputMonitoringRequested: signal(false),
   };
 }

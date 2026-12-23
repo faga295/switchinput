@@ -1,7 +1,17 @@
 import { expect, open, test, type AccessibilityNode, type App } from "nsh/test";
-import { createGateAwareSnapshotSetter, needsPermissionGate } from "./src/controller";
+import {
+  PERMISSION_POLL_BACKGROUND_MS,
+  PERMISSION_POLL_GATED_MS,
+  createGateAwareSnapshotSetter,
+  getPermissionPollIntervalMs,
+  hasPermissionChanged,
+  needsPermissionGate,
+  pollPermissionSnapshot,
+} from "./src/controller";
 import {
   MACOS_POPOVER_SIZE,
+  createSyncDraftState,
+  resetSyncDraftState,
   resolvePopoverOrigin,
   shouldIgnoreTrayClickAfterBlur,
 } from "./src/popover";
@@ -1018,6 +1028,30 @@ test("resolvePopoverOrigin anchors below tray icon, clamps to edges, and handles
       size: MACOS_POPOVER_SIZE,
     }),
   ).toEqual({ x: 1010, y: 31 });
+
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: { origin: { x: -200, y: 0 }, size: { width: 28, height: 24 } },
+      displays: [primaryDisplay, secondaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 1010, y: 31 });
+
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: { origin: { x: 100, y: -1080 }, size: { width: 28, height: 24 } },
+      displays: [primaryDisplay, secondaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 1010, y: 31 });
+
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: { origin: { x: 100, y: 900 }, size: { width: 28, height: 24 } },
+      displays: [primaryDisplay, secondaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 1010, y: 31 });
 });
 
 test("shouldIgnoreTrayClickAfterBlur suppresses immediate reopen right after blur close", () => {
@@ -1083,4 +1117,289 @@ test("popover mode renders compact 420x560 layout without macOS traffic-light of
   expect(app.shows("id:sync-page")).toBe(true);
   expect(app.shows("id:sync-github-repo")).toBe(true);
   expect(app.shows("id:sync-webdav-url")).toBe(false);
+});
+
+test("popover permission gate preserves relaunch button across unmount/remount and resets after unlock", async () => {
+  const app = await open("./src/TestPopoverGateEntry.tsx", POPOVER_OPTS);
+
+  expect(app.shows("id:permission-gate")).toBe(true);
+  expect(app.shows("id:relaunch-app-btn")).toBe(false);
+
+  await app.press("id:allow-accessibility-btn");
+  expect(app.shows("id:permission-granted-accessibility")).toBe(true);
+  expect(app.shows("id:relaunch-app-btn")).toBe(false);
+
+  await app.press("id:allow-input-monitoring-btn");
+  expect(app.shows("id:permission-gate")).toBe(true);
+  expect(app.shows("id:relaunch-app-btn")).toBe(true);
+
+  await app.press("id:test-toggle-popover-mount");
+  expect(app.shows("id:popover-closed-placeholder")).toBe(true);
+  await app.press("id:test-toggle-popover-mount");
+  expect(app.shows("id:permission-gate")).toBe(true);
+  expect(app.shows("id:relaunch-app-btn")).toBe(true);
+
+  await app.press("id:test-grant-input-monitoring");
+  expect(app.shows("id:permission-gate")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+  expect(app.shows("text:VS Code")).toBe(true);
+
+  await app.press("id:test-revoke-input-monitoring");
+  expect(app.shows("id:permission-gate")).toBe(true);
+  expect(app.shows("id:relaunch-app-btn")).toBe(false);
+});
+
+test("popover mode reopens sync-form directly after disabling sync and exiting via back, and cancel exits sync-page", async () => {
+  const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-form")).toBe(true);
+  await app.type("id:sync-github-repo", "owner/repo");
+  await app.type("id:sync-github-secret", "github-token");
+  await app.press("id:sync-save-btn");
+  expect(app.shows("id:sync-summary")).toBe(true);
+
+  await app.press("id:sync-edit-btn");
+  expect(app.shows("id:sync-form")).toBe(true);
+  await app.press("id:sync-disable-btn");
+  expect(app.shows("id:sync-summary")).toBe(true);
+
+  await app.press("id:sync-back-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  expect(app.shows("id:sync-form")).toBe(true);
+  expect(app.shows("id:sync-summary")).toBe(false);
+  expect(app.value("id:sync-github-repo")).toBe("owner/repo");
+  expect(app.value("id:sync-github-secret")).toBe("");
+
+  await app.press("id:sync-cancel-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+});
+
+test("resetSyncDraftState clears all 4 backend drafts and secrets, and leaving SyncPage via back or toggle clears unsaved state", async () => {
+  const draft = createSyncDraftState();
+  draft.initialized = true;
+  draft.formOpen.set(false);
+  draft.openedFromSummary.set(true);
+  draft.selectedBackend.set("azure");
+  draft.localError.set("invalid");
+  draft.webdavUrl.set("https://dav.example.com");
+  draft.webdavUsername.set("alice");
+  draft.webdavFolder.set("dav-dir");
+  draft.webdavSecret.set("dav-secret");
+  draft.s3Endpoint.set("https://s3.example.com");
+  draft.s3Bucket.set("bucket");
+  draft.s3Region.set("auto");
+  draft.s3AccessKey.set("AKIA");
+  draft.s3Folder.set("s3-dir");
+  draft.s3Secret.set("s3-secret");
+  draft.githubRepo.set("owner/repo");
+  draft.githubBranch.set("main");
+  draft.githubFolder.set("gh-dir");
+  draft.githubSecret.set("gh-secret");
+  draft.azureUrl.set("https://acct.blob.core.windows.net/container");
+  draft.azureFolder.set("az-dir");
+  draft.azureSecret.set("az-secret");
+
+  resetSyncDraftState(draft);
+
+  expect(draft.initialized).toBe(false);
+  expect(draft.formOpen()).toBe(true);
+  expect(draft.openedFromSummary()).toBe(false);
+  expect(draft.selectedBackend()).toBe("github");
+  expect(draft.localError()).toBeNull();
+  expect(draft.webdavUrl()).toBe("");
+  expect(draft.webdavUsername()).toBe("");
+  expect(draft.webdavFolder()).toBe("");
+  expect(draft.webdavSecret()).toBe("");
+  expect(draft.s3Endpoint()).toBe("");
+  expect(draft.s3Bucket()).toBe("");
+  expect(draft.s3Region()).toBe("");
+  expect(draft.s3AccessKey()).toBe("");
+  expect(draft.s3Folder()).toBe("");
+  expect(draft.s3Secret()).toBe("");
+  expect(draft.githubRepo()).toBe("");
+  expect(draft.githubBranch()).toBe("");
+  expect(draft.githubFolder()).toBe("");
+  expect(draft.githubSecret()).toBe("");
+  expect(draft.azureUrl()).toBe("");
+  expect(draft.azureFolder()).toBe("");
+  expect(draft.azureSecret()).toBe("");
+
+  const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
+
+  await app.press("id:sync-settings-btn");
+  await app.press("id:sync-backend-webdav");
+  await app.type("id:sync-webdav-url", "https://dav.unsaved.example/dav/");
+  await app.type("id:sync-webdav-username", "bob");
+  await app.type("id:sync-webdav-folder", "notes");
+  await app.type("id:sync-webdav-secret", "plain-webdav-secret");
+  await app.press("id:sync-backend-s3");
+  await app.type("id:sync-s3-endpoint", "https://s3.unsaved.example");
+  await app.type("id:sync-s3-secret", "plain-s3-secret");
+
+  await app.press("id:sync-back-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+  expect(app.value("id:sync-github-repo")).toBe("");
+  expect(app.value("id:sync-github-secret")).toBe("");
+  await app.press("id:sync-backend-webdav");
+  expect(app.value("id:sync-webdav-url")).toBe("");
+  expect(app.value("id:sync-webdav-username")).toBe("");
+  expect(app.value("id:sync-webdav-folder")).toBe("");
+  expect(app.value("id:sync-webdav-secret")).toBe("");
+  await app.press("id:sync-backend-s3");
+  expect(app.value("id:sync-s3-endpoint")).toBe("");
+  expect(app.value("id:sync-s3-secret")).toBe("");
+
+  await app.press("id:sync-backend-azure");
+  await app.type("id:sync-azure-url", "https://acct.blob.core.windows.net/c");
+  await app.type("id:sync-azure-folder", "team");
+  await app.type("id:sync-azure-secret", "plain-azure-sas");
+  await app.press("id:sync-backend-github");
+  await app.type("id:sync-github-repo", "unsaved/repo");
+  await app.type("id:sync-github-secret", "plain-gh-secret");
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+  expect(app.value("id:sync-github-repo")).toBe("");
+  expect(app.value("id:sync-github-secret")).toBe("");
+  await app.press("id:sync-backend-azure");
+  expect(app.value("id:sync-azure-url")).toBe("");
+  expect(app.value("id:sync-azure-folder")).toBe("");
+  expect(app.value("id:sync-azure-secret")).toBe("");
+});
+
+test("non-macOS SwitchInputView without uiState starts fresh across unmount/remount", async () => {
+  const app = await open("./src/TestPopoverGateEntry.tsx", {
+    platform: "windows",
+    width: 500,
+    height: 640,
+  });
+
+  await app.press("id:allow-accessibility-btn");
+  await app.press("id:test-grant-input-monitoring");
+  await app.press("id:test-toggle-stateless-mode");
+
+  await app.type("id:app-search-input", "Code");
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+  expect(app.shows("id:app-row-com.tencent.xinWeChat")).toBe(false);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  await app.press("id:sync-backend-webdav");
+  await app.type("id:sync-webdav-url", "https://dav.win.example/dav/");
+  await app.type("id:sync-webdav-secret", "win-secret");
+
+  await app.press("id:test-toggle-popover-mount");
+  expect(app.shows("id:popover-closed-placeholder")).toBe(true);
+  await app.press("id:test-toggle-popover-mount");
+
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+  expect(app.value("id:app-search-input")).toBe("");
+  expect(app.shows("id:app-row-com.tencent.xinWeChat")).toBe(true);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-form")).toBe(true);
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+  await app.press("id:sync-backend-webdav");
+  expect(app.value("id:sync-webdav-url")).toBe("");
+  expect(app.value("id:sync-webdav-secret")).toBe("");
+});
+
+test("permission polling selects intervals across modes and detects runtime macOS permission revocation without revision change", () => {
+  expect(getPermissionPollIntervalMs(true, true)).toBe(PERMISSION_POLL_GATED_MS);
+  expect(getPermissionPollIntervalMs(false, true)).toBe(PERMISSION_POLL_GATED_MS);
+  expect(getPermissionPollIntervalMs(true, false)).toBe(PERMISSION_POLL_BACKGROUND_MS);
+  expect(getPermissionPollIntervalMs(false, false)).toBeNull();
+
+  const unlocked = makeGateSnapshot(7, true, true);
+  expect(hasPermissionChanged(unlocked.permission, unlocked.permission)).toBe(false);
+  expect(
+    hasPermissionChanged(unlocked.permission, {
+      ...unlocked.permission,
+      input_monitoring_granted: false,
+    }),
+  ).toBe(true);
+  expect(
+    hasPermissionChanged(unlocked.permission, {
+      ...unlocked.permission,
+      accessibility_granted: false,
+    }),
+  ).toBe(true);
+  expect(
+    hasPermissionChanged(unlocked.permission, {
+      ...unlocked.permission,
+      supported: false,
+    }),
+  ).toBe(true);
+
+  let current = unlocked;
+  let nextPermissionSnapshot = makeGateSnapshot(7, true, true);
+  let refreshCalls = 0;
+  let windowOpen = false;
+  let wasGateRequired = needsPermissionGate(current.permission);
+
+  const syncGateTransition = () => {
+    const required = needsPermissionGate(current.permission);
+    if (required && !wasGateRequired && !windowOpen) {
+      windowOpen = true;
+    }
+    wasGateRequired = required;
+  };
+
+  const applySnapshot = createGateAwareSnapshotSetter(
+    {
+      refresh() {
+        refreshCalls += 1;
+        return makeGateSnapshot(8, true, true);
+      },
+    },
+    {
+      set(next: AppSnapshot) {
+        current = next;
+        syncGateTransition();
+      },
+    },
+    () => needsPermissionGate(current.permission),
+  );
+
+  const controller = {
+    refreshPermissions() {
+      return nextPermissionSnapshot;
+    },
+  };
+
+  expect(pollPermissionSnapshot(controller, () => current, applySnapshot)).toBe(false);
+  expect(needsPermissionGate(current.permission)).toBe(false);
+  expect(windowOpen).toBe(false);
+
+  nextPermissionSnapshot = makeGateSnapshot(7, false, true);
+  expect(pollPermissionSnapshot(controller, () => current, applySnapshot)).toBe(true);
+  expect(current.revision).toBe(7);
+  expect(needsPermissionGate(current.permission)).toBe(true);
+  expect(windowOpen).toBe(true);
+  expect(getPermissionPollIntervalMs(true, needsPermissionGate(current.permission))).toBe(
+    PERMISSION_POLL_GATED_MS,
+  );
+  expect(refreshCalls).toBe(0);
+
+  nextPermissionSnapshot = makeGateSnapshot(7, true, true);
+  expect(pollPermissionSnapshot(controller, () => current, applySnapshot)).toBe(true);
+  expect(refreshCalls).toBe(1);
+  expect(current.revision).toBe(8);
+  expect(needsPermissionGate(current.permission)).toBe(false);
+  expect(getPermissionPollIntervalMs(true, needsPermissionGate(current.permission))).toBe(
+    PERMISSION_POLL_BACKGROUND_MS,
+  );
 });

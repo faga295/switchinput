@@ -1,6 +1,6 @@
 import { Text, View, platform, signal } from "nsh";
 import { Button, Input, ScrollArea, Separator } from "nsh-shadcn";
-import type { SyncDraftState } from "./popover";
+import { resetSyncDraftState, type SyncDraftState } from "./popover";
 import type {
   AppSnapshot,
   SaveSyncConfigRequest,
@@ -312,7 +312,7 @@ export function SyncPage(props: SyncPageProps) {
     }
     hydrateFormFromSnapshot();
     if (draft) {
-      draft.initialized = false;
+      resetSyncDraftState(draft);
     }
     props.onClose?.();
   };

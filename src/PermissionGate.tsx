@@ -1,4 +1,4 @@
-import { Image, Text, View, computed, signal } from "nsh";
+import { Image, Text, View, computed, signal, type Signal } from "nsh";
 import { Badge, Button, Card, Separator } from "nsh-shadcn";
 import { Application, isAvailable as desktopAvailable } from "nsh/desktop";
 import accessibilityIcon from "../assets/permission-accessibility.svg";
@@ -12,10 +12,11 @@ export interface PermissionGateProps {
   controller: SwitchInputController;
   snapshot: () => AppSnapshot;
   onSnapshotChange: (next: AppSnapshot) => void;
+  inputMonitoringRequested?: Signal<boolean>;
 }
 
 export function PermissionGate(props: PermissionGateProps) {
-  const inputMonitoringRequested = signal(false);
+  const inputMonitoringRequested = props.inputMonitoringRequested ?? signal(false);
   const inputMonitoringGranted = computed(
     () => props.snapshot().permission.input_monitoring_granted,
   );

@@ -12,7 +12,9 @@ import trayIcon from "./assets/tray-icon.svg";
 import {
   createGateAwareSnapshotSetter,
   createSwitchInputController,
+  getPermissionPollIntervalMs,
   needsPermissionGate,
+  pollPermissionSnapshot,
 } from "./src/controller";
 import {
   MACOS_POPOVER_SIZE,
@@ -29,7 +31,7 @@ controller.start();
 function App() {
   const isMacPopover = desktopAvailable && platform.os === "macos";
   const snapshot = signal(controller.snapshot());
-  const uiState = createSwitchInputUiState();
+  const uiState = isMacPopover ? createSwitchInputUiState() : undefined;
   const initialGateRequired = needsPermissionGate(snapshot().permission);
   const windowOpen = signal(isMacPopover ? initialGateRequired : true);
   const launchAtLogin = signal(false);
@@ -90,6 +92,9 @@ function App() {
 
   effect(() => {
     const required = gateRequired();
+    if (!required && uiState) {
+      uiState.inputMonitoringRequested.set(false);
+    }
     if (isMacPopover && required && !wasGateRequired && !windowOpen()) {
       openMainWindow();
     }
@@ -125,20 +130,11 @@ function App() {
   });
 
   effect(() => {
-    if (!gateRequired()) return;
+    const intervalMs = getPermissionPollIntervalMs(isMacPopover, gateRequired());
+    if (intervalMs === null) return;
     const timer = setInterval(() => {
-      const current = snapshot();
-      const next = controller.refreshPermissions();
-      const permissionChanged =
-        next.permission.input_monitoring_granted !==
-          current.permission.input_monitoring_granted ||
-        next.permission.accessibility_granted !==
-          current.permission.accessibility_granted ||
-        next.permission.supported !== current.permission.supported;
-      if (permissionChanged || next.revision !== current.revision) {
-        applySnapshot(next);
-      }
-    }, 500);
+      pollPermissionSnapshot(controller, () => snapshot(), applySnapshot);
+    }, intervalMs);
     return () => clearInterval(timer);
   });
 
@@ -248,8 +244,8 @@ function App() {
         resizable={false}
         minimizable={false}
         maximizable={false}
-        closeOnBlur={true}
-        closeOnEscape={true}
+        closeOnBlur={!gateRequired()}
+        closeOnEscape={!gateRequired()}
         level="floating"
         taskbar={false}
         workspaces="all"
@@ -300,7 +296,6 @@ function App() {
         controller={controller}
         snapshot={() => snapshot()}
         onSnapshotChange={applySnapshot}
-        uiState={uiState}
       />
     </Window>
   );

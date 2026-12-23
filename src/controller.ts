@@ -9,6 +9,50 @@ import type {
   SwitchInputController,
 } from "./types";
 
+export const PERMISSION_POLL_GATED_MS = 500;
+export const PERMISSION_POLL_BACKGROUND_MS = 2000;
+
+export function getPermissionPollIntervalMs(
+  isMacPopover: boolean,
+  gateRequired: boolean,
+): number | null {
+  if (gateRequired) {
+    return PERMISSION_POLL_GATED_MS;
+  }
+  if (isMacPopover) {
+    return PERMISSION_POLL_BACKGROUND_MS;
+  }
+  return null;
+}
+
+export function hasPermissionChanged(
+  current: PermissionStatus,
+  next: PermissionStatus,
+): boolean {
+  return (
+    next.input_monitoring_granted !== current.input_monitoring_granted ||
+    next.accessibility_granted !== current.accessibility_granted ||
+    next.supported !== current.supported
+  );
+}
+
+export function pollPermissionSnapshot(
+  controller: Pick<SwitchInputController, "refreshPermissions">,
+  currentSnapshot: () => AppSnapshot,
+  applySnapshot: (next: AppSnapshot) => void,
+): boolean {
+  const current = currentSnapshot();
+  const next = controller.refreshPermissions();
+  if (
+    hasPermissionChanged(current.permission, next.permission) ||
+    next.revision !== current.revision
+  ) {
+    applySnapshot(next);
+    return true;
+  }
+  return false;
+}
+
 export function needsPermissionGate(permission: PermissionStatus): boolean {
   return (
     permission.supported &&

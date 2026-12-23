@@ -19,7 +19,7 @@ import {
 } from "nsh-shadcn";
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
 import { PermissionGate, needsPermissionGate } from "./PermissionGate";
-import type { SwitchInputUiState } from "./popover";
+import { resetSyncDraftState, type SwitchInputUiState } from "./popover";
 import { SyncPage } from "./SyncPage";
 import type {
   AppRowSnapshot,
@@ -94,14 +94,21 @@ export function SwitchInputView(props: SwitchInputViewProps) {
     props.onSnapshotChange(props.controller.snapshot());
   };
 
-  const toggleSyncPage = () => {
-    syncPageOpen.set(!syncPageOpen());
-    syncSnapshot();
-  };
-
   const closeSyncPage = () => {
     syncPageOpen.set(false);
     searchFocused.set(false);
+    if (props.uiState) {
+      resetSyncDraftState(props.uiState.syncDraft);
+    }
+    syncSnapshot();
+  };
+
+  const toggleSyncPage = () => {
+    if (syncPageOpen()) {
+      closeSyncPage();
+      return;
+    }
+    syncPageOpen.set(true);
     syncSnapshot();
   };
 
@@ -477,6 +484,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           controller={props.controller}
           snapshot={props.snapshot}
           onSnapshotChange={props.onSnapshotChange}
+          inputMonitoringRequested={props.uiState?.inputMonitoringRequested}
         />
       ) : syncPageOpen() ? (
         <SyncPage
