@@ -428,10 +428,15 @@ impl BridgeInner {
             return;
         }
         let initial_frontmost = self.backend.frontmost_app();
-        if let Some(app) = initial_frontmost
-            && let Ok(mut engine) = self.engine.lock()
-        {
-            let _ = engine.on_app_activated(app, now_ms());
+        if let Some(app) = initial_frontmost {
+            let observed_input = if self.backend.pushes_input_source_changes() {
+                None
+            } else {
+                self.backend.current_input_source_id()
+            };
+            if let Ok(mut engine) = self.engine.lock() {
+                let _ = engine.on_app_activated_with_observed_input(app, observed_input, now_ms());
+            }
         }
 
         let engine_ref = Arc::clone(&self.engine);
@@ -442,11 +447,16 @@ impl BridgeInner {
 
         let callback: EventCallback = Arc::new(move |event| match event {
             PlatformEvent::AppActivated(app) => {
+                let observed_input = if backend_ref.pushes_input_source_changes() {
+                    None
+                } else {
+                    backend_ref.current_input_source_id()
+                };
                 let outcome = {
                     let Ok(mut engine) = engine_ref.lock() else {
                         return;
                     };
-                    engine.on_app_activated(app, now_ms())
+                    engine.on_app_activated_with_observed_input(app, observed_input, now_ms())
                 };
                 if outcome.stats_recorded {
                     stats_dirty_ref.store(true, Ordering::SeqCst);
@@ -459,24 +469,36 @@ impl BridgeInner {
                                 .current_input_source_id()
                                 .or(Some(input_id));
                             if let Ok(mut engine) = engine_ref.lock() {
-                                engine.on_programmatic_input_source_sync(actual, now_ms(), true);
+                                let _ = engine.on_programmatic_input_source_sync(
+                                    actual,
+                                    now_ms(),
+                                    true,
+                                );
                                 engine.set_last_error(None);
                             }
                         }
                         Err(err) => {
                             let actual = backend_ref.current_input_source_id();
-                            if let Ok(mut engine) = engine_ref.lock() {
-                                engine.on_programmatic_input_source_sync(actual, now_ms(), false);
+                            let recorded = if let Ok(mut engine) = engine_ref.lock() {
+                                let recorded = engine.on_programmatic_input_source_sync(
+                                    actual,
+                                    now_ms(),
+                                    false,
+                                );
                                 engine.set_last_error(Some(err));
+                                recorded
+                            } else {
+                                false
+                            };
+                            if recorded {
+                                stats_dirty_ref.store(true, Ordering::SeqCst);
+                                flush_dirty_config_parts(
+                                    &engine_ref,
+                                    &storage_ref,
+                                    &stats_dirty_ref,
+                                );
                             }
                         }
-                    }
-                } else if outcome.needs_entry_input_sync
-                    && !backend_ref.pushes_input_source_changes()
-                {
-                    let actual = backend_ref.current_input_source_id();
-                    if let Ok(mut engine) = engine_ref.lock() {
-                        engine.on_programmatic_input_source_sync(actual, now_ms(), false);
                     }
                 }
             }
@@ -2292,6 +2314,22 @@ mod tests {
         initial_current: &str,
         frontmost: AppEntry,
     ) -> (std::path::PathBuf, Arc<EventBackend>, Arc<BridgeInner>) {
+        make_polling_bridge_with_options(
+            suffix,
+            initial_current,
+            frontmost,
+            PersistedConfig::default(),
+            None,
+        )
+    }
+
+    fn make_polling_bridge_with_options(
+        suffix: &str,
+        initial_current: &str,
+        frontmost: AppEntry,
+        config: PersistedConfig,
+        self_app_id: Option<String>,
+    ) -> (std::path::PathBuf, Arc<EventBackend>, Arc<BridgeInner>) {
         let path = temp_config_path(suffix);
         let storage = ConfigStorage::new(path.clone());
         let backend = Arc::new(EventBackend::new(
@@ -2301,10 +2339,7 @@ mod tests {
         backend
             .pushes_input_changes
             .store(false, Ordering::SeqCst);
-        let engine = Arc::new(Mutex::new(SwitchEngine::new(
-            PersistedConfig::default(),
-            None,
-        )));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(config, self_app_id)));
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             Some(storage.clone()),
@@ -2429,5 +2464,118 @@ mod tests {
         );
         drop(inner_c);
         let _ = std::fs::remove_file(path_c);
+    }
+
+    #[test]
+    fn polling_bridge_reconciles_self_return_and_select_failure_without_explicit_fabrication() {
+        let en = "hkl:00000409";
+        let zh = "hkl:00000804:native";
+        let self_id = "com.switchinput.app";
+        let wechat = "com.tencent.xinWeChat";
+        let key = KeyEventInfo {
+            is_char_key: true,
+            has_cmd: false,
+            has_ctrl: false,
+            has_alt: false,
+            is_autorepeat: false,
+        };
+        let mut vscode = app_entry("com.microsoft.VSCode", "VS Code", 0);
+        vscode.is_running = true;
+
+        let (path_return, backend_return, inner_return) = make_polling_bridge_with_options(
+            "poll-self-return-conflict",
+            en,
+            vscode.clone(),
+            PersistedConfig::default(),
+            Some(self_id.into()),
+        );
+        let cb_return = backend_return.callback();
+        cb_return(PlatformEvent::AppActivated(app_entry(wechat, "WeChat", 0)));
+        cb_return(PlatformEvent::KeyPressed(key));
+        cb_return(PlatformEvent::KeyPressed(key));
+        cb_return(PlatformEvent::AppActivated(app_entry(
+            self_id,
+            "SwitchInput",
+            0,
+        )));
+        *backend_return.current.lock().expect("current lock") = Some(zh.into());
+        cb_return(PlatformEvent::AppActivated(app_entry(wechat, "WeChat", 0)));
+        cb_return(PlatformEvent::IdleTick);
+        assert_eq!(
+            inner_return
+                .engine
+                .lock()
+                .expect("engine lock")
+                .config()
+                .stats[wechat]
+                .samples
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![crate::model::PreferenceSample {
+                input_id: en.into(),
+                explicit: false,
+            }]
+        );
+        assert!(
+            !inner_return
+                .engine
+                .lock()
+                .expect("engine lock")
+                .needs_input_source_poll()
+        );
+        drop(inner_return);
+        let _ = std::fs::remove_file(path_return);
+
+        let mut rule_config = PersistedConfig::default();
+        rule_config.rules.insert(wechat.into(), zh.into());
+        let (path_fail, backend_fail, inner_fail) = make_polling_bridge_with_options(
+            "poll-select-failure-conflict",
+            en,
+            vscode,
+            rule_config,
+            Some(self_id.into()),
+        );
+        let cb_fail = backend_fail.callback();
+        cb_fail(PlatformEvent::AppActivated(app_entry(wechat, "WeChat", 0)));
+        cb_fail(PlatformEvent::KeyPressed(key));
+        cb_fail(PlatformEvent::KeyPressed(key));
+        cb_fail(PlatformEvent::AppActivated(app_entry(
+            self_id,
+            "SwitchInput",
+            0,
+        )));
+        *backend_fail.current.lock().expect("current lock") = Some(en.into());
+        *backend_fail
+            .fail_select_target
+            .lock()
+            .expect("fail target lock") = Some(zh.into());
+        cb_fail(PlatformEvent::AppActivated(app_entry(wechat, "WeChat", 0)));
+        cb_fail(PlatformEvent::IdleTick);
+        assert_eq!(
+            inner_fail
+                .engine
+                .lock()
+                .expect("engine lock")
+                .config()
+                .stats[wechat]
+                .samples
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![crate::model::PreferenceSample {
+                input_id: zh.into(),
+                explicit: false,
+            }]
+        );
+        assert!(
+            !inner_fail
+                .engine
+                .lock()
+                .expect("engine lock")
+                .needs_input_source_poll()
+        );
+        drop(inner_fail);
+        let _ = std::fs::remove_file(path_fail);
     }
 }

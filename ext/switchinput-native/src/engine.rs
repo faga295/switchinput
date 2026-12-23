@@ -28,7 +28,6 @@ fn now_ms() -> u64 {
 pub struct AppActivationOutcome {
     pub target_input: Option<String>,
     pub stats_recorded: bool,
-    pub needs_entry_input_sync: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -58,10 +57,17 @@ impl PendingPreference {
 struct AppVisit {
     app: AppEntry,
     entered_at_ms: u64,
+    paused_ms: u64,
     entry_input_id: Option<String>,
     settled: bool,
     pending: Option<PendingPreference>,
     auto_switch: Option<AutoSwitchSuppression>,
+}
+
+impl AppVisit {
+    fn active_now_ms(&self, wall_now_ms: u64) -> u64 {
+        wall_now_ms.saturating_sub(self.paused_ms)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -403,7 +409,7 @@ impl SwitchEngine {
         input_id: Option<String>,
         now_ms: u64,
         switch_succeeded: bool,
-    ) {
+    ) -> bool {
         let normalized = input_id
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
@@ -411,12 +417,12 @@ impl SwitchEngine {
             self.update_current_input_id(normalized.clone());
         }
         if self.is_self_app_active() {
-            return;
+            return false;
         }
-        let Some(visit) = self.current_visit.as_mut() else {
-            return;
-        };
         if switch_succeeded {
+            let Some(visit) = self.current_visit.as_mut() else {
+                return false;
+            };
             let suppressed_target = visit
                 .auto_switch
                 .as_ref()
@@ -426,17 +432,50 @@ impl SwitchEngine {
                 visit.entry_input_id = suppressed_target.clone();
             }
             if let Some(target_id) = suppressed_target {
+                let active_now_ms = visit.active_now_ms(now_ms);
                 visit.auto_switch = Some(AutoSwitchSuppression {
                     target_input_id: target_id,
-                    expires_at_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
+                    expires_at_ms: active_now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
                 });
             }
-        } else {
-            if normalized.is_some() && visit.pending.is_none() && !visit.settled {
-                visit.entry_input_id = normalized;
-            }
+            return false;
+        }
+        if let Some(visit) = self.current_visit.as_mut() {
             visit.auto_switch = None;
         }
+        self.reconcile_visit_external_input(normalized.as_deref(), now_ms)
+    }
+
+    fn reconcile_visit_external_input(
+        &mut self,
+        actual_input_id: Option<&str>,
+        wall_now_ms: u64,
+    ) -> bool {
+        let Some(actual_id) = actual_input_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return false;
+        };
+        let pending_conflicts = self.current_visit.as_ref().is_some_and(|visit| {
+            !visit.settled
+                && visit
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.input_id != actual_id)
+        });
+        let stats_recorded = if pending_conflicts {
+            self.settle_current_visit(wall_now_ms, true)
+        } else {
+            false
+        };
+        if let Some(visit) = self.current_visit.as_mut()
+            && !visit.settled
+            && visit.pending.is_none()
+        {
+            visit.entry_input_id = Some(actual_id.to_owned());
+        }
+        stats_recorded
     }
 
     fn is_self_app_active(&self) -> bool {
@@ -458,10 +497,13 @@ impl SwitchEngine {
         let should_settle = self
             .current_visit
             .as_ref()
-            .and_then(|visit| visit.pending.as_ref())
-            .is_some_and(|pending| {
-                pending.is_idle_settleable()
-                    && now_ms.saturating_sub(pending.last_activity_ms) >= VISIT_IDLE_SETTLE_MS
+            .is_some_and(|visit| {
+                let active_now_ms = visit.active_now_ms(now_ms);
+                visit.pending.as_ref().is_some_and(|pending| {
+                    pending.is_idle_settleable()
+                        && active_now_ms.saturating_sub(pending.last_activity_ms)
+                            >= VISIT_IDLE_SETTLE_MS
+                })
             });
         if should_settle {
             self.settle_current_visit(now_ms, false)
@@ -487,12 +529,21 @@ impl SwitchEngine {
         }
     }
 
+    #[cfg(test)]
     pub fn on_app_activated(&mut self, app: AppEntry, now_ms: u64) -> AppActivationOutcome {
+        self.on_app_activated_with_observed_input(app, None, now_ms)
+    }
+
+    pub fn on_app_activated_with_observed_input(
+        &mut self,
+        app: AppEntry,
+        observed_input_id: Option<String>,
+        now_ms: u64,
+    ) -> AppActivationOutcome {
         if app.id.trim().is_empty() {
             return AppActivationOutcome {
                 target_input: None,
                 stats_recorded: false,
-                needs_entry_input_sync: false,
             };
         }
         if self.self_app_id.as_deref() == Some(app.id.as_str()) {
@@ -505,10 +556,12 @@ impl SwitchEngine {
             return AppActivationOutcome {
                 target_input: None,
                 stats_recorded: false,
-                needs_entry_input_sync: false,
             };
         }
 
+        let observed_input = observed_input_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         let same_as_current = self
             .current_visit
             .as_ref()
@@ -523,23 +576,17 @@ impl SwitchEngine {
             } else {
                 None
             };
+            if target_input.is_none() && observed_input.is_some() {
+                self.update_current_input_id(observed_input.clone());
+            }
             let effective_return_input = target_input
                 .clone()
+                .or(observed_input)
                 .or_else(|| self.current_input_id.clone());
-            let pending_conflicts = self
-                .current_visit
-                .as_ref()
-                .and_then(|visit| visit.pending.as_ref())
-                .is_some_and(|pending| {
-                    effective_return_input
-                        .as_deref()
-                        .is_some_and(|return_id| pending.input_id != return_id)
-                });
-            let stats_recorded = if pending_conflicts {
-                self.settle_current_visit(self_entered_at, true)
-            } else {
-                false
-            };
+            let stats_recorded = self.reconcile_visit_external_input(
+                effective_return_input.as_deref(),
+                self_entered_at,
+            );
             let pause_ms = now_ms.saturating_sub(self_entered_at);
             if let Some(visit) = self.current_visit.as_mut() {
                 if !app.name.trim().is_empty() && visit.app.name != app.name {
@@ -550,34 +597,19 @@ impl SwitchEngine {
                 {
                     visit.app.icon_uri = Some(icon_uri);
                 }
-                visit.entered_at_ms = visit.entered_at_ms.saturating_add(pause_ms);
-                if let Some(pending) = visit.pending.as_mut() {
-                    pending.last_activity_ms = pending.last_activity_ms.saturating_add(pause_ms);
-                    if let Some(switched_at) = pending.last_manual_switch_ms.as_mut() {
-                        *switched_at = switched_at.saturating_add(pause_ms);
-                    }
-                }
+                visit.paused_ms = visit.paused_ms.saturating_add(pause_ms);
                 if let Some(target_id) = target_input.as_ref() {
+                    let active_now_ms = visit.active_now_ms(now_ms);
                     visit.auto_switch = Some(AutoSwitchSuppression {
                         target_input_id: target_id.clone(),
-                        expires_at_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
+                        expires_at_ms: active_now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
                     });
-                    if !visit.settled && visit.pending.is_none() {
-                        visit.entry_input_id = Some(target_id.clone());
-                    }
-                } else if !visit.settled
-                    && visit.pending.is_none()
-                    && effective_return_input.is_some()
-                {
-                    visit.entry_input_id = effective_return_input;
                 }
             }
             self.bump_revision();
-            let needs_entry_input_sync = target_input.is_none();
             return AppActivationOutcome {
                 target_input,
                 stats_recorded,
-                needs_entry_input_sync,
             };
         }
 
@@ -586,7 +618,6 @@ impl SwitchEngine {
             return AppActivationOutcome {
                 target_input: None,
                 stats_recorded: false,
-                needs_entry_input_sync: false,
             };
         }
 
@@ -598,8 +629,12 @@ impl SwitchEngine {
         } else {
             None
         };
+        if target_input.is_none() && observed_input.is_some() {
+            self.update_current_input_id(observed_input.clone());
+        }
         let entry_input_id = target_input
             .clone()
+            .or(observed_input)
             .or_else(|| self.current_input_id.clone());
         let auto_switch = target_input.as_ref().map(|target_id| AutoSwitchSuppression {
             target_input_id: target_id.clone(),
@@ -609,17 +644,16 @@ impl SwitchEngine {
         self.current_visit = Some(AppVisit {
             app,
             entered_at_ms: now_ms,
+            paused_ms: 0,
             entry_input_id,
             settled: false,
             pending: None,
             auto_switch,
         });
         self.bump_revision();
-        let needs_entry_input_sync = target_input.is_none();
         AppActivationOutcome {
             target_input,
             stats_recorded,
-            needs_entry_input_sync,
         }
     }
 
@@ -647,7 +681,8 @@ impl SwitchEngine {
         if let Some(visit) = self.current_visit.as_mut()
             && let Some(suppression) = visit.auto_switch.clone()
         {
-            if now_ms <= suppression.expires_at_ms && suppression.target_input_id == new_id {
+            let active_now_ms = visit.active_now_ms(now_ms);
+            if active_now_ms <= suppression.expires_at_ms && suppression.target_input_id == new_id {
                 visit.auto_switch = None;
                 if visit.pending.is_none() {
                     visit.entry_input_id = Some(new_id);
@@ -684,10 +719,13 @@ impl SwitchEngine {
         let pending_is_stale = self
             .current_visit
             .as_ref()
-            .and_then(|visit| visit.pending.as_ref())
-            .is_some_and(|pending| {
-                pending.is_idle_settleable()
-                    && now_ms.saturating_sub(pending.last_activity_ms) >= VISIT_IDLE_SETTLE_MS
+            .is_some_and(|visit| {
+                let active_now_ms = visit.active_now_ms(now_ms);
+                visit.pending.as_ref().is_some_and(|pending| {
+                    pending.is_idle_settleable()
+                        && active_now_ms.saturating_sub(pending.last_activity_ms)
+                            >= VISIT_IDLE_SETTLE_MS
+                })
             });
         if pending_is_stale {
             let stats_recorded = self.settle_current_visit(now_ms, false);
@@ -703,6 +741,7 @@ impl SwitchEngine {
         let Some(visit) = self.current_visit.as_mut() else {
             return false;
         };
+        let active_now_ms = visit.active_now_ms(now_ms);
         let typed_any_char = visit
             .pending
             .as_ref()
@@ -719,8 +758,8 @@ impl SwitchEngine {
                     char_count: 0,
                     typed_any_char: true,
                     early_switch: false,
-                    last_activity_ms: now_ms,
-                    last_manual_switch_ms: Some(now_ms),
+                    last_activity_ms: active_now_ms,
+                    last_manual_switch_ms: Some(active_now_ms),
                 });
             }
             return false;
@@ -734,15 +773,15 @@ impl SwitchEngine {
             .pending
             .as_ref()
             .is_some_and(|pending| pending.early_switch)
-            || now_ms.saturating_sub(visit.entered_at_ms) <= EARLY_SWITCH_WINDOW_MS;
+            || active_now_ms.saturating_sub(visit.entered_at_ms) <= EARLY_SWITCH_WINDOW_MS;
         visit.pending = Some(PendingPreference {
             input_id: new_id,
             explicit: true,
             char_count: 0,
             typed_any_char: false,
             early_switch: is_early,
-            last_activity_ms: now_ms,
-            last_manual_switch_ms: Some(now_ms),
+            last_activity_ms: active_now_ms,
+            last_manual_switch_ms: Some(active_now_ms),
         });
         false
     }
@@ -786,9 +825,14 @@ impl SwitchEngine {
         let active_auto_switch_target = self
             .current_visit
             .as_ref()
-            .and_then(|visit| visit.auto_switch.as_ref())
-            .filter(|suppression| now_ms <= suppression.expires_at_ms)
-            .map(|suppression| suppression.target_input_id.as_str());
+            .and_then(|visit| {
+                let active_now_ms = visit.active_now_ms(now_ms);
+                visit
+                    .auto_switch
+                    .as_ref()
+                    .filter(|suppression| active_now_ms <= suppression.expires_at_ms)
+                    .map(|suppression| suppression.target_input_id.as_str())
+            });
         let input_id = trimmed_observed
             .or(active_auto_switch_target)
             .or(self.current_input_id.as_deref())
@@ -800,10 +844,13 @@ impl SwitchEngine {
         let pending_is_stale = self
             .current_visit
             .as_ref()
-            .and_then(|visit| visit.pending.as_ref())
-            .is_some_and(|pending| {
-                pending.is_idle_settleable()
-                    && now_ms.saturating_sub(pending.last_activity_ms) >= VISIT_IDLE_SETTLE_MS
+            .is_some_and(|visit| {
+                let active_now_ms = visit.active_now_ms(now_ms);
+                visit.pending.as_ref().is_some_and(|pending| {
+                    pending.is_idle_settleable()
+                        && active_now_ms.saturating_sub(pending.last_activity_ms)
+                            >= VISIT_IDLE_SETTLE_MS
+                })
             });
         if pending_is_stale {
             let recorded = self.settle_current_visit(now_ms, false);
@@ -820,11 +867,12 @@ impl SwitchEngine {
             let Some(visit) = self.current_visit.as_mut() else {
                 return false;
             };
+            let active_now_ms = visit.active_now_ms(now_ms);
             match visit.pending.as_mut() {
                 Some(pending) if pending.input_id == input_id => {
                     pending.char_count = pending.char_count.saturating_add(1);
                     pending.typed_any_char = true;
-                    pending.last_activity_ms = now_ms;
+                    pending.last_activity_ms = active_now_ms;
                 }
                 Some(_) | None => {
                     visit.pending = Some(PendingPreference {
@@ -833,7 +881,7 @@ impl SwitchEngine {
                         char_count: 1,
                         typed_any_char: true,
                         early_switch: false,
-                        last_activity_ms: now_ms,
+                        last_activity_ms: active_now_ms,
                         last_manual_switch_ms: None,
                     });
                 }
@@ -851,12 +899,13 @@ impl SwitchEngine {
     }
 
     fn settle_current_visit(&mut self, now_ms: u64, is_leaving: bool) -> bool {
-        let Some((visit_app, pending)) = self.current_visit.as_mut().and_then(|visit| {
+        let Some((visit_app, pending, active_now_ms)) = self.current_visit.as_mut().and_then(|visit| {
             if visit.settled {
                 return None;
             }
+            let active_now_ms = visit.active_now_ms(now_ms);
             let pending = visit.pending.take()?;
-            Some((visit.app.clone(), pending))
+            Some((visit.app.clone(), pending, active_now_ms))
         }) else {
             return false;
         };
@@ -867,7 +916,7 @@ impl SwitchEngine {
             } else if pending.early_switch {
                 if is_leaving {
                     pending.last_manual_switch_ms.is_some_and(|switched_at| {
-                        now_ms.saturating_sub(switched_at) >= PRE_LEAVE_SWITCH_GUARD_MS
+                        active_now_ms.saturating_sub(switched_at) >= PRE_LEAVE_SWITCH_GUARD_MS
                     })
                 } else {
                     true
@@ -1743,7 +1792,6 @@ mod tests {
             AppActivationOutcome {
                 target_input: None,
                 stats_recorded: false,
-                needs_entry_input_sync: true,
             }
         );
 
@@ -2113,7 +2161,6 @@ mod tests {
             AppActivationOutcome {
                 target_input: None,
                 stats_recorded: false,
-                needs_entry_input_sync: false,
             }
         );
         assert!(!engine.on_key_event(char_key(), Some("com.apple.keylayout.ABC"), 100));
@@ -2755,7 +2802,6 @@ mod tests {
             AppActivationOutcome {
                 target_input: None,
                 stats_recorded: false,
-                needs_entry_input_sync: false,
             }
         );
         assert_eq!(engine.revision(), rev_before_self + 1);
@@ -3712,6 +3758,135 @@ mod tests {
             vec![PreferenceSample {
                 input_id: abc.into(),
                 explicit: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn polling_self_return_with_observed_input_settles_conflicting_pending_atomically() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let self_id = "com.switchinput.app";
+        let wechat = "com.tencent.xinWeChat";
+
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), Some(self_id.into()));
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+
+        let enter = engine.on_app_activated_with_observed_input(
+            app(wechat, "WeChat"),
+            Some(en.into()),
+            1_000,
+        );
+        assert!(!enter.stats_recorded);
+        assert!(!engine.on_key_event(char_key(), None, 1_100));
+        assert!(!engine.on_key_event(char_key(), None, 1_150));
+
+        engine.on_app_activated(app(self_id, "SwitchInput"), 1_500);
+        let returned = engine.on_app_activated_with_observed_input(
+            app(wechat, "WeChat"),
+            Some(zh.into()),
+            2_000,
+        );
+        assert!(returned.stats_recorded);
+        assert_eq!(engine.current_input_id(), Some(zh));
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 2_300));
+        assert!(!engine.on_idle_tick(5_400));
+        assert_eq!(
+            engine.config().stats[wechat]
+                .samples
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![PreferenceSample {
+                input_id: en.into(),
+                explicit: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn failed_programmatic_sync_reconciles_conflicting_pending_without_poll_fabrication() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let self_id = "com.switchinput.app";
+        let wechat = "com.tencent.xinWeChat";
+
+        for explicit_prior in [false, true] {
+            let mut config = PersistedConfig::default();
+            config.rules.insert(wechat.into(), zh.into());
+            let mut engine = SwitchEngine::new(config, Some(self_id.into()));
+            engine.sync_input_sources(sample_sources(), Some(en.into()));
+
+            let enter = engine.on_app_activated(app(wechat, "WeChat"), 1_000);
+            assert_eq!(enter.target_input.as_deref(), Some(zh));
+            assert!(!engine.on_programmatic_input_source_sync(Some(zh.into()), 1_001, true));
+            if explicit_prior {
+                assert!(!engine.on_input_source_changed(Some(en.into()), 1_040));
+                assert!(!engine.on_key_event(char_key(), None, 1_055));
+                assert!(!engine.on_input_source_changed(Some(zh.into()), 1_070));
+            }
+            assert!(!engine.on_key_event(char_key(), None, 1_100));
+            assert!(!engine.on_key_event(char_key(), None, 1_150));
+
+            engine.on_app_activated(app(self_id, "SwitchInput"), 1_500);
+            let returned = engine.on_app_activated(app(wechat, "WeChat"), 2_000);
+            assert!(!returned.stats_recorded);
+            assert_eq!(returned.target_input.as_deref(), Some(zh));
+
+            assert!(engine.on_programmatic_input_source_sync(Some(en.into()), 2_001, false));
+            assert_eq!(engine.current_input_id(), Some(en));
+            assert!(!engine.on_input_source_changed(Some(en.into()), 2_300));
+            assert!(!engine.on_idle_tick(5_400));
+            assert_eq!(
+                engine.config().stats[wechat]
+                    .samples
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![PreferenceSample {
+                    input_id: zh.into(),
+                    explicit: explicit_prior,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn active_visit_clock_excludes_multiple_self_app_pauses() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let self_id = "com.switchinput.app";
+        let wechat = "com.tencent.xinWeChat";
+
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), Some(self_id.into()));
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+
+        engine.on_app_activated(app(wechat, "WeChat"), 1_000);
+        engine.on_app_activated(app(self_id, "SwitchInput"), 1_500);
+        engine.on_app_activated(app(wechat, "WeChat"), 10_500);
+        engine.on_app_activated(app(self_id, "SwitchInput"), 11_000);
+        engine.on_app_activated(app(wechat, "WeChat"), 20_000);
+
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 20_500));
+        let too_soon = engine.on_app_activated(app("com.apple.Safari", "Safari"), 21_200);
+        assert!(!too_soon.stats_recorded);
+        assert!(!engine.config().stats.contains_key(wechat));
+
+        engine.on_app_activated(app(wechat, "WeChat"), 30_000);
+        engine.on_input_source_changed(Some(en.into()), 30_200);
+        engine.on_app_activated(app(self_id, "SwitchInput"), 30_600);
+        engine.on_app_activated(app(wechat, "WeChat"), 40_600);
+        assert!(!engine.on_idle_tick(43_000));
+        assert!(engine.on_idle_tick(43_200));
+        assert_eq!(
+            engine.config().stats[wechat]
+                .samples
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![PreferenceSample {
+                input_id: en.into(),
+                explicit: true,
             }]
         );
     }
