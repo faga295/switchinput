@@ -32,22 +32,13 @@ function App() {
   const isMacPopover = desktopAvailable && platform.os === "macos";
   const snapshot = signal(controller.snapshot());
   const uiState = isMacPopover ? createSwitchInputUiState() : undefined;
-  const initialGateRequired = needsPermissionGate(snapshot().permission);
-  const windowOpen = signal(isMacPopover ? initialGateRequired : true);
+  const windowOpen = signal(!isMacPopover);
   const launchAtLogin = signal(false);
   const gateRequired = computed(() => needsPermissionGate(snapshot().permission));
   const applySnapshot = createGateAwareSnapshotSetter(controller, snapshot, gateRequired);
   const lastTrayBounds = signal<Bounds | null>(null);
-  const initialPopoverOrigin = isMacPopover
-    ? resolvePopoverOrigin({
-        anchorBounds: null,
-        displays: displays(),
-        size: MACOS_POPOVER_SIZE,
-      })
-    : null;
-  const popoverOrigin = signal<Point | null>(initialPopoverOrigin);
+  const popoverOrigin = signal<Point | null>(null);
   let lastBlurClosedAt: number | null = null;
-  let wasGateRequired = initialGateRequired;
 
   if (desktopAvailable) {
     Application.setQuitMode("explicit");
@@ -91,14 +82,9 @@ function App() {
   };
 
   effect(() => {
-    const required = gateRequired();
-    if (!required && uiState) {
+    if (!gateRequired() && uiState) {
       uiState.inputMonitoringRequested.set(false);
     }
-    if (isMacPopover && required && !wasGateRequired && !windowOpen()) {
-      openMainWindow();
-    }
-    wasGateRequired = required;
   });
 
   effect(() => {
@@ -239,13 +225,13 @@ function App() {
         title="SwitchInput"
         frame="none"
         defaultSize={MACOS_POPOVER_SIZE}
-        defaultPosition={initialPopoverOrigin ?? "center"}
+        defaultPosition={popoverOrigin() ?? "center"}
         movable={false}
         resizable={false}
         minimizable={false}
         maximizable={false}
-        closeOnBlur={!gateRequired()}
-        closeOnEscape={!gateRequired()}
+        closeOnBlur={true}
+        closeOnEscape={true}
         level="floating"
         taskbar={false}
         workspaces="all"
