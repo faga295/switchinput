@@ -2,8 +2,11 @@ import { computed, effect, mount, signal } from "nsh";
 import { Application, Tray, Window, isAvailable as desktopAvailable } from "nsh/desktop";
 import { SwitchInputBridge } from "switchinput-native";
 import trayIcon from "./assets/tray-icon.svg";
-import { needsPermissionGate } from "./src/PermissionGate";
-import { createSwitchInputController } from "./src/controller";
+import {
+  createGateAwareSnapshotSetter,
+  createSwitchInputController,
+  needsPermissionGate,
+} from "./src/controller";
 import { SwitchInputView } from "./src/SwitchInputView";
 
 const bridge = new SwitchInputBridge();
@@ -15,6 +18,7 @@ function App() {
   const windowOpen = signal(true);
   const launchAtLogin = signal(false);
   const gateRequired = computed(() => needsPermissionGate(snapshot().permission));
+  const applySnapshot = createGateAwareSnapshotSetter(controller, snapshot, gateRequired);
 
   if (desktopAvailable) {
     Application.setQuitMode("explicit");
@@ -43,12 +47,13 @@ function App() {
 
   // Lightweight revision polling for background app-switch and first-input updates
   effect(() => {
+    if (gateRequired()) return;
     let lastRevision = snapshot().revision;
     const timer = setInterval(() => {
       const currentRevision = controller.revision();
       if (currentRevision !== lastRevision) {
         lastRevision = currentRevision;
-        snapshot.set(controller.snapshot());
+        applySnapshot(controller.snapshot());
       }
     }, 600);
     return () => clearInterval(timer);
@@ -65,10 +70,8 @@ function App() {
         next.permission.accessibility_granted !==
           current.permission.accessibility_granted ||
         next.permission.supported !== current.permission.supported;
-      if (permissionChanged && !needsPermissionGate(next.permission)) {
-        snapshot.set(controller.refresh());
-      } else if (permissionChanged || next.revision !== current.revision) {
-        snapshot.set(next);
+      if (permissionChanged || next.revision !== current.revision) {
+        applySnapshot(next);
       }
     }, 500);
     return () => clearInterval(timer);
@@ -109,7 +112,7 @@ function App() {
           label: "Auto-switch Input Source",
           checked: snap.enabled,
           onSelect: () => {
-            snapshot.set(controller.setEnabled(!snap.enabled));
+            applySnapshot(controller.setEnabled(!snap.enabled));
           },
         },
         {
@@ -120,7 +123,7 @@ function App() {
           disabled: snap.pending_recommend_count === 0,
           onSelect: () => {
             controller.applyRecommended();
-            snapshot.set(controller.snapshot());
+            applySnapshot(controller.snapshot());
           },
         },
         { type: "separator" },
@@ -165,7 +168,7 @@ function App() {
       <SwitchInputView
         controller={controller}
         snapshot={() => snapshot()}
-        onSnapshotChange={(next) => snapshot.set(next)}
+        onSnapshotChange={applySnapshot}
       />
     </Window>
   );

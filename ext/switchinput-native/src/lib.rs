@@ -655,6 +655,7 @@ impl SwitchInputBridge {
 
     /// Stops background monitoring cleanly.
     pub fn stop(&self) {
+        self.inner.backend.close_permission_panel();
         self.inner.backend.stop_monitoring();
         self.inner.flush_dirty_config();
         self.inner.sync.stop();
@@ -1015,8 +1016,11 @@ mod tests {
         monitoring: AtomicBool,
         installed_app_queries: AtomicU32,
         permission_panel_syncs: AtomicU32,
+        panel_visible: AtomicBool,
+        close_panel_calls: AtomicU32,
         key_listener_active: AtomicBool,
         focus_listener_active: AtomicBool,
+        input_monitoring_granted: AtomicBool,
         accessibility_granted: AtomicBool,
         start_calls: AtomicU32,
         stop_calls: AtomicU32,
@@ -1033,8 +1037,11 @@ mod tests {
                 monitoring: AtomicBool::new(false),
                 installed_app_queries: AtomicU32::new(0),
                 permission_panel_syncs: AtomicU32::new(0),
+                panel_visible: AtomicBool::new(false),
+                close_panel_calls: AtomicU32::new(0),
                 key_listener_active: AtomicBool::new(true),
                 focus_listener_active: AtomicBool::new(true),
+                input_monitoring_granted: AtomicBool::new(true),
                 accessibility_granted: AtomicBool::new(true),
                 start_calls: AtomicU32::new(0),
                 stop_calls: AtomicU32::new(0),
@@ -1111,14 +1118,19 @@ mod tests {
             PermissionStatus {
                 platform: "test".into(),
                 supported: true,
-                input_monitoring_granted: true,
+                input_monitoring_granted: self.input_monitoring_granted.load(Ordering::SeqCst),
                 accessibility_granted: self.accessibility_granted.load(Ordering::SeqCst),
                 message: None,
             }
         }
 
         fn request_input_monitoring_permission(&self) -> bool {
-            true
+            if self.input_monitoring_granted.load(Ordering::SeqCst) {
+                true
+            } else {
+                self.panel_visible.store(true, Ordering::SeqCst);
+                false
+            }
         }
 
         fn request_accessibility_permission(&self) -> bool {
@@ -1128,6 +1140,11 @@ mod tests {
 
         fn sync_permission_panel(&self, _permission: &PermissionStatus) {
             self.permission_panel_syncs.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn close_permission_panel(&self) {
+            self.close_panel_calls.fetch_add(1, Ordering::SeqCst);
+            self.panel_visible.store(false, Ordering::SeqCst);
         }
 
         fn start_monitoring(&self, callback: EventCallback) -> Result<(), String> {
@@ -1598,6 +1615,85 @@ mod tests {
         assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.permission_panel_syncs.load(Ordering::SeqCst), 1);
         assert_eq!(backend.installed_app_queries.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn refresh_permissions_restarting_missing_listener_preserves_newly_opened_panel() {
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            None,
+        ));
+        backend
+            .accessibility_granted
+            .store(true, Ordering::SeqCst);
+        backend
+            .input_monitoring_granted
+            .store(false, Ordering::SeqCst);
+        backend.focus_listener_active.store(false, Ordering::SeqCst);
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let bridge = SwitchInputBridge {
+            inner: Arc::new(BridgeInner {
+                engine,
+                backend: backend.clone(),
+                storage: None,
+                stats_dirty: Arc::new(AtomicBool::new(false)),
+                last_key_at: Arc::new(Mutex::new(None)),
+                sync,
+            }),
+        };
+        bridge.start();
+        assert!(!bridge.request_permission());
+        assert!(backend.panel_visible.load(Ordering::SeqCst));
+
+        let _ = bridge.refresh_permissions();
+
+        assert!(backend.stop_calls.load(Ordering::SeqCst) >= 1);
+        assert!(backend.start_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(backend.close_panel_calls.load(Ordering::SeqCst), 0);
+        assert!(backend.panel_visible.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stop_closes_permission_panel() {
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            None,
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let bridge = SwitchInputBridge {
+            inner: Arc::new(BridgeInner {
+                engine,
+                backend: backend.clone(),
+                storage: None,
+                stats_dirty: Arc::new(AtomicBool::new(false)),
+                last_key_at: Arc::new(Mutex::new(None)),
+                sync,
+            }),
+        };
+        bridge.start();
+        bridge.stop();
+
+        assert_eq!(backend.close_panel_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

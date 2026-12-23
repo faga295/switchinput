@@ -35,6 +35,7 @@ pub trait PlatformBackend: Send + Sync {
     fn request_input_monitoring_permission(&self) -> bool;
     fn request_accessibility_permission(&self) -> bool;
     fn sync_permission_panel(&self, _permission: &PermissionStatus) {}
+    fn close_permission_panel(&self) {}
     fn relaunch_app(&self) -> bool {
         false
     }

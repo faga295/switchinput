@@ -1,13 +1,19 @@
-import { mount, signal } from "nsh";
+import { computed, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import { SwitchInputBridge } from "switchinput-native";
-import { createSwitchInputController } from "./controller";
+import {
+  createGateAwareSnapshotSetter,
+  createSwitchInputController,
+  needsPermissionGate,
+} from "./controller";
 import { SwitchInputView } from "./SwitchInputView";
 
 function TestGateApp() {
   const bridge = SwitchInputBridge.createDemoWithPermissions(false, false);
   const controller = createSwitchInputController(bridge);
   const snapshot = signal(controller.snapshot());
+  const gateRequired = computed(() => needsPermissionGate(snapshot().permission));
+  const applySnapshot = createGateAwareSnapshotSetter(controller, snapshot, gateRequired);
 
   return (
     <Window
@@ -19,7 +25,7 @@ function TestGateApp() {
       <SwitchInputView
         controller={controller}
         snapshot={() => snapshot()}
-        onSnapshotChange={(next) => snapshot.set(next)}
+        onSnapshotChange={applySnapshot}
       />
     </Window>
   );

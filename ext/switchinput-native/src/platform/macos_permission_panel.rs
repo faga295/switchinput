@@ -37,7 +37,6 @@ const ENTRANCE_SLIDE_OFFSET_PT: f64 = 18.0;
 const SETTINGS_TRACK_INTERVAL_SECS: f64 = 0.25;
 const SETTINGS_CLOSED_GRACE_TICKS: u8 = 2;
 const DRAG_THRESHOLD_PT: f64 = 3.0;
-const SETTINGS_DROP_MARGIN_PT: f64 = 48.0;
 const GHOST_ANIMATION_KEY: &str = "switchinput.dragUpGhost";
 const CHEVRON_ANIMATION_KEY: &str = "switchinput.dragUpChevron";
 
@@ -99,26 +98,29 @@ pub(crate) fn permission_panel_should_close(
     )
 }
 
-fn point_near_rect(point: NSPoint, rect: NSRect, margin: f64) -> bool {
-    point.x >= rect.origin.x - margin
-        && point.x <= rect.origin.x + rect.size.width + margin
-        && point.y >= rect.origin.y - margin
-        && point.y <= rect.origin.y + rect.size.height + margin
+fn point_in_rect(point: NSPoint, rect: NSRect) -> bool {
+    point.x >= rect.origin.x
+        && point.x <= rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y <= rect.origin.y + rect.size.height
 }
 
 pub(crate) fn should_close_after_drag_drop(
+    active_kind: PermissionGuideKind,
     operation: NSDragOperation,
-    screen_point: NSPoint,
     mouse_location: NSPoint,
-    settings_rect: Option<NSRect>,
+    windows_front_to_back: &[(bool, NSRect)],
 ) -> bool {
+    if active_kind != PermissionGuideKind::InputMonitoring {
+        return false;
+    }
     if operation == NSDragOperation::None {
         return false;
     }
-    settings_rect.is_some_and(|rect| {
-        point_near_rect(screen_point, rect, SETTINGS_DROP_MARGIN_PT)
-            || point_near_rect(mouse_location, rect, SETTINGS_DROP_MARGIN_PT)
-    })
+    windows_front_to_back
+        .iter()
+        .find(|(_, rect)| point_in_rect(mouse_location, *rect))
+        .is_some_and(|(is_settings, _)| *is_settings)
 }
 
 pub(crate) fn update_settings_visibility_should_close(
@@ -203,46 +205,40 @@ pub(crate) fn compute_panel_origin_below_settings(
     }
 }
 
-fn find_system_settings_window_rect(mtm: MainThreadMarker) -> Option<NSRect> {
+fn collect_layer0_windows_front_to_back(mtm: MainThreadMarker) -> Vec<(bool, NSRect)> {
     let bundle_id = NSString::from_str(SYSTEM_SETTINGS_BUNDLE_ID);
     let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id);
     if apps.is_empty() {
-        return None;
+        return Vec::new();
     }
     let pids: Vec<i32> = apps.iter().map(|app| app.processIdentifier()).collect();
 
     let screens = NSScreen::screens(mtm);
     if screens.is_empty() {
-        return None;
+        return Vec::new();
     }
     let primary_screen_height = screens.objectAtIndex(0).frame().size.height;
 
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let cf_list = CGWindowListCopyWindowInfo(options, 0)?;
+    let Some(cf_list) = CGWindowListCopyWindowInfo(options, 0) else {
+        return Vec::new();
+    };
     let ns_list: &NSArray<NSDictionary<NSString, AnyObject>> = unsafe {
         &*(&*cf_list as *const _ as *const NSArray<NSDictionary<NSString, AnyObject>>)
     };
 
     let key_pid = NSString::from_str("kCGWindowOwnerPID");
     let key_layer = NSString::from_str("kCGWindowLayer");
+    let key_alpha = NSString::from_str("kCGWindowAlpha");
     let key_bounds = NSString::from_str("kCGWindowBounds");
     let key_x = NSString::from_str("X");
     let key_y = NSString::from_str("Y");
     let key_w = NSString::from_str("Width");
     let key_h = NSString::from_str("Height");
 
+    let mut windows = Vec::new();
     for dict in ns_list.iter() {
-        let Some(pid_obj) = dict.objectForKey(&key_pid) else {
-            continue;
-        };
-        let Some(pid_num) = pid_obj.downcast_ref::<NSNumber>() else {
-            continue;
-        };
-        if !pids.contains(&pid_num.intValue()) {
-            continue;
-        }
-
         let layer = dict
             .objectForKey(&key_layer)
             .and_then(|obj| obj.downcast_ref::<NSNumber>().map(|num| num.intValue()))
@@ -250,6 +246,21 @@ fn find_system_settings_window_rect(mtm: MainThreadMarker) -> Option<NSRect> {
         if layer != 0 {
             continue;
         }
+        let alpha = dict
+            .objectForKey(&key_alpha)
+            .and_then(|obj| obj.downcast_ref::<NSNumber>().map(|num| num.doubleValue()))
+            .unwrap_or(1.0);
+        if alpha <= 0.0 {
+            continue;
+        }
+
+        let Some(pid_obj) = dict.objectForKey(&key_pid) else {
+            continue;
+        };
+        let Some(pid_num) = pid_obj.downcast_ref::<NSNumber>() else {
+            continue;
+        };
+        let is_settings = pids.contains(&pid_num.intValue());
 
         let Some(bounds_obj) = dict.objectForKey(&key_bounds) else {
             continue;
@@ -276,13 +287,25 @@ fn find_system_settings_window_rect(mtm: MainThreadMarker) -> Option<NSRect> {
         ) else {
             continue;
         };
-        if w < 300.0 || h < 300.0 {
+        if w <= 0.0 || h <= 0.0 {
             continue;
         }
-        return Some(cg_rect_to_appkit_rect(x, y, w, h, primary_screen_height));
+        windows.push((
+            is_settings,
+            cg_rect_to_appkit_rect(x, y, w, h, primary_screen_height),
+        ));
     }
 
-    None
+    windows
+}
+
+fn find_system_settings_window_rect(mtm: MainThreadMarker) -> Option<NSRect> {
+    collect_layer0_windows_front_to_back(mtm)
+        .into_iter()
+        .find(|(is_settings, rect)| {
+            *is_settings && rect.size.width >= 300.0 && rect.size.height >= 300.0
+        })
+        .map(|(_, rect)| rect)
 }
 
 fn visible_frame_for_rect(mtm: MainThreadMarker, settings_rect: Option<NSRect>) -> Option<NSRect> {
@@ -460,7 +483,7 @@ define_class!(
         fn dragging_session_ended(
             &self,
             _session: &NSDraggingSession,
-            screen_point: NSPoint,
+            _screen_point: NSPoint,
             operation: NSDragOperation,
         ) {
             self.ivars().mouse_down_point.set(None);
@@ -469,9 +492,20 @@ define_class!(
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            let settings_rect = find_system_settings_window_rect(mtm);
+            let active_kind = PANEL_STATE.with(|slot| {
+                slot.try_borrow().ok().and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .filter(|controller| controller.panel.isVisible())
+                        .map(|controller| controller.active_kind)
+                })
+            });
+            let Some(active_kind) = active_kind else {
+                return;
+            };
+            let windows = collect_layer0_windows_front_to_back(mtm);
             let mouse_location = NSEvent::mouseLocation();
-            if should_close_after_drag_drop(operation, screen_point, mouse_location, settings_rect) {
+            if should_close_after_drag_drop(active_kind, operation, mouse_location, &windows) {
                 PANEL_STATE.with(|slot| {
                     if let Ok(mut guard) = slot.try_borrow_mut()
                         && let Some(controller) = guard.as_mut()
@@ -1166,40 +1200,63 @@ mod tests {
     }
 
     #[test]
-    fn should_close_after_drag_drop_requires_accepted_drop_on_settings() {
-        let settings = Some(NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(720.0, 600.0)));
+    fn should_close_after_drag_drop_requires_topmost_settings_window_and_input_monitoring() {
+        let settings = NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(720.0, 600.0));
+        let overlapping_front =
+            NSRect::new(NSPoint::new(350.0, 350.0), NSSize::new(240.0, 180.0));
         let inside = NSPoint::new(450.0, 420.0);
+        let gap_below_settings = NSPoint::new(450.0, 195.0);
         let outside = NSPoint::new(1200.0, 900.0);
+        let only_settings = [(true, settings)];
+        let occluded_settings = [(false, overlapping_front), (true, settings)];
 
         assert!(!should_close_after_drag_drop(
+            PermissionGuideKind::Accessibility,
+            NSDragOperation::Copy,
+            inside,
+            &only_settings,
+        ));
+        assert!(!should_close_after_drag_drop(
+            PermissionGuideKind::InputMonitoring,
             NSDragOperation::None,
             inside,
-            inside,
-            settings
+            &only_settings,
         ));
-        assert!(should_close_after_drag_drop(
+        assert!(!should_close_after_drag_drop(
+            PermissionGuideKind::InputMonitoring,
+            NSDragOperation::Copy,
+            gap_below_settings,
+            &only_settings,
+        ));
+        assert!(!should_close_after_drag_drop(
+            PermissionGuideKind::InputMonitoring,
             NSDragOperation::Copy,
             inside,
-            outside,
-            settings
+            &occluded_settings,
         ));
         assert!(should_close_after_drag_drop(
+            PermissionGuideKind::InputMonitoring,
+            NSDragOperation::Copy,
+            inside,
+            &only_settings,
+        ));
+        assert!(should_close_after_drag_drop(
+            PermissionGuideKind::InputMonitoring,
             NSDragOperation::Generic,
-            outside,
             inside,
-            settings
+            &only_settings,
         ));
         assert!(!should_close_after_drag_drop(
+            PermissionGuideKind::InputMonitoring,
             NSDragOperation::Copy,
             outside,
-            outside,
-            settings
+            &only_settings,
         ));
         assert!(!should_close_after_drag_drop(
+            PermissionGuideKind::InputMonitoring,
             NSDragOperation::Copy,
             inside,
-            inside,
-            None
+            &[],
         ));
     }
 

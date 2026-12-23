@@ -1,4 +1,6 @@
 import { expect, open, test, type AccessibilityNode, type App } from "nsh/test";
+import { createGateAwareSnapshotSetter, needsPermissionGate } from "./src/controller";
+import type { AppSnapshot } from "./src/types";
 
 const DESKTOP_OPTS = { platform: "macos" as const, width: 460, height: 640 };
 const SHORT_WINDOW_OPTS = { platform: "macos" as const, width: 460, height: 300 };
@@ -847,4 +849,89 @@ test("enforces hard permission gate until both permissions are allowed", async (
   expect(app.shows("id:app-search-group")).toBe(true);
   expect(app.shows("id:sync-settings-btn")).toBe(true);
   expect(app.shows("text:VS Code")).toBe(true);
+});
+
+function makeGateSnapshot(
+  revision: number,
+  inputMonitoring: boolean,
+  accessibility: boolean,
+): AppSnapshot {
+  return {
+    revision,
+    enabled: true,
+    current_input_id: null,
+    active_app: null,
+    input_sources: [],
+    rows: [],
+    pending_recommend_count: 0,
+    can_undo: false,
+    undo_label: null,
+    permission: {
+      platform: "macos",
+      supported: true,
+      input_monitoring_granted: inputMonitoring,
+      accessibility_granted: accessibility,
+      message: null,
+    },
+    listener_running: true,
+    last_error: null,
+    sync: {
+      platform: "macos",
+      remote_file_name: "macos.json",
+      active_backend: null,
+      state: "idle",
+      target_summary: null,
+      last_synced_ms: null,
+      last_error: null,
+      settings: {
+        active_backend: null,
+        last_active_backend: null,
+        webdav: { url: "", username: "", folder: "" },
+        s3: { endpoint: "", bucket: "", region: "", access_key_id: "", folder: "" },
+        github: { repo: "", branch: "", folder: "" },
+        azure: { container_url: "", folder: "" },
+      },
+      secrets_present: { webdav: false, s3: false, github: false, azure: false },
+    },
+  };
+}
+
+test("unlocks gated snapshot via controller.refresh() exactly once", () => {
+  let current = makeGateSnapshot(1, false, false);
+  const refreshedSnapshot = makeGateSnapshot(3, true, true);
+  let refreshCalls = 0;
+  const applied: AppSnapshot[] = [];
+
+  const snapshot = {
+    set(next: AppSnapshot) {
+      current = next;
+      applied.push(next);
+    },
+  };
+  const applySnapshot = createGateAwareSnapshotSetter(
+    {
+      refresh() {
+        refreshCalls += 1;
+        return refreshedSnapshot;
+      },
+    },
+    snapshot,
+    () => needsPermissionGate(current.permission),
+  );
+
+  const stillGated = makeGateSnapshot(2, false, true);
+  applySnapshot(stillGated);
+  expect(refreshCalls).toBe(0);
+  expect(current).toBe(stillGated);
+
+  const unlockedFromAllowOrPoller = makeGateSnapshot(2, true, true);
+  applySnapshot(unlockedFromAllowOrPoller);
+  expect(refreshCalls).toBe(1);
+  expect(current).toBe(refreshedSnapshot);
+
+  const postUnlockUpdate = makeGateSnapshot(4, true, true);
+  applySnapshot(postUnlockUpdate);
+  expect(refreshCalls).toBe(1);
+  expect(current).toBe(postUnlockUpdate);
+  expect(applied).toEqual([stillGated, refreshedSnapshot, postUnlockUpdate]);
 });

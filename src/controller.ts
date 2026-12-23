@@ -3,10 +3,32 @@ import type {
   ActionResult,
   AppEntry,
   AppSnapshot,
+  PermissionStatus,
   SaveSyncConfigRequest,
   SaveSyncConfigResult,
   SwitchInputController,
 } from "./types";
+
+export function needsPermissionGate(permission: PermissionStatus): boolean {
+  return (
+    permission.supported &&
+    (!permission.input_monitoring_granted || !permission.accessibility_granted)
+  );
+}
+
+export function createGateAwareSnapshotSetter(
+  controller: Pick<SwitchInputController, "refresh">,
+  snapshot: { set: (next: AppSnapshot) => void },
+  gateRequired: () => boolean,
+): (next: AppSnapshot) => void {
+  return (next: AppSnapshot) => {
+    if (gateRequired() && !needsPermissionGate(next.permission)) {
+      snapshot.set(controller.refresh());
+      return;
+    }
+    snapshot.set(next);
+  };
+}
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
   revision: 0,

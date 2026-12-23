@@ -3,19 +3,15 @@ import { Badge, Button, Card, Separator } from "nsh-shadcn";
 import { Application, isAvailable as desktopAvailable } from "nsh/desktop";
 import accessibilityIcon from "../assets/permission-accessibility.svg";
 import inputMonitoringIcon from "../assets/permission-input-monitoring.svg";
-import type { AppSnapshot, PermissionStatus, SwitchInputController } from "./types";
+import { needsPermissionGate } from "./controller";
+import type { AppSnapshot, SwitchInputController } from "./types";
+
+export { needsPermissionGate };
 
 export interface PermissionGateProps {
   controller: SwitchInputController;
   snapshot: () => AppSnapshot;
   onSnapshotChange: (next: AppSnapshot) => void;
-}
-
-export function needsPermissionGate(permission: PermissionStatus): boolean {
-  return (
-    permission.supported &&
-    (!permission.input_monitoring_granted || !permission.accessibility_granted)
-  );
 }
 
 export function PermissionGate(props: PermissionGateProps) {

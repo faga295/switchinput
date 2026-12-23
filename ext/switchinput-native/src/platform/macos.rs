@@ -1732,6 +1732,10 @@ impl PlatformBackend for MacOsBackend {
         super::macos_permission_panel::sync_permission_panel_state(permission);
     }
 
+    fn close_permission_panel(&self) {
+        super::macos_permission_panel::close_permission_panel();
+    }
+
     fn relaunch_app(&self) -> bool {
         let Some(bundle_path) = super::macos_permission_panel::current_app_bundle_path() else {
             return false;
@@ -1750,6 +1754,7 @@ impl PlatformBackend for MacOsBackend {
             .spawn()
             .is_ok();
         if spawned {
+            self.close_permission_panel();
             self.stop_monitoring();
         }
         spawned
@@ -1926,7 +1931,6 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn stop_monitoring(&self) {
-        super::macos_permission_panel::close_permission_panel();
         self.monitoring.store(false, Ordering::SeqCst);
         if let Some(flag) = self.active_stop_flag() {
             flag.store(true, Ordering::SeqCst);
