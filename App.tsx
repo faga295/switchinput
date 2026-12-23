@@ -1,7 +1,8 @@
-import { effect, mount, signal } from "nsh";
+import { computed, effect, mount, signal } from "nsh";
 import { Application, Tray, Window, isAvailable as desktopAvailable } from "nsh/desktop";
 import { SwitchInputBridge } from "switchinput-native";
 import trayIcon from "./assets/tray-icon.svg";
+import { needsPermissionGate } from "./src/PermissionGate";
 import { createSwitchInputController } from "./src/controller";
 import { SwitchInputView } from "./src/SwitchInputView";
 
@@ -13,6 +14,7 @@ function App() {
   const snapshot = signal(controller.snapshot());
   const windowOpen = signal(true);
   const launchAtLogin = signal(false);
+  const gateRequired = computed(() => needsPermissionGate(snapshot().permission));
 
   if (desktopAvailable) {
     Application.setQuitMode("explicit");
@@ -49,6 +51,26 @@ function App() {
         snapshot.set(controller.snapshot());
       }
     }, 600);
+    return () => clearInterval(timer);
+  });
+
+  effect(() => {
+    if (!gateRequired()) return;
+    const timer = setInterval(() => {
+      const current = snapshot();
+      const next = controller.refreshPermissions();
+      const permissionChanged =
+        next.permission.input_monitoring_granted !==
+          current.permission.input_monitoring_granted ||
+        next.permission.accessibility_granted !==
+          current.permission.accessibility_granted ||
+        next.permission.supported !== current.permission.supported;
+      if (permissionChanged && !needsPermissionGate(next.permission)) {
+        snapshot.set(controller.refresh());
+      } else if (permissionChanged || next.revision !== current.revision) {
+        snapshot.set(next);
+      }
+    }, 500);
     return () => clearInterval(timer);
   });
 

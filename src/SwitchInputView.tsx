@@ -18,6 +18,7 @@ import {
   Separator,
 } from "nsh-shadcn";
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
+import { PermissionGate, needsPermissionGate } from "./PermissionGate";
 import { SyncPage } from "./SyncPage";
 import type {
   AppRowSnapshot,
@@ -177,6 +178,12 @@ export function SwitchInputView(props: SwitchInputViewProps) {
 
   const sources = () => inputSources();
   const permission = () => props.snapshot().permission;
+  const gateRequired = computed(() =>
+    needsPermissionGate(props.snapshot().permission),
+  );
+  const permissionUnsupported = computed(
+    () => !props.snapshot().permission.supported,
+  );
 
   const renderRow = (rowId: string, index: number) => {
     const row = () => rowMap().get(rowId);
@@ -360,7 +367,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           paddingRight: titleBar().right,
         }}
       >
-        {syncPageOpen() ? (
+        {gateRequired() ? null : syncPageOpen() ? (
           <Button
             testID="sync-back-btn"
             variant="ghost"
@@ -416,43 +423,51 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             </InputGroup>
           </View>
         )}
-        <View
-          testID="titlebar-actions"
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-          }}
-        >
-          <Button
-            testID="sync-settings-btn"
-            variant="ghost"
-            size="icon-sm"
-            icon={
-              props.snapshot().sync.state === "syncing"
-                ? "loader-circle"
-                : "cloud"
-            }
-            accessibilityLabel="Cross-device sync"
-            class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
-            style={{ cursor: "default" }}
-            onPress={toggleSyncPage}
-          />
-          {props.snapshot().pending_recommend_count > 0 ? (
+        {gateRequired() ? null : (
+          <View
+            testID="titlebar-actions"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
             <Button
-              testID="apply-recommended-btn"
-              variant="default"
-              size="xs"
-              class="h-7 px-2.5 text-xs cursor-default"
+              testID="sync-settings-btn"
+              variant="ghost"
+              size="icon-sm"
+              icon={
+                props.snapshot().sync.state === "syncing"
+                  ? "loader-circle"
+                  : "cloud"
+              }
+              accessibilityLabel="Cross-device sync"
+              class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
               style={{ cursor: "default" }}
-              label={`Apply (${props.snapshot().pending_recommend_count})`}
-              onPress={handleApplyRecommended}
+              onPress={toggleSyncPage}
             />
-          ) : null}
-        </View>
+            {props.snapshot().pending_recommend_count > 0 ? (
+              <Button
+                testID="apply-recommended-btn"
+                variant="default"
+                size="xs"
+                class="h-7 px-2.5 text-xs cursor-default"
+                style={{ cursor: "default" }}
+                label={`Apply (${props.snapshot().pending_recommend_count})`}
+                onPress={handleApplyRecommended}
+              />
+            ) : null}
+          </View>
+        )}
       </View>
 
-      {syncPageOpen() ? (
+      {gateRequired() ? (
+        <PermissionGate
+          controller={props.controller}
+          snapshot={props.snapshot}
+          onSnapshotChange={props.onSnapshotChange}
+        />
+      ) : syncPageOpen() ? (
         <SyncPage
           controller={props.controller}
           snapshot={props.snapshot}
@@ -468,68 +483,14 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             gap: 10,
           }}
         >
-          {!permission().supported ||
-          !permission().input_monitoring_granted ||
-          !permission().accessibility_granted ? (
+          {permissionUnsupported() ? (
             <Alert testID="permission-banner" icon="triangle-alert">
               <AlertDescription
                 description={
                   permission().message ||
                   "Grant Input Monitoring and Accessibility permissions to enable automatic switching and typing habit recording."
                 }
-              >
-                {permission().supported ? (
-                  <View style={{ flexDirection: "row", gap: 8 }}>
-                    {!permission().input_monitoring_granted ? (
-                      <Button
-                        testID="request-permission-btn"
-                        size="xs"
-                        variant="default"
-                        class="cursor-default"
-                        style={{ cursor: "default" }}
-                        label={
-                          !permission().accessibility_granted
-                            ? "Input Monitoring"
-                            : "Grant Access"
-                        }
-                        onPress={() => {
-                          props.controller.requestPermission();
-                          props.onSnapshotChange(props.controller.refresh());
-                        }}
-                      />
-                    ) : null}
-                    {!permission().accessibility_granted ? (
-                      <Button
-                        testID="request-accessibility-btn"
-                        size="xs"
-                        variant="default"
-                        class="cursor-default"
-                        style={{ cursor: "default" }}
-                        label={
-                          !permission().input_monitoring_granted
-                            ? "Accessibility"
-                            : "Grant Accessibility"
-                        }
-                        onPress={() => {
-                          props.controller.requestAccessibilityPermission();
-                          props.onSnapshotChange(props.controller.refresh());
-                        }}
-                      />
-                    ) : null}
-                    <Button
-                      testID="recheck-permission-btn"
-                      size="xs"
-                      variant="outline"
-                      class="cursor-default"
-                      style={{ cursor: "default" }}
-                      label="Recheck"
-                      onPress={() => {
-                        props.onSnapshotChange(props.controller.refresh());
-                      }}
-                    />
-                  </View>
-                ) : null}
-              </AlertDescription>
+              />
             </Alert>
           ) : null}
 

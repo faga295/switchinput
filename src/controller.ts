@@ -139,6 +139,12 @@ export function createSwitchInputController(bridge: SwitchInputBridge): SwitchIn
     requestAccessibilityPermission() {
       return bridge.requestAccessibilityPermission();
     },
+    refreshPermissions() {
+      return parseJson<AppSnapshot>(bridge.refreshPermissions(), FALLBACK_SNAPSHOT);
+    },
+    relaunchApp() {
+      return bridge.relaunchApp();
+    },
     saveSyncConfig(req: SaveSyncConfigRequest) {
       return parseJson<SaveSyncConfigResult>(
         bridge.saveSyncConfigJson(JSON.stringify(req)),

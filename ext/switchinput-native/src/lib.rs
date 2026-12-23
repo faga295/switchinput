@@ -47,6 +47,8 @@ struct DemoBackend {
     installed: Vec<AppEntry>,
     current: Mutex<String>,
     monitoring: Mutex<bool>,
+    input_monitoring_granted: AtomicBool,
+    accessibility_granted: AtomicBool,
 }
 
 impl DemoBackend {
@@ -127,7 +129,20 @@ impl DemoBackend {
             ],
             current: Mutex::new("com.apple.keylayout.ABC".into()),
             monitoring: Mutex::new(false),
+            input_monitoring_granted: AtomicBool::new(true),
+            accessibility_granted: AtomicBool::new(true),
         }
+    }
+
+    fn with_permissions(input_monitoring: bool, accessibility: bool) -> Self {
+        let backend = Self::new();
+        backend
+            .input_monitoring_granted
+            .store(input_monitoring, Ordering::SeqCst);
+        backend
+            .accessibility_granted
+            .store(accessibility, Ordering::SeqCst);
+        backend
     }
 }
 
@@ -178,17 +193,19 @@ impl PlatformBackend for DemoBackend {
         PermissionStatus {
             platform: "macos".into(),
             supported: true,
-            input_monitoring_granted: true,
-            accessibility_granted: true,
+            input_monitoring_granted: self.input_monitoring_granted.load(Ordering::SeqCst),
+            accessibility_granted: self.accessibility_granted.load(Ordering::SeqCst),
             message: None,
         }
     }
 
     fn request_input_monitoring_permission(&self) -> bool {
+        self.input_monitoring_granted.store(true, Ordering::SeqCst);
         true
     }
 
     fn request_accessibility_permission(&self) -> bool {
+        self.accessibility_granted.store(true, Ordering::SeqCst);
         true
     }
 
@@ -391,6 +408,19 @@ impl BridgeInner {
         }
     }
 
+    fn refresh_permission_state(&self) {
+        let permission = self.backend.permission_status();
+        self.backend.sync_permission_panel(&permission);
+        if permission.supported
+            && self.backend.is_monitoring()
+            && ((permission.input_monitoring_granted && !self.backend.has_key_listener())
+                || (permission.accessibility_granted && !self.backend.has_focus_listener()))
+        {
+            self.backend.stop_monitoring();
+            self.start_monitor();
+        }
+    }
+
     fn start_monitor(&self) {
         if self.backend.is_monitoring() {
             return;
@@ -590,7 +620,15 @@ impl SwitchInputBridge {
 
     /// Creates an isolated in-memory bridge with deterministic fixtures for tests.
     pub fn create_demo() -> Self {
-        let backend: Arc<dyn PlatformBackend> = Arc::new(DemoBackend::new());
+        Self::create_demo_with_permissions(true, true)
+    }
+
+    /// Creates an isolated in-memory demo bridge with custom initial permission flags for tests.
+    pub fn create_demo_with_permissions(input_monitoring: bool, accessibility: bool) -> Self {
+        let backend: Arc<dyn PlatformBackend> = Arc::new(DemoBackend::with_permissions(
+            input_monitoring,
+            accessibility,
+        ));
         let self_id = backend.self_app_id();
         let engine = Arc::new(Mutex::new(SwitchEngine::new(demo_config(), self_id)));
         let platform = backend.permission_status().platform;
@@ -626,18 +664,26 @@ impl SwitchInputBridge {
     pub fn refresh(&self) -> String {
         self.inner.sync_discovered_apps();
         self.inner.sync_platform_inputs();
-        let permission = self.inner.backend.permission_status();
-        if permission.supported
-            && self.inner.backend.is_monitoring()
-            && ((permission.input_monitoring_granted && !self.inner.backend.has_key_listener())
-                || (permission.accessibility_granted
-                    && !self.inner.backend.has_focus_listener()))
-        {
-            self.inner.backend.stop_monitoring();
-            self.inner.start_monitor();
-        }
+        self.inner.refresh_permission_state();
         self.inner.sync.pull_now();
         self.snapshot_json()
+    }
+
+    /// Refreshes permission state, updates the native permission guide panel, and restarts missing listeners.
+    pub fn refresh_permissions(&self) -> String {
+        self.inner.refresh_permission_state();
+        self.snapshot_json()
+    }
+
+    /// Flushes dirty config, schedules a detached relaunch of the current macOS app bundle, and stops sync if scheduled.
+    pub fn relaunch_app(&self) -> bool {
+        self.inner.flush_dirty_config();
+        if self.inner.backend.relaunch_app() {
+            self.inner.sync.stop();
+            true
+        } else {
+            false
+        }
     }
 
     /// Current monotonic state revision for lightweight UI change checks.
@@ -967,6 +1013,8 @@ mod tests {
         current_queries: AtomicU32,
         frontmost: Mutex<Option<AppEntry>>,
         monitoring: AtomicBool,
+        installed_app_queries: AtomicU32,
+        permission_panel_syncs: AtomicU32,
         key_listener_active: AtomicBool,
         focus_listener_active: AtomicBool,
         accessibility_granted: AtomicBool,
@@ -983,6 +1031,8 @@ mod tests {
                 current_queries: AtomicU32::new(0),
                 frontmost: Mutex::new(frontmost),
                 monitoring: AtomicBool::new(false),
+                installed_app_queries: AtomicU32::new(0),
+                permission_panel_syncs: AtomicU32::new(0),
                 key_listener_active: AtomicBool::new(true),
                 focus_listener_active: AtomicBool::new(true),
                 accessibility_granted: AtomicBool::new(true),
@@ -1053,6 +1103,7 @@ mod tests {
         }
 
         fn list_installed_apps(&self) -> Vec<AppEntry> {
+            self.installed_app_queries.fetch_add(1, Ordering::SeqCst);
             Vec::new()
         }
 
@@ -1073,6 +1124,10 @@ mod tests {
         fn request_accessibility_permission(&self) -> bool {
             self.accessibility_granted.store(true, Ordering::SeqCst);
             true
+        }
+
+        fn sync_permission_panel(&self, _permission: &PermissionStatus) {
+            self.permission_panel_syncs.fetch_add(1, Ordering::SeqCst);
         }
 
         fn start_monitoring(&self, callback: EventCallback) -> Result<(), String> {
@@ -1505,6 +1560,44 @@ mod tests {
         let _ = bridge.refresh();
         assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn refresh_permissions_restarts_missing_listeners_without_scanning_apps() {
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.keylayout.ABC".into()),
+            None,
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let bridge = SwitchInputBridge {
+            inner: Arc::new(BridgeInner {
+                engine,
+                backend: backend.clone(),
+                storage: None,
+                stats_dirty: Arc::new(AtomicBool::new(false)),
+                last_key_at: Arc::new(Mutex::new(None)),
+                sync,
+            }),
+        };
+        bridge.start();
+        backend.key_listener_active.store(false, Ordering::SeqCst);
+
+        let _ = bridge.refresh_permissions();
+
+        assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.permission_panel_syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.installed_app_queries.load(Ordering::SeqCst), 0);
     }
 
     #[test]

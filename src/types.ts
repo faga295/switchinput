@@ -147,6 +147,8 @@ export interface SwitchInputController {
   undo(): ActionResult;
   requestPermission(): boolean;
   requestAccessibilityPermission(): boolean;
+  refreshPermissions(): AppSnapshot;
+  relaunchApp(): boolean;
   saveSyncConfig(req: SaveSyncConfigRequest): SaveSyncConfigResult;
   disableSync(): AppSnapshot;
 }

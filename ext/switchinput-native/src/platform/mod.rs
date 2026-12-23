@@ -4,6 +4,8 @@ use crate::model::{AppEntry, InputSource, KeyEventInfo, PermissionStatus};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_permission_panel;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(any(target_os = "windows", test))]
@@ -32,6 +34,10 @@ pub trait PlatformBackend: Send + Sync {
     fn permission_status(&self) -> PermissionStatus;
     fn request_input_monitoring_permission(&self) -> bool;
     fn request_accessibility_permission(&self) -> bool;
+    fn sync_permission_panel(&self, _permission: &PermissionStatus) {}
+    fn relaunch_app(&self) -> bool {
+        false
+    }
     fn start_monitoring(&self, callback: EventCallback) -> Result<(), String>;
     fn stop_monitoring(&self);
     fn is_monitoring(&self) -> bool;

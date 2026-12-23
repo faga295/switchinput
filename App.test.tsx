@@ -811,3 +811,40 @@ test("restores the last active backend after disabling sync", async () => {
   expect(app.accessibility("id:sync-backend-github")?.label).toBe("GitHub");
   expect(app.accessibility("id:sync-backend-webdav")?.label).toBe("WebDAV");
 });
+
+test("enforces hard permission gate until both permissions are allowed", async () => {
+  const app = await open("./src/TestGateEntry.tsx", DESKTOP_OPTS);
+
+  expect(app.shows("id:permission-gate")).toBe(true);
+  expect(app.shows("id:permission-icon-input-monitoring")).toBe(true);
+  expect(app.shows("id:permission-icon-accessibility")).toBe(true);
+  expect(app.shows("id:allow-input-monitoring-btn")).toBe(true);
+  expect(app.shows("id:allow-accessibility-btn")).toBe(true);
+  expect(app.shows("id:app-search-group")).toBe(false);
+  expect(app.shows("id:sync-settings-btn")).toBe(false);
+  expect(app.shows("id:apply-recommended-btn")).toBe(false);
+  expect(app.shows("text:VS Code")).toBe(false);
+
+  const axRow = app.layout("id:permission-row-accessibility");
+  const imRow = app.layout("id:permission-row-input-monitoring");
+  expect(axRow).not.toBeNull();
+  expect(imRow).not.toBeNull();
+  expect((axRow?.y ?? 999) < (imRow?.y ?? 0)).toBe(true);
+
+  await expect(app.press("id:allow-input-monitoring-btn")).rejects.toThrow(/disabled/);
+  expect(app.shows("id:permission-granted-input-monitoring")).toBe(false);
+  expect(app.shows("id:allow-input-monitoring-btn")).toBe(true);
+
+  await app.press("id:allow-accessibility-btn");
+  expect(app.shows("id:permission-granted-accessibility")).toBe(true);
+  expect(app.texts()).toContain("Allowed");
+  expect(app.shows("id:allow-accessibility-btn")).toBe(false);
+  expect(app.shows("id:permission-gate")).toBe(true);
+  expect(app.shows("id:app-search-group")).toBe(false);
+
+  await app.press("id:allow-input-monitoring-btn");
+  expect(app.shows("id:permission-gate")).toBe(false);
+  expect(app.shows("id:app-search-group")).toBe(true);
+  expect(app.shows("id:sync-settings-btn")).toBe(true);
+  expect(app.shows("text:VS Code")).toBe(true);
+});

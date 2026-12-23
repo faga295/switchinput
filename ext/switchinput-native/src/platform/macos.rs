@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -223,7 +224,6 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
-    fn CGRequestListenEventAccess() -> bool;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -244,9 +244,7 @@ unsafe extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> Boolean;
-    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementSetMessagingTimeout(
         element: AXUIElementRef,
@@ -275,7 +273,7 @@ fn is_main_thread() -> bool {
     unsafe { pthread_main_np() != 0 }
 }
 
-fn run_on_main_async<F: FnOnce() + Send + 'static>(func: F) {
+pub(crate) fn run_on_main_async<F: FnOnce() + Send + 'static>(func: F) {
     if is_main_thread() {
         func();
         return;
@@ -1109,29 +1107,16 @@ fn copy_ax_focused_pid(element: AXUIElementRef, attribute: CFStringRef) -> Optio
     }
 }
 
-fn is_accessibility_trusted() -> bool {
+pub(crate) fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
-fn request_accessibility_trust_prompt() -> bool {
-    let keys = [unsafe { kAXTrustedCheckOptionPrompt }];
-    let values = [unsafe { kCFBooleanTrue }];
-    let options = unsafe {
-        CFDictionaryCreate(
-            ptr::null(),
-            keys.as_ptr(),
-            values.as_ptr(),
-            keys.len() as CFIndex,
-            &kCFTypeDictionaryKeyCallBacks as *const c_void,
-            &kCFTypeDictionaryValueCallBacks as *const c_void,
-        )
-    };
-    if options.is_null() {
-        return false;
-    }
-    let granted = unsafe { AXIsProcessTrustedWithOptions(options) != 0 };
-    unsafe { CFRelease(options) };
-    granted
+pub(crate) fn is_input_monitoring_granted() -> bool {
+    unsafe { CGPreflightListenEventAccess() }
+}
+
+pub(crate) fn current_permission_flags() -> (bool, bool) {
+    (is_input_monitoring_granted(), is_accessibility_trusted())
 }
 
 struct AxFocusHandle {
@@ -1696,7 +1681,7 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn permission_status(&self) -> PermissionStatus {
-        let input_monitoring_granted = unsafe { CGPreflightListenEventAccess() };
+        let input_monitoring_granted = is_input_monitoring_granted();
         let accessibility_granted = is_accessibility_trusted();
         let message = match (input_monitoring_granted, accessibility_granted) {
             (true, true) => None,
@@ -1723,14 +1708,51 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn request_input_monitoring_permission(&self) -> bool {
-        request_input_monitoring_permission_with(
-            || unsafe { CGRequestListenEventAccess() },
-            open_input_monitoring_settings,
+        request_permission_with(
+            is_input_monitoring_granted,
+            || {
+                open_input_monitoring_settings();
+                super::macos_permission_panel::show_permission_panel(
+                    super::macos_permission_panel::PermissionGuideKind::InputMonitoring,
+                );
+            },
         )
     }
 
     fn request_accessibility_permission(&self) -> bool {
-        request_permission_with(request_accessibility_trust_prompt, open_accessibility_settings)
+        request_permission_with(is_accessibility_trusted, || {
+            open_accessibility_settings();
+            super::macos_permission_panel::show_permission_panel(
+                super::macos_permission_panel::PermissionGuideKind::Accessibility,
+            );
+        })
+    }
+
+    fn sync_permission_panel(&self, permission: &PermissionStatus) {
+        super::macos_permission_panel::sync_permission_panel_state(permission);
+    }
+
+    fn relaunch_app(&self) -> bool {
+        let Some(bundle_path) = super::macos_permission_panel::current_app_bundle_path() else {
+            return false;
+        };
+        let spawned = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                "pid=\"$1\"; app=\"$2\"; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; /usr/bin/open \"$app\"",
+            )
+            .arg("_")
+            .arg(std::process::id().to_string())
+            .arg(bundle_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if spawned {
+            self.stop_monitoring();
+        }
+        spawned
     }
 
     fn start_monitoring(&self, callback: EventCallback) -> Result<(), String> {
@@ -1904,6 +1926,7 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn stop_monitoring(&self) {
+        super::macos_permission_panel::close_permission_panel();
         self.monitoring.store(false, Ordering::SeqCst);
         if let Some(flag) = self.active_stop_flag() {
             flag.store(true, Ordering::SeqCst);
@@ -2029,14 +2052,6 @@ where
     granted
 }
 
-fn request_input_monitoring_permission_with<R, O>(request: R, open_settings: O) -> bool
-where
-    R: FnOnce() -> bool,
-    O: FnOnce(),
-{
-    request_permission_with(request, open_settings)
-}
-
 impl Drop for MacOsBackend {
     fn drop(&mut self) {
         self.stop_monitoring();
@@ -2062,8 +2077,7 @@ mod tests {
         cache_input_source_icon_uri_in_dir, cf_date_to_unix_ms, cf_number_to_u64,
         cf_url_to_file_path, create_cf_string, dispatch_and_wait, fnv1a64, fnv1a64_pair,
         handle_focused_pid_sample, is_macos_char_keycode, read_md_item_usage,
-        request_input_monitoring_permission_with, request_permission_with,
-        should_ignore_focus_app, unix_ms_from_cf_absolute_time,
+        request_permission_with, should_ignore_focus_app, unix_ms_from_cf_absolute_time,
     };
     use crate::model::AppEntry;
     use crate::platform::PlatformEvent;
@@ -2426,7 +2440,7 @@ mod tests {
         );
 
         let mut opened = false;
-        let denied = request_input_monitoring_permission_with(
+        let denied = request_permission_with(
             || false,
             || {
                 opened = true;
@@ -2436,7 +2450,7 @@ mod tests {
         assert!(opened);
 
         let mut opened_when_granted = false;
-        let granted = request_input_monitoring_permission_with(
+        let granted = request_permission_with(
             || true,
             || {
                 opened_when_granted = true;
