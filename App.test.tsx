@@ -1,9 +1,19 @@
 import { expect, open, test, type AccessibilityNode, type App } from "nsh/test";
 import { createGateAwareSnapshotSetter, needsPermissionGate } from "./src/controller";
+import {
+  MACOS_POPOVER_SIZE,
+  resolvePopoverOrigin,
+  shouldIgnoreTrayClickAfterBlur,
+} from "./src/popover";
 import type { AppSnapshot } from "./src/types";
 
 const DESKTOP_OPTS = { platform: "macos" as const, width: 460, height: 640 };
 const SHORT_WINDOW_OPTS = { platform: "macos" as const, width: 460, height: 300 };
+const POPOVER_OPTS = {
+  platform: "macos" as const,
+  width: MACOS_POPOVER_SIZE.width,
+  height: MACOS_POPOVER_SIZE.height,
+};
 
 const EXPECTED_DEMO_ORDER = [
   { id: "com.microsoft.VSCode", name: "VS Code" },
@@ -934,4 +944,143 @@ test("unlocks gated snapshot via controller.refresh() exactly once", () => {
   expect(refreshCalls).toBe(1);
   expect(current).toBe(postUnlockUpdate);
   expect(applied).toEqual([stillGated, refreshedSnapshot, postUnlockUpdate]);
+});
+
+test("resolvePopoverOrigin anchors below tray icon, clamps to edges, and handles multi-display/fallback", () => {
+  const primaryDisplay = {
+    id: "0000000000000001",
+    bounds: { origin: { x: 0, y: 0 }, size: { width: 1440, height: 900 } },
+    visibleBounds: { origin: { x: 0, y: 25 }, size: { width: 1440, height: 875 } },
+    primary: true,
+    name: "Built-in",
+    scaleFactor: 2,
+    cutouts: [],
+  };
+  const secondaryDisplay = {
+    id: "0000000000000002",
+    bounds: { origin: { x: 1440, y: 0 }, size: { width: 1920, height: 1080 } },
+    visibleBounds: { origin: { x: 1440, y: 25 }, size: { width: 1920, height: 1055 } },
+    primary: false,
+    name: "External",
+    scaleFactor: 2,
+    cutouts: [],
+  };
+
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: null,
+      displays: [],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toBeNull();
+
+  // Centered below a mid-bar tray icon
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: { origin: { x: 900, y: 0 }, size: { width: 28, height: 24 } },
+      displays: [primaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 704, y: 31 });
+
+  // Right-edge clamp when tray icon is near right side of menu bar
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: { origin: { x: 1390, y: 0 }, size: { width: 28, height: 24 } },
+      displays: [primaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 1010, y: 31 });
+
+  // Left-edge clamp when tray icon is near left edge
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: { origin: { x: 20, y: 0 }, size: { width: 28, height: 24 } },
+      displays: [primaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 10, y: 31 });
+
+  // Multi-display: chooses secondary display containing the tray icon
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: { origin: { x: 3200, y: 0 }, size: { width: 28, height: 24 } },
+      displays: [primaryDisplay, secondaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 2930, y: 31 });
+
+  // Fallback when anchorBounds is null (e.g. Spotlight reopen / initial permission gate)
+  expect(
+    resolvePopoverOrigin({
+      anchorBounds: null,
+      displays: [primaryDisplay, secondaryDisplay],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toEqual({ x: 1010, y: 31 });
+});
+
+test("shouldIgnoreTrayClickAfterBlur suppresses immediate reopen right after blur close", () => {
+  expect(shouldIgnoreTrayClickAfterBlur(null, 1000)).toBe(false);
+  expect(shouldIgnoreTrayClickAfterBlur(1000, 1000)).toBe(true);
+  expect(shouldIgnoreTrayClickAfterBlur(1000, 1259)).toBe(true);
+  expect(shouldIgnoreTrayClickAfterBlur(1000, 1260)).toBe(false);
+  expect(shouldIgnoreTrayClickAfterBlur(1000, 999)).toBe(false);
+});
+
+test("popover mode renders compact 420x560 layout without macOS traffic-light offset and preserves SyncPage draft across close/reopen", async () => {
+  const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
+
+  expect(app.shows("id:popover-shell")).toBe(true);
+  const searchLayout = app.layout("id:app-search-group");
+  const syncBtnLayout = app.layout("id:sync-settings-btn");
+  const applyBtnLayout = app.layout("id:apply-recommended-btn");
+  expect(searchLayout).not.toBeNull();
+  expect(syncBtnLayout).not.toBeNull();
+  expect(applyBtnLayout).not.toBeNull();
+  // No 78px traffic-light offset in popover mode
+  expect((searchLayout?.x ?? 999) < 30).toBe(true);
+  // Header actions fit cleanly inside 420px width
+  expect((applyBtnLayout?.x ?? 0) + (applyBtnLayout?.width ?? 0) <= 420).toBe(true);
+  expect((syncBtnLayout?.x ?? 0) + (syncBtnLayout?.width ?? 0) <= (applyBtnLayout?.x ?? 0)).toBe(true);
+
+  // Preserve search query across close/reopen
+  await app.type("id:app-search-input", "Code");
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+  expect(app.shows("id:app-row-com.tencent.xinWeChat")).toBe(false);
+
+  await app.press("id:test-toggle-popover-mount");
+  expect(app.shows("id:popover-closed-placeholder")).toBe(true);
+  await app.press("id:test-toggle-popover-mount");
+  expect(app.value("id:app-search-input")).toBe("Code");
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+
+  // Open SyncPage, switch to WebDAV, type partial draft + secret, then simulate blur close & reopen
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  await app.press("id:sync-backend-webdav");
+  await app.type("id:sync-webdav-url", "https://dav.draft.example/dav/");
+  await app.type("id:sync-webdav-username", "alice");
+  await app.type("id:sync-webdav-secret", "draft-secret-token");
+
+  await app.press("id:test-toggle-popover-mount");
+  expect(app.shows("id:popover-closed-placeholder")).toBe(true);
+  await app.press("id:test-toggle-popover-mount");
+
+  // Draft state & active SyncPage survive close/reopen
+  expect(app.shows("id:sync-page")).toBe(true);
+  expect(app.shows("id:sync-webdav-url")).toBe(true);
+  expect(app.value("id:sync-webdav-url")).toBe("https://dav.draft.example/dav/");
+  expect(app.value("id:sync-webdav-username")).toBe("alice");
+  expect(app.value("id:sync-webdav-secret")).toBe("draft-secret-token");
+
+  // Explicit Cancel discards the unsaved draft and returns to app list
+  await app.press("id:sync-cancel-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+  expect(app.shows("id:sync-webdav-url")).toBe(false);
 });

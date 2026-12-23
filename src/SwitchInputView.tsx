@@ -19,6 +19,7 @@ import {
 } from "nsh-shadcn";
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
 import { PermissionGate, needsPermissionGate } from "./PermissionGate";
+import type { SwitchInputUiState } from "./popover";
 import { SyncPage } from "./SyncPage";
 import type {
   AppRowSnapshot,
@@ -31,6 +32,8 @@ export interface SwitchInputViewProps {
   controller: SwitchInputController;
   snapshot: () => AppSnapshot;
   onSnapshotChange: (next: AppSnapshot) => void;
+  popoverMode?: boolean;
+  uiState?: SwitchInputUiState;
 }
 
 type InputTileState = "selected" | "recommended" | "idle";
@@ -69,6 +72,13 @@ function badgeGlyph(sourceId: string | null, shortLabel: string | null): string 
 export function SwitchInputView(props: SwitchInputViewProps) {
   const win = desktopAvailable ? currentWindow() : null;
   const titleBar = computed(() => {
+    if (props.popoverMode) {
+      return {
+        height: 44,
+        left: 14,
+        right: 14,
+      };
+    }
     const area = win ? win.titleBar() : { height: 0, left: 0, right: 0 };
     return {
       height: Math.max(48, area.height),
@@ -76,9 +86,9 @@ export function SwitchInputView(props: SwitchInputViewProps) {
       right: area.right > 0 ? area.right + 8 : platform.os === "windows" ? 138 : 14,
     };
   });
-  const query = signal("");
+  const query = props.uiState?.query ?? signal("");
   const searchFocused = signal(false);
-  const syncPageOpen = signal(false);
+  const syncPageOpen = props.uiState?.syncPageOpen ?? signal(false);
 
   const syncSnapshot = () => {
     props.onSnapshotChange(props.controller.snapshot());
@@ -353,10 +363,11 @@ export function SwitchInputView(props: SwitchInputViewProps) {
     );
   };
 
-  return (
+  const content = (
     <View class="flex-1 bg-muted/40">
       <View
-        desktop={{ windowDrag: true }}
+        testID="switchinput-header"
+        desktop={props.popoverMode ? undefined : { windowDrag: true }}
         style={{
           height: titleBar().height,
           flexDirection: "row",
@@ -473,6 +484,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           snapshot={props.snapshot}
           onSnapshotChange={props.onSnapshotChange}
           onClose={closeSyncPage}
+          draftState={props.uiState?.syncDraft}
         />
       ) : (
         <View
@@ -527,4 +539,18 @@ export function SwitchInputView(props: SwitchInputViewProps) {
       )}
     </View>
   );
+
+  if (props.popoverMode) {
+    return (
+      <View
+        testID="popover-shell"
+        class="flex-1 bg-background border border-border/80 overflow-hidden"
+        style={{ borderRadius: 12 }}
+      >
+        {content}
+      </View>
+    );
+  }
+
+  return content;
 }

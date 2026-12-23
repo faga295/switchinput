@@ -1,5 +1,6 @@
 import { Text, View, platform, signal } from "nsh";
 import { Button, Input, ScrollArea, Separator } from "nsh-shadcn";
+import type { SyncDraftState } from "./popover";
 import type {
   AppSnapshot,
   SaveSyncConfigRequest,
@@ -14,6 +15,7 @@ export interface SyncPageProps {
   snapshot: () => AppSnapshot;
   onSnapshotChange: (next: AppSnapshot) => void;
   onClose?: () => void;
+  draftState?: SyncDraftState;
 }
 
 const BACKEND_ORDER: SyncBackendKind[] = ["webdav", "s3", "github", "azure"];
@@ -117,37 +119,70 @@ function defaultBackendFor(
 export function SyncPage(props: SyncPageProps) {
   const initialSync = props.snapshot().sync;
   const initialSettings = initialSync.settings;
-  const formOpen = signal(initialSync.active_backend === null);
-  const openedFromSummary = signal(false);
-  const selectedBackend = signal<SyncBackendKind>(
-    defaultBackendFor(
-      initialSync.active_backend,
-      initialSettings,
-      initialSync.secrets_present,
-    ),
+  const draft = props.draftState;
+  const initialBackend = defaultBackendFor(
+    initialSync.active_backend,
+    initialSettings,
+    initialSync.secrets_present,
   );
-  const localError = signal<string | null>(null);
 
-  const webdavUrl = signal(initialSettings.webdav.url);
-  const webdavUsername = signal(initialSettings.webdav.username);
-  const webdavFolder = signal(initialSettings.webdav.folder);
-  const webdavSecret = signal("");
+  if (draft && !draft.initialized) {
+    draft.formOpen.set(initialSync.active_backend === null);
+    draft.openedFromSummary.set(false);
+    draft.selectedBackend.set(initialBackend);
+    draft.localError.set(null);
+    draft.webdavUrl.set(initialSettings.webdav.url);
+    draft.webdavUsername.set(initialSettings.webdav.username);
+    draft.webdavFolder.set(initialSettings.webdav.folder);
+    draft.webdavSecret.set("");
+    draft.s3Endpoint.set(initialSettings.s3.endpoint);
+    draft.s3Bucket.set(initialSettings.s3.bucket);
+    draft.s3Region.set(initialSettings.s3.region);
+    draft.s3AccessKey.set(initialSettings.s3.access_key_id);
+    draft.s3Folder.set(initialSettings.s3.folder);
+    draft.s3Secret.set("");
+    draft.githubRepo.set(initialSettings.github.repo);
+    draft.githubBranch.set(initialSettings.github.branch);
+    draft.githubFolder.set(initialSettings.github.folder);
+    draft.githubSecret.set("");
+    draft.azureUrl.set(initialSettings.azure.container_url);
+    draft.azureFolder.set(initialSettings.azure.folder);
+    draft.azureSecret.set("");
+    draft.initialized = true;
+  }
 
-  const s3Endpoint = signal(initialSettings.s3.endpoint);
-  const s3Bucket = signal(initialSettings.s3.bucket);
-  const s3Region = signal(initialSettings.s3.region);
-  const s3AccessKey = signal(initialSettings.s3.access_key_id);
-  const s3Folder = signal(initialSettings.s3.folder);
-  const s3Secret = signal("");
+  const formOpen = draft?.formOpen ?? signal(initialSync.active_backend === null);
+  const openedFromSummary = draft?.openedFromSummary ?? signal(false);
+  const selectedBackend =
+    draft?.selectedBackend ?? signal<SyncBackendKind>(initialBackend);
+  const localError = draft?.localError ?? signal<string | null>(null);
 
-  const githubRepo = signal(initialSettings.github.repo);
-  const githubBranch = signal(initialSettings.github.branch);
-  const githubFolder = signal(initialSettings.github.folder);
-  const githubSecret = signal("");
+  const webdavUrl = draft?.webdavUrl ?? signal(initialSettings.webdav.url);
+  const webdavUsername =
+    draft?.webdavUsername ?? signal(initialSettings.webdav.username);
+  const webdavFolder =
+    draft?.webdavFolder ?? signal(initialSettings.webdav.folder);
+  const webdavSecret = draft?.webdavSecret ?? signal("");
 
-  const azureUrl = signal(initialSettings.azure.container_url);
-  const azureFolder = signal(initialSettings.azure.folder);
-  const azureSecret = signal("");
+  const s3Endpoint = draft?.s3Endpoint ?? signal(initialSettings.s3.endpoint);
+  const s3Bucket = draft?.s3Bucket ?? signal(initialSettings.s3.bucket);
+  const s3Region = draft?.s3Region ?? signal(initialSettings.s3.region);
+  const s3AccessKey =
+    draft?.s3AccessKey ?? signal(initialSettings.s3.access_key_id);
+  const s3Folder = draft?.s3Folder ?? signal(initialSettings.s3.folder);
+  const s3Secret = draft?.s3Secret ?? signal("");
+
+  const githubRepo = draft?.githubRepo ?? signal(initialSettings.github.repo);
+  const githubBranch =
+    draft?.githubBranch ?? signal(initialSettings.github.branch);
+  const githubFolder =
+    draft?.githubFolder ?? signal(initialSettings.github.folder);
+  const githubSecret = draft?.githubSecret ?? signal("");
+
+  const azureUrl =
+    draft?.azureUrl ?? signal(initialSettings.azure.container_url);
+  const azureFolder = draft?.azureFolder ?? signal(initialSettings.azure.folder);
+  const azureSecret = draft?.azureSecret ?? signal("");
 
   const sync = () => props.snapshot().sync;
 
@@ -274,6 +309,10 @@ export function SyncPage(props: SyncPageProps) {
       hydrateFormFromSnapshot();
       formOpen.set(false);
       return;
+    }
+    hydrateFormFromSnapshot();
+    if (draft) {
+      draft.initialized = false;
     }
     props.onClose?.();
   };

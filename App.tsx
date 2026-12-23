@@ -1,5 +1,12 @@
-import { computed, effect, mount, signal } from "nsh";
-import { Application, Tray, Window, isAvailable as desktopAvailable } from "nsh/desktop";
+import { computed, effect, mount, platform, signal, type Bounds, type Point } from "nsh";
+import {
+  Application,
+  Tray,
+  Window,
+  displays,
+  isAvailable as desktopAvailable,
+  type WindowRef,
+} from "nsh/desktop";
 import { SwitchInputBridge } from "switchinput-native";
 import trayIcon from "./assets/tray-icon.svg";
 import {
@@ -7,6 +14,12 @@ import {
   createSwitchInputController,
   needsPermissionGate,
 } from "./src/controller";
+import {
+  MACOS_POPOVER_SIZE,
+  createSwitchInputUiState,
+  resolvePopoverOrigin,
+  shouldIgnoreTrayClickAfterBlur,
+} from "./src/popover";
 import { SwitchInputView } from "./src/SwitchInputView";
 
 const bridge = new SwitchInputBridge();
@@ -14,11 +27,25 @@ const controller = createSwitchInputController(bridge);
 controller.start();
 
 function App() {
+  const isMacPopover = desktopAvailable && platform.os === "macos";
   const snapshot = signal(controller.snapshot());
-  const windowOpen = signal(true);
+  const uiState = createSwitchInputUiState();
+  const initialGateRequired = needsPermissionGate(snapshot().permission);
+  const windowOpen = signal(isMacPopover ? initialGateRequired : true);
   const launchAtLogin = signal(false);
   const gateRequired = computed(() => needsPermissionGate(snapshot().permission));
   const applySnapshot = createGateAwareSnapshotSetter(controller, snapshot, gateRequired);
+  const lastTrayBounds = signal<Bounds | null>(null);
+  const initialPopoverOrigin = isMacPopover
+    ? resolvePopoverOrigin({
+        anchorBounds: null,
+        displays: displays(),
+        size: MACOS_POPOVER_SIZE,
+      })
+    : null;
+  const popoverOrigin = signal<Point | null>(initialPopoverOrigin);
+  let lastBlurClosedAt: number | null = null;
+  let wasGateRequired = initialGateRequired;
 
   if (desktopAvailable) {
     Application.setQuitMode("explicit");
@@ -27,15 +54,53 @@ function App() {
       .catch(() => {});
   }
 
-  const openMainWindow = () => {
+  const resolveCurrentPopoverOrigin = (anchorBounds?: Bounds | null): Point | null => {
+    if (anchorBounds) {
+      lastTrayBounds.set(anchorBounds);
+    }
+    const origin = resolvePopoverOrigin({
+      anchorBounds: anchorBounds ?? lastTrayBounds(),
+      displays: displays(),
+      size: MACOS_POPOVER_SIZE,
+    });
+    popoverOrigin.set(origin);
+    return origin;
+  };
+
+  const applyPopoverPlacement = (win: WindowRef) => {
+    const origin = popoverOrigin() ?? resolveCurrentPopoverOrigin();
+    if (origin) {
+      win.setBounds({ origin });
+    }
+    win.focus();
+  };
+
+  const openMainWindow = (anchorBounds?: Bounds | null) => {
+    if (isMacPopover) {
+      const origin = resolveCurrentPopoverOrigin(anchorBounds);
+      const existing = Window.get("main");
+      if (existing && origin) {
+        existing.setBounds({ origin });
+      }
+    }
     windowOpen.set(true);
     snapshot.set(controller.refresh());
     Window.get("main")?.focus();
   };
 
   effect(() => {
+    const required = gateRequired();
+    if (isMacPopover && required && !wasGateRequired && !windowOpen()) {
+      openMainWindow();
+    }
+    wasGateRequired = required;
+  });
+
+  effect(() => {
     if (!desktopAvailable) return;
-    const offReopen = Application.on("reopen", openMainWindow);
+    const offReopen = Application.on("reopen", () => {
+      openMainWindow();
+    });
     const offQuit = Application.on("quit", () => {
       controller.stop();
     });
@@ -89,7 +154,22 @@ function App() {
       tooltip: snap.enabled
         ? "SwitchInput · Auto-switch on"
         : "SwitchInput · Auto-switch paused",
-      onClick: () => {
+      onClick: (event) => {
+        if (isMacPopover) {
+          if (event.bounds) {
+            lastTrayBounds.set(event.bounds);
+          }
+          if (windowOpen()) {
+            windowOpen.set(false);
+            return;
+          }
+          if (shouldIgnoreTrayClickAfterBlur(lastBlurClosedAt, Date.now())) {
+            lastBlurClosedAt = null;
+            return;
+          }
+          openMainWindow(event.bounds);
+          return;
+        }
         if (visible) {
           Window.get("main")?.focus();
         } else {
@@ -98,7 +178,13 @@ function App() {
       },
       menu: [
         {
-          label: visible ? "Hide Window" : "Show Window",
+          label: isMacPopover
+            ? visible
+              ? "Hide SwitchInput"
+              : "Show SwitchInput"
+            : visible
+              ? "Hide Window"
+              : "Show Window",
           onSelect: () => {
             if (visible) {
               windowOpen.set(false);
@@ -149,6 +235,51 @@ function App() {
     });
   });
 
+  if (isMacPopover) {
+    return (
+      <Window
+        id="main"
+        kind="popup"
+        title="SwitchInput"
+        frame="none"
+        defaultSize={MACOS_POPOVER_SIZE}
+        defaultPosition={initialPopoverOrigin ?? "center"}
+        movable={false}
+        resizable={false}
+        minimizable={false}
+        maximizable={false}
+        closeOnBlur={true}
+        closeOnEscape={true}
+        level="floating"
+        taskbar={false}
+        workspaces="all"
+        transparent={true}
+        shadow={true}
+        open={windowOpen()}
+        ref={applyPopoverPlacement}
+        onOpenChange={({ open, reason }) => {
+          if (!open && reason === "blur") {
+            lastBlurClosedAt = Date.now();
+          }
+          windowOpen.set(open);
+        }}
+        onFocusChange={({ focused }) => {
+          if (focused) {
+            snapshot.set(controller.refresh());
+          }
+        }}
+      >
+        <SwitchInputView
+          controller={controller}
+          snapshot={() => snapshot()}
+          onSnapshotChange={applySnapshot}
+          popoverMode={true}
+          uiState={uiState}
+        />
+      </Window>
+    );
+  }
+
   return (
     <Window
       id="main"
@@ -169,6 +300,7 @@ function App() {
         controller={controller}
         snapshot={() => snapshot()}
         onSnapshotChange={applySnapshot}
+        uiState={uiState}
       />
     </Window>
   );

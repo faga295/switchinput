@@ -4,6 +4,9 @@
   "version": "1.0.0",
   "build": 1,
   "singleInstance": true,
+  "macos": {
+    "activationPolicy": "accessory"
+  },
   "dependencies": {
     "switchinput-native": {
       "path": "ext/switchinput-native"
