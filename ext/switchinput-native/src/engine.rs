@@ -272,6 +272,11 @@ impl SwitchEngine {
         true
     }
 
+    pub fn site_icon_uri(&self, host: &str) -> Option<String> {
+        let canonical_host = canonicalize_site_host(host)?;
+        self.site_icons.get(&canonical_host).cloned()
+    }
+
     pub fn preload_site_icons_from_dir(&mut self, cache_dir: &Path) {
         let hosts: BTreeSet<String> = self
             .config
@@ -6275,6 +6280,11 @@ mod tests {
 
         assert!(engine.set_site_icon_uri("WWW.docs.feishu.cn", "file:///tmp/docs.png".into()));
         assert!(!engine.set_site_icon_uri("docs.feishu.cn", "file:///tmp/docs.png".into()));
+        assert_eq!(
+            engine.site_icon_uri("www.docs.feishu.cn").as_deref(),
+            Some("file:///tmp/docs.png")
+        );
+        assert_eq!(engine.site_icon_uri("unknown.example.com"), None);
         assert!(!engine.config().apps.contains_key("site:docs.feishu.cn"));
         let snap = engine.snapshot(
             permission(),

@@ -530,6 +530,8 @@ pub struct BrowserExtensionStatus {
     #[serde(default)]
     pub active_site_host: Option<String>,
     #[serde(default)]
+    pub active_site_icon_uri: Option<String>,
+    #[serde(default)]
     pub active_browser_app_id: Option<String>,
     #[serde(default)]
     pub active_browser_name: Option<String>,

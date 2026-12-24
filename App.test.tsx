@@ -1196,6 +1196,7 @@ test("renders animated Spinner in titlebar sync button while saving enters synci
 
   expect(app.shows("id:sync-settings-btn")).toBe(true);
   expect(app.shows("id:sync-settings-spinner")).toBe(false);
+  expect(app.shows("id:sync-settings-icon")).toBe(true);
 
   await app.press("id:test-toggle-syncing");
   await app.press("id:sync-settings-btn");
@@ -1208,6 +1209,7 @@ test("renders animated Spinner in titlebar sync button while saving enters synci
   expect(app.shows("id:sync-summary")).toBe(true);
   expect(app.shows("text:自动同步中…")).toBe(true);
   expect(app.shows("id:sync-settings-spinner")).toBe(true);
+  expect(app.shows("id:sync-settings-icon")).toBe(false);
   expect(app.accessibility("id:sync-settings-spinner")?.role).toBe("progressbar");
   expect(app.accessibility("id:sync-settings-btn")?.label).toBe("Cross-device sync");
 
@@ -1234,6 +1236,7 @@ test("renders animated Spinner in titlebar sync button while saving enters synci
 
   await app.press("id:test-toggle-syncing");
   expect(app.shows("id:sync-settings-spinner")).toBe(false);
+  expect(app.shows("id:sync-settings-icon")).toBe(true);
   expect(app.shows("text:自动同步中…")).toBe(false);
 
   await app.press("id:sync-settings-btn");
@@ -1598,6 +1601,17 @@ test("computes current-site strip visibility, pinned visible site rows, and site
     "site:docs.github.com",
   ]);
   expect(existingActive[0]?.is_active).toBe(true);
+
+  const connectedWithIcon: BrowserExtensionStatus = {
+    ...connected,
+    active_site_icon_uri: "file:///tmp/sub-github.png",
+  };
+  expect(getCurrentSiteDisplay(rows, connectedWithIcon)?.icon_uri).toBe(
+    "file:///tmp/sub-github.png",
+  );
+  const visibleWithIcon = buildVisibleSiteRows(rows, connectedWithIcon, "");
+  expect(visibleWithIcon[0]?.id).toBe("site:sub.github.com");
+  expect(visibleWithIcon[0]?.icon_uri).toBe("file:///tmp/sub-github.png");
 });
 
 test("opens site onboarding when disconnected and returns cleanly to apps view", async () => {
@@ -1637,4 +1651,26 @@ test("opens site onboarding when disconnected and returns cleanly to apps view",
   await app.press("id:sites-toggle-btn");
   expect(app.shows("id:site-onboarding-view")).toBe(false);
   expect(app.shows("id:app-search-input")).toBe(true);
+});
+
+test("long site hostname truncates cleanly without overlapping input source tiles", async () => {
+  const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
+  await app.press("id:test-seed-long-site");
+  expect(app.shows("id:current-site-strip")).toBe(true);
+  expect(app.shows("id:current-site-active-dot")).toBe(true);
+  expect(app.texts()).not.toContain("Current");
+  await app.press("id:sites-toggle-btn");
+
+  const rowId = "site:budapest-publish.frontend-cloud.corp.example.com";
+  expect(app.shows(`id:site-row-${rowId}`)).toBe(true);
+
+  const nameLayout = app.layout(`id:site-name-${rowId}`);
+  const firstTileLayout = app.layout(
+    `id:input-tile-${rowId}-com.apple.keylayout.ABC`,
+  );
+  expect(nameLayout).not.toBeNull();
+  expect(firstTileLayout).not.toBeNull();
+  expect(nameLayout!.x + nameLayout!.width).toBeLessThanOrEqual(
+    firstTileLayout!.x + 0.5,
+  );
 });

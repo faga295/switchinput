@@ -37,6 +37,7 @@ export interface BrowserExtensionStatus {
   connected: boolean;
   connected_browsers: string[];
   active_site_host: string | null;
+  active_site_icon_uri?: string | null;
   active_browser_app_id: string | null;
   active_browser_name: string | null;
   extension_dir: string | null;

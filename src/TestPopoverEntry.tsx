@@ -11,18 +11,46 @@ function TestPopoverApp() {
   const bridge = SwitchInputBridge.createDemo();
   const baseController = createSwitchInputController(bridge);
   const holdSyncing = signal(false);
+  const seedLongSite = signal(false);
 
   const patchSyncState = (next: AppSnapshot): AppSnapshot => {
-    if (!holdSyncing() || !next.sync.active_backend) {
-      return next;
+    let patched = next;
+    if (holdSyncing() && patched.sync.active_backend) {
+      patched = {
+        ...patched,
+        sync: {
+          ...patched.sync,
+          state: "syncing",
+        },
+      };
     }
-    return {
-      ...next,
-      sync: {
-        ...next.sync,
-        state: "syncing",
-      },
-    };
+    if (seedLongSite()) {
+      const longHost = "budapest-publish.frontend-cloud.corp.example.com";
+      patched = {
+        ...patched,
+        browser_extension: {
+          connected: true,
+          active_site_host: longHost,
+          active_browser_name: "ego lite",
+          active_browser_id: "com.citrolabs.ego.lite",
+        },
+        rows: [
+          {
+            id: `site:${longHost}`,
+            name: longHost,
+            kind: "site",
+            icon_uri: null,
+            configured_input_id: "com.apple.keylayout.ABC",
+            recommended_input_id: null,
+            is_active: true,
+            is_running: false,
+            inherited_from: null,
+          },
+          ...patched.rows,
+        ],
+      };
+    }
+    return patched;
   };
 
   const controller: SwitchInputController = {
@@ -67,6 +95,15 @@ function TestPopoverApp() {
             label={holdSyncing() ? "Finish Syncing" : "Hold Syncing"}
             onPress={() => {
               holdSyncing.set(!holdSyncing());
+              snapshot.set(controller.snapshot());
+            }}
+          />
+          <Button
+            testID="test-seed-long-site"
+            size="xs"
+            label="Seed Long Site"
+            onPress={() => {
+              seedLongSite.set(true);
               snapshot.set(controller.snapshot());
             }}
           />

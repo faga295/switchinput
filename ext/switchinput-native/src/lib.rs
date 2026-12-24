@@ -481,10 +481,19 @@ impl BridgeInner {
             } else {
                 (None, None, None)
             };
+            let active_site_icon_uri = active_site_host.as_deref().and_then(|host| {
+                engine.site_icon_uri(host).or_else(|| {
+                    site_icons::load_cached_site_icon_uri(
+                        &site_icons::default_site_icon_cache_dir(),
+                        host,
+                    )
+                })
+            });
             snapshot.browser_extension = BrowserExtensionStatus {
                 connected,
                 connected_browsers,
                 active_site_host,
+                active_site_icon_uri,
                 active_browser_app_id,
                 active_browser_name,
                 extension_dir,
@@ -910,11 +919,19 @@ fn build_sites_rpc_response(
         .into_iter()
         .filter(|row| row.kind == TargetKind::Site)
         .collect();
+    let input_sources: Vec<InputSource> = snapshot
+        .input_sources
+        .into_iter()
+        .map(|mut source| {
+            source.icon_uri = site_icons::inline_local_png_data_uri(source.icon_uri.as_deref());
+            source
+        })
+        .collect();
     serde_json::to_vec(&serde_json::json!({
         "req_id": req_id,
         "ok": true,
         "data": {
-            "input_sources": snapshot.input_sources,
+            "input_sources": input_sources,
             "site_rows": site_rows,
             "pending_site_recommend_count": snapshot.pending_site_recommend_count,
             "active_site_host": active_site_host,
@@ -3506,5 +3523,197 @@ mod tests {
         .expect("other response");
         assert_eq!(other_res["ok"], true);
         assert_eq!(other_res["data"]["browser_app_name"], other_browser);
+    }
+
+    #[test]
+    fn sites_rpc_inlines_local_input_source_png_icons_as_data_uris() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchinput-rpc-icons-{}",
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let png_path = dir.join("pinyin@2x.png");
+        let png_bytes = [
+            &[0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..],
+            b"rpc-icon-body",
+        ]
+        .concat();
+        std::fs::write(&png_path, &png_bytes).expect("write png");
+
+        let sources = vec![
+            InputSource {
+                id: "com.apple.inputmethod.SCIM.ITABC".into(),
+                name: "Pinyin".into(),
+                short_label: "中文".into(),
+                icon_uri: Some(format!("file://{}", png_path.display())),
+                is_current: true,
+            },
+            InputSource {
+                id: "com.apple.keylayout.ABC".into(),
+                name: "ABC".into(),
+                short_label: "ABC".into(),
+                icon_uri: Some("file:///definitely/missing/icon.png".into()),
+                is_current: false,
+            },
+        ];
+
+        let backend = Arc::new(EventBackend::new(
+            Some("com.apple.inputmethod.SCIM.ITABC".into()),
+            None,
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(PersistedConfig::default(), None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend,
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner
+            .engine
+            .lock()
+            .expect("engine lock")
+            .sync_input_sources(sources, Some("com.apple.inputmethod.SCIM.ITABC".into()));
+        let peer = PeerIdentity {
+            browser_app_id: "com.google.Chrome".into(),
+            browser_pid: None,
+        };
+        let res: serde_json::Value = serde_json::from_slice(&handle_browser_rpc(
+            &inner,
+            &peer,
+            br#"{"req_id":7,"rpc":"get_sites_snapshot"}"#,
+        ))
+        .expect("rpc response");
+        assert_eq!(res["ok"], true);
+        let first_icon = res["data"]["input_sources"][0]["icon_uri"]
+            .as_str()
+            .expect("first input source should have inline data uri");
+        assert!(first_icon.starts_with("data:image/png;base64,"));
+        assert!(res["data"]["input_sources"][1]["icon_uri"].is_null());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_carries_active_site_icon_uri_for_unconfigured_active_site() {
+        use std::os::unix::net::UnixStream;
+
+        let chrome = "com.google.Chrome";
+        let en = "com.apple.keylayout.ABC";
+        let base = std::env::temp_dir().join(format!("si-lib-active-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sock_path = base.join("ipc.sock");
+
+        let ipc = IpcServer::with_custom_uds(
+            sock_path.clone(),
+            Arc::new(|_stream| {
+                Ok(crate::browser_ipc::PeerIdentity {
+                    browser_app_id: "com.google.Chrome".to_owned(),
+                    browser_pid: Some(std::process::id()),
+                })
+            }),
+        );
+
+        let backend = Arc::new(EventBackend::new(
+            Some(en.into()),
+            Some(app_entry(chrome, "Chrome", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(PersistedConfig::default(), None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend,
+            browser_ipc: Some(ipc),
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+        inner.start_monitor();
+        inner
+            .browser_ipc
+            .as_ref()
+            .expect("ipc")
+            .start(Arc::new(|_| {}))
+            .expect("start ipc");
+
+        let mut client = UnixStream::connect(&sock_path).expect("connect");
+        crate::browser_ipc::write_ipc_frame(
+            &mut client,
+            br#"{"proto":1,"host_version":"0.1.0"}"#,
+        )
+        .expect("handshake");
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(2) {
+            if inner
+                .browser_ipc
+                .as_ref()
+                .expect("ipc")
+                .is_connected()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(inner.browser_ipc.as_ref().expect("ipc").is_connected());
+
+        {
+            let mut engine = inner.engine.lock().expect("engine lock");
+            engine.on_app_activated(app_entry(chrome, "Chrome", 0), 1_000);
+            engine.on_browser_site_changed(
+                test_site_event(
+                    chrome,
+                    "inst-icon",
+                    1,
+                    1_050,
+                    1,
+                    true,
+                    Some(true),
+                    Some("unconfigured.example.com"),
+                ),
+                None,
+                1_050,
+            );
+            assert!(engine.set_site_icon_uri(
+                "WWW.unconfigured.example.com",
+                "file:///tmp/unconfigured.png".into(),
+            ));
+        }
+
+        let snap = inner.snapshot().expect("snapshot");
+        assert!(snap.browser_extension.connected);
+        assert_eq!(
+            snap.browser_extension.active_site_host.as_deref(),
+            Some("unconfigured.example.com")
+        );
+        assert_eq!(
+            snap.browser_extension.active_site_icon_uri.as_deref(),
+            Some("file:///tmp/unconfigured.png")
+        );
+        assert!(snap
+            .rows
+            .iter()
+            .all(|row| row.id != "site:unconfigured.example.com"));
+
+        drop(client);
+        inner.browser_ipc.as_ref().expect("ipc").stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

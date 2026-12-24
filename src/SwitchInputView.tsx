@@ -21,6 +21,7 @@ import {
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
 import { PermissionGate, needsPermissionGate } from "./PermissionGate";
 import {
+  CLOUD_ICON_URI,
   GLOBE_ICON_URI,
   buildVisibleSiteRows,
   filterAppRows,
@@ -335,6 +336,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
         flexDirection: "row",
         alignItems: "center",
         gap: 4,
+        flexShrink: 0,
       }}
     >
       {sources().map((source) => {
@@ -425,11 +427,15 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             paddingHorizontal: 14,
             paddingVertical: 10,
             gap: 10,
+            minWidth: 0,
+            overflow: "hidden",
           }}
         >
           <View
             style={{
               flex: 1,
+              minWidth: 0,
+              overflow: "hidden",
               flexDirection: "row",
               alignItems: "center",
               gap: 10,
@@ -439,7 +445,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               <Image
                 testID={`app-icon-${rowId}`}
                 src={row()?.icon_uri ?? ""}
-                style={{ width: 28, height: 28, borderRadius: 6 }}
+                style={{ width: 28, height: 28, borderRadius: 6, flexShrink: 0 }}
               />
             ) : (
               <View
@@ -449,6 +455,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                   width: 28,
                   height: 28,
                   borderRadius: 6,
+                  flexShrink: 0,
                   alignItems: "center",
                   justifyContent: "center",
                 }}
@@ -467,17 +474,24 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             <View
               style={{
                 flex: 1,
+                minWidth: 0,
+                overflow: "hidden",
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 6,
               }}
             >
               <Text
+                testID={`app-name-${rowId}`}
                 class="text-foreground"
                 style={{
                   fontSize: 13.5,
                   fontWeight: "500",
+                  flexShrink: 1,
+                  minWidth: 0,
+                  overflow: "hidden",
                   numberOfLines: 1,
+                  textOverflow: "ellipsis",
                 }}
               >
                 {row()?.name ?? rowId}
@@ -488,6 +502,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                     width: 6,
                     height: 6,
                     borderRadius: 3,
+                    flexShrink: 0,
                     backgroundColor: "#171717",
                   }}
                 />
@@ -515,6 +530,8 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             paddingHorizontal: 14,
             paddingVertical: 10,
             gap: 10,
+            minWidth: 0,
+            overflow: "hidden",
           }}
         >
           <View
@@ -524,48 +541,64 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               alignItems: "center",
               gap: 10,
               minWidth: 0,
+              overflow: "hidden",
             }}
           >
-            {site.icon_uri ? (
-              <Image
-                testID={`site-icon-${site.id}`}
-                src={site.icon_uri}
-                style={{ width: 28, height: 28, borderRadius: 6 }}
-              />
-            ) : (
-              <View
-                testID={`site-icon-${site.id}`}
-                class="bg-muted border border-border"
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 6,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
+            <View
+              testID={`site-icon-${site.id}`}
+              style={{
+                width: 28,
+                height: 28,
+                flexShrink: 0,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {site.icon_uri ? (
                 <Image
-                  src={GLOBE_ICON_URI}
-                  style={{ width: 15, height: 15, tintColor: "#737373" }}
+                  src={site.icon_uri}
+                  style={{ width: 22, height: 22, borderRadius: 5 }}
                 />
-              </View>
-            )}
+              ) : (
+                <View
+                  class="bg-muted border border-border"
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 5,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Image
+                    src={GLOBE_ICON_URI}
+                    style={{ width: 13, height: 13, tintColor: "#737373" }}
+                  />
+                </View>
+              )}
+            </View>
 
-            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <View style={{ flex: 1, minWidth: 0, overflow: "hidden", gap: 1 }}>
               <View
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 6,
                   minWidth: 0,
+                  overflow: "hidden",
                 }}
               >
                 <Text
+                  testID={`site-name-${site.id}`}
                   class="text-foreground"
                   style={{
                     fontSize: 13.5,
                     fontWeight: "500",
+                    flexShrink: 1,
+                    minWidth: 0,
+                    overflow: "hidden",
                     numberOfLines: 1,
+                    textOverflow: "ellipsis",
                   }}
                 >
                   {site.name}
@@ -576,6 +609,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                       width: 6,
                       height: 6,
                       borderRadius: 3,
+                      flexShrink: 0,
                       backgroundColor: "#171717",
                     }}
                   />
@@ -587,7 +621,10 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                   style={{
                     fontSize: 11,
                     lineHeight: 14,
+                    minWidth: 0,
+                    overflow: "hidden",
                     numberOfLines: 1,
+                    textOverflow: "ellipsis",
                   }}
                 >
                   {`Inherits ${site.inherited_from}`}
@@ -603,10 +640,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   };
 
   const renderCurrentSiteStrip = (site: AppRowSnapshot) => {
-    const statusHint =
-      !site.configured_input_id && site.inherited_from
-        ? `Inherits ${site.inherited_from}`
-        : "Current";
+    const showInherited = !site.configured_input_id && Boolean(site.inherited_from);
     return (
       <View>
         <View
@@ -619,6 +653,8 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             paddingHorizontal: 14,
             paddingVertical: 8,
             gap: 10,
+            minWidth: 0,
+            overflow: "hidden",
           }}
         >
           <View
@@ -628,51 +664,91 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               alignItems: "center",
               gap: 8,
               minWidth: 0,
+              overflow: "hidden",
             }}
           >
-            {site.icon_uri ? (
-              <Image
-                src={site.icon_uri}
-                style={{ width: 22, height: 22, borderRadius: 5 }}
-              />
-            ) : (
+            <View
+              style={{
+                width: 22,
+                height: 22,
+                flexShrink: 0,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {site.icon_uri ? (
+                <Image
+                  src={site.icon_uri}
+                  style={{ width: 18, height: 18, borderRadius: 4 }}
+                />
+              ) : (
+                <View
+                  class="bg-muted border border-border"
+                  style={{
+                    width: 18,
+                    height: 18,
+                    borderRadius: 4,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Image
+                    src={GLOBE_ICON_URI}
+                    style={{ width: 11, height: 11, tintColor: "#737373" }}
+                  />
+                </View>
+              )}
+            </View>
+            <View style={{ flex: 1, minWidth: 0, overflow: "hidden", gap: 1 }}>
               <View
-                class="bg-muted border border-border"
                 style={{
-                  width: 22,
-                  height: 22,
-                  borderRadius: 5,
+                  flexDirection: "row",
                   alignItems: "center",
-                  justifyContent: "center",
+                  gap: 6,
+                  minWidth: 0,
+                  overflow: "hidden",
                 }}
               >
-                <Image
-                  src={GLOBE_ICON_URI}
-                  style={{ width: 13, height: 13, tintColor: "#737373" }}
+                <Text
+                  class="text-foreground"
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: "500",
+                    flexShrink: 1,
+                    minWidth: 0,
+                    overflow: "hidden",
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {site.name}
+                </Text>
+                <View
+                  testID="current-site-active-dot"
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    flexShrink: 0,
+                    backgroundColor: "#171717",
+                  }}
                 />
               </View>
-            )}
-            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-              <Text
-                class="text-foreground"
-                style={{
-                  fontSize: 12.5,
-                  fontWeight: "500",
-                  numberOfLines: 1,
-                }}
-              >
-                {site.name}
-              </Text>
-              <Text
-                class="text-muted-foreground"
-                style={{
-                  fontSize: 10.5,
-                  lineHeight: 13,
-                  numberOfLines: 1,
-                }}
-              >
-                {statusHint}
-              </Text>
+              {showInherited ? (
+                <Text
+                  class="text-muted-foreground"
+                  style={{
+                    fontSize: 10.5,
+                    lineHeight: 13,
+                    minWidth: 0,
+                    overflow: "hidden",
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {`Inherits ${site.inherited_from}`}
+                </Text>
+              ) : null}
             </View>
           </View>
 
@@ -796,7 +872,6 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               testID="sync-settings-btn"
               variant="ghost"
               size="icon-sm"
-              icon={syncLoading() ? null : "cloud"}
               accessibilityLabel="Cross-device sync"
               class="w-7 h-7 gap-0 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
               style={{ cursor: "default" }}
@@ -804,7 +879,13 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             >
               {syncLoading() ? (
                 <Spinner testID="sync-settings-spinner" />
-              ) : null}
+              ) : (
+                <Image
+                  testID="sync-settings-icon"
+                  src={CLOUD_ICON_URI}
+                  style={{ width: 15, height: 15, tintColor: "#171717" }}
+                />
+              )}
             </Button>
             {pendingApplyCount() > 0 ? (
               <Button
@@ -873,7 +954,10 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                       fontSize: 11.5,
                       lineHeight: 16,
                       numberOfLines: 1,
+                      textOverflow: "ellipsis",
                       flex: 1,
+                      minWidth: 0,
+                      overflow: "hidden",
                     }}
                   >
                     Browser extension disconnected

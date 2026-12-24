@@ -14,6 +14,9 @@ export const BLUR_TOGGLE_SUPPRESS_MS = 260;
 export const GLOBE_ICON_URI =
   "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%23171717'%20stroke-width='1.75'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'/%3E%3Cpath%20d='M3.6%209h16.8M3.6%2015h16.8'/%3E%3Cpath%20d='M12%203a13.5%2013.5%200%200%201%200%2018a13.5%2013.5%200%200%201%200-18Z'/%3E%3C/svg%3E";
 
+export const CLOUD_ICON_URI =
+  "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%23171717'%20stroke-width='1.75'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpath%20d='M17.5%2019H9a7%207%200%201%201%206.71-9h1.79a4.5%204.5%200%201%201%200%209Z'/%3E%3C/svg%3E";
+
 export type MainViewMode = "apps" | "sites" | "onboarding";
 
 export function normalizeSiteHost(host: string): string {
@@ -75,12 +78,13 @@ export function resolveSitesToggleTarget(
 function synthesizeSiteRow(
   host: string,
   allSiteRows: readonly AppRowSnapshot[],
+  iconUri: string | null = null,
 ): AppRowSnapshot {
   return {
     id: `site:${host}`,
     name: host,
     kind: "site",
-    icon_uri: null,
+    icon_uri: iconUri,
     configured_input_id: null,
     recommended_input_id: null,
     recommended_count: 0,
@@ -121,7 +125,11 @@ export function getCurrentSiteDisplay(
   if (existing) {
     return withResolvedInheritance({ ...existing, is_active: true }, siteRows);
   }
-  return synthesizeSiteRow(activeHost, siteRows);
+  return synthesizeSiteRow(
+    activeHost,
+    siteRows,
+    extension.active_site_icon_uri ?? null,
+  );
 }
 
 export function buildVisibleSiteRows(
@@ -172,7 +180,13 @@ export function buildVisibleSiteRows(
         withResolvedInheritance({ ...existing, is_active: true }, siteRows),
       );
     } else {
-      combined.push(synthesizeSiteRow(activeHost, siteRows));
+      combined.push(
+        synthesizeSiteRow(
+          activeHost,
+          siteRows,
+          extension?.active_site_icon_uri ?? null,
+        ),
+      );
     }
   }
 
