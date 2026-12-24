@@ -20,7 +20,19 @@ import {
 } from "nsh-shadcn";
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
 import { PermissionGate, needsPermissionGate } from "./PermissionGate";
-import { resetSyncDraftState, type SwitchInputUiState } from "./popover";
+import {
+  GLOBE_ICON_URI,
+  buildVisibleSiteRows,
+  filterAppRows,
+  filterSiteRows,
+  getCurrentSiteDisplay,
+  resetSyncDraftState,
+  resolveSitesToggleTarget,
+  shouldShowCurrentSiteStrip,
+  type MainViewMode,
+  type SwitchInputUiState,
+} from "./popover";
+import { SiteOnboardingView } from "./SiteOnboardingView";
 import { SyncPage } from "./SyncPage";
 import type {
   AppRowSnapshot,
@@ -90,6 +102,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   const query = props.uiState?.query ?? signal("");
   const searchFocused = signal(false);
   const syncPageOpen = props.uiState?.syncPageOpen ?? signal(false);
+  const viewMode = props.uiState?.viewMode ?? signal<MainViewMode>("apps");
   const syncLoading = () => props.snapshot().sync.state === "syncing";
 
   const syncSnapshot = () => {
@@ -114,6 +127,45 @@ export function SwitchInputView(props: SwitchInputViewProps) {
     syncSnapshot();
   };
 
+  const toggleSitesView = () => {
+    if (syncPageOpen()) {
+      syncPageOpen.set(false);
+      if (props.uiState) {
+        resetSyncDraftState(props.uiState.syncDraft);
+      }
+    }
+    const nextMode = resolveSitesToggleTarget(
+      viewMode(),
+      props.snapshot().browser_extension,
+    );
+    viewMode.set(nextMode);
+    query.set("");
+    searchFocused.set(false);
+    syncSnapshot();
+  };
+
+  const closeOnboarding = () => {
+    viewMode.set("apps");
+    query.set("");
+    searchFocused.set(false);
+  };
+
+  const openOnboardingFromSites = () => {
+    viewMode.set("onboarding");
+    query.set("");
+    searchFocused.set(false);
+  };
+
+  const viewSyncedSites = () => {
+    viewMode.set("sites");
+    query.set("");
+    searchFocused.set(false);
+  };
+
+  const handleOpenInstallGuide = () => {
+    props.controller.openExtensionInstallGuide();
+  };
+
   const rowMap = computed<Map<string, AppRowSnapshot>>(
     () =>
       new Map(
@@ -124,9 +176,39 @@ export function SwitchInputView(props: SwitchInputViewProps) {
       ),
   );
 
+  const appRows = computed<AppRowSnapshot[]>(() =>
+    filterAppRows(props.snapshot().rows),
+  );
+
+  const siteRowCount = computed<number>(
+    () => filterSiteRows(props.snapshot().rows).length,
+  );
+
   const pinnedOrder = computed<string[]>(
     (previous) => {
-      const rows = props.snapshot().rows;
+      const rows = appRows();
+      const presentIds = new Set(rows.map((row) => row.id));
+      const order = previous
+        ? previous.filter((id) => presentIds.has(id))
+        : [];
+      const knownIds = new Set(order);
+      for (const row of rows) {
+        if (!knownIds.has(row.id)) {
+          knownIds.add(row.id);
+          order.push(row.id);
+        }
+      }
+      return order;
+    },
+    {
+      equals: (a, b) =>
+        a.length === b.length && a.every((id, index) => id === b[index]),
+    },
+  );
+
+  const sitePinnedOrder = computed<string[]>(
+    (previous) => {
+      const rows = filterSiteRows(props.snapshot().rows);
       const presentIds = new Set(rows.map((row) => row.id));
       const order = previous
         ? previous.filter((id) => presentIds.has(id))
@@ -181,8 +263,48 @@ export function SwitchInputView(props: SwitchInputViewProps) {
 
   const isEmpty = computed(() => filteredRowIds().length === 0);
 
+  const visibleSiteRows = computed<AppRowSnapshot[]>(() =>
+    buildVisibleSiteRows(
+      props.snapshot().rows,
+      props.snapshot().browser_extension,
+      query(),
+      sitePinnedOrder(),
+    ),
+  );
+
+  const isSitesEmpty = computed(() => visibleSiteRows().length === 0);
+
+  const showCurrentSiteStrip = computed(() =>
+    shouldShowCurrentSiteStrip(props.snapshot().browser_extension, query()),
+  );
+
+  const currentSiteDisplay = computed<AppRowSnapshot | null>(() =>
+    showCurrentSiteStrip()
+      ? getCurrentSiteDisplay(
+          props.snapshot().rows,
+          props.snapshot().browser_extension,
+        )
+      : null,
+  );
+
+  const pendingApplyCount = computed(() => {
+    if (syncPageOpen() || viewMode() === "onboarding") return 0;
+    if (viewMode() === "sites") {
+      return props.snapshot().pending_site_recommend_count ?? 0;
+    }
+    return props.snapshot().pending_recommend_count;
+  });
+
+  const isSitesModeActive = computed(
+    () => viewMode() === "sites" || viewMode() === "onboarding",
+  );
+
   const handleApplyRecommended = () => {
-    props.controller.applyRecommended();
+    if (viewMode() === "sites") {
+      props.controller.applyRecommendedSites();
+    } else {
+      props.controller.applyRecommended();
+    }
     syncSnapshot();
   };
 
@@ -202,6 +324,91 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   );
   const permissionUnsupported = computed(
     () => !props.snapshot().permission.supported,
+  );
+
+  const renderInputTiles = (
+    rowId: string,
+    getRow: () => AppRowSnapshot | undefined,
+  ) => (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+      }}
+    >
+      {sources().map((source) => {
+        const tileState = () => {
+          const currentRow = getRow();
+          return currentRow ? inputTileState(currentRow, source) : "idle";
+        };
+        const isSelected = () => tileState() === "selected";
+        const isRecommended = () => tileState() === "recommended";
+        const iconFill = () =>
+          isSelected()
+            ? "#171717"
+            : isRecommended()
+              ? "#737373"
+              : "#d4d4d8";
+        const stateText = () =>
+          isSelected()
+            ? "Configured"
+            : isRecommended()
+              ? "Frequent"
+              : "Unset";
+        const glyph = badgeGlyph(source.id, source.short_label);
+        const isSingleChar = [...glyph].length === 1;
+        return (
+          <Button
+            testID={`input-tile-${rowId}-${source.id}`}
+            variant="ghost"
+            size="icon-sm"
+            class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
+            style={{ cursor: "default" }}
+            accessibilityLabel={`${getRow()?.name ?? rowId} · ${source.name} (${stateText()})`}
+            onPress={() => handleToggleSource(rowId, source.id)}
+          >
+            {source.icon_uri ? (
+              <Image
+                testID={`input-icon-${rowId}-${source.id}`}
+                src={source.icon_uri}
+                style={{
+                  width: 18,
+                  height: 18,
+                  tintColor: iconFill(),
+                }}
+              />
+            ) : (
+              <View
+                testID={`input-badge-${rowId}-${source.id}`}
+                style={{
+                  width: isSingleChar ? 20 : undefined,
+                  minWidth: 20,
+                  height: 20,
+                  paddingHorizontal: isSingleChar ? 0 : 4,
+                  borderRadius: 5,
+                  backgroundColor: iconFill(),
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: isSingleChar ? 11 : 10,
+                    lineHeight: isSingleChar ? 13 : 12,
+                    fontWeight: "700",
+                    color: "#ffffff",
+                    numberOfLines: 1,
+                  }}
+                >
+                  {glyph}
+                </Text>
+              </View>
+            )}
+          </Button>
+        );
+      })}
+    </View>
   );
 
   const renderRow = (rowId: string, index: number) => {
@@ -288,86 +495,190 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             </View>
           </View>
 
+          {renderInputTiles(rowId, row)}
+        </View>
+      </View>
+    );
+  };
+
+  const renderSiteRow = (site: AppRowSnapshot, index: number) => {
+    const showInherited = !site.configured_input_id && Boolean(site.inherited_from);
+    return (
+      <View>
+        {index > 0 ? <Separator /> : null}
+        <View
+          testID={`site-row-${site.id}`}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            gap: 10,
+          }}
+        >
           <View
             style={{
+              flex: 1,
               flexDirection: "row",
               alignItems: "center",
-              gap: 4,
+              gap: 10,
+              minWidth: 0,
             }}
           >
-            {sources().map((source) => {
-              const tileState = () => {
-                const currentRow = row();
-                return currentRow ? inputTileState(currentRow, source) : "idle";
-              };
-              const isSelected = () => tileState() === "selected";
-              const isRecommended = () => tileState() === "recommended";
-              const iconFill = () =>
-                isSelected()
-                  ? "#171717"
-                  : isRecommended()
-                    ? "#737373"
-                    : "#d4d4d8";
-              const stateText = () =>
-                isSelected()
-                  ? "Configured"
-                  : isRecommended()
-                    ? "Frequent"
-                    : "Unset";
-              const glyph = badgeGlyph(source.id, source.short_label);
-              const isSingleChar = [...glyph].length === 1;
-              return (
-                <Button
-                  testID={`input-tile-${rowId}-${source.id}`}
-                  variant="ghost"
-                  size="icon-sm"
-                  class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
-                  style={{ cursor: "default" }}
-                  accessibilityLabel={`${row()?.name ?? rowId} · ${source.name} (${stateText()})`}
-                  onPress={() => handleToggleSource(rowId, source.id)}
+            {site.icon_uri ? (
+              <Image
+                testID={`site-icon-${site.id}`}
+                src={site.icon_uri}
+                style={{ width: 28, height: 28, borderRadius: 6 }}
+              />
+            ) : (
+              <View
+                testID={`site-icon-${site.id}`}
+                class="bg-muted border border-border"
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 6,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image
+                  src={GLOBE_ICON_URI}
+                  style={{ width: 15, height: 15, tintColor: "#737373" }}
+                />
+              </View>
+            )}
+
+            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  minWidth: 0,
+                }}
+              >
+                <Text
+                  class="text-foreground"
+                  style={{
+                    fontSize: 13.5,
+                    fontWeight: "500",
+                    numberOfLines: 1,
+                  }}
                 >
-                  {source.icon_uri ? (
-                    <Image
-                      testID={`input-icon-${rowId}-${source.id}`}
-                      src={source.icon_uri}
-                      style={{
-                        width: 18,
-                        height: 18,
-                        tintColor: iconFill(),
-                      }}
-                    />
-                  ) : (
-                    <View
-                      testID={`input-badge-${rowId}-${source.id}`}
-                      style={{
-                        width: isSingleChar ? 20 : undefined,
-                        minWidth: 20,
-                        height: 20,
-                        paddingHorizontal: isSingleChar ? 0 : 4,
-                        borderRadius: 5,
-                        backgroundColor: iconFill(),
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: isSingleChar ? 11 : 10,
-                          lineHeight: isSingleChar ? 13 : 12,
-                          fontWeight: "700",
-                          color: "#ffffff",
-                          numberOfLines: 1,
-                        }}
-                      >
-                        {glyph}
-                      </Text>
-                    </View>
-                  )}
-                </Button>
-              );
-            })}
+                  {site.name}
+                </Text>
+                {site.is_active ? (
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: "#171717",
+                    }}
+                  />
+                ) : null}
+              </View>
+              {showInherited ? (
+                <Text
+                  class="text-muted-foreground"
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 14,
+                    numberOfLines: 1,
+                  }}
+                >
+                  {`Inherits ${site.inherited_from}`}
+                </Text>
+              ) : null}
+            </View>
           </View>
+
+          {renderInputTiles(site.id, () => rowMap().get(site.id) ?? site)}
         </View>
+      </View>
+    );
+  };
+
+  const renderCurrentSiteStrip = (site: AppRowSnapshot) => {
+    const statusHint =
+      !site.configured_input_id && site.inherited_from
+        ? `Inherits ${site.inherited_from}`
+        : "Current";
+    return (
+      <View>
+        <View
+          testID="current-site-strip"
+          class="bg-muted/40"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 14,
+            paddingVertical: 8,
+            gap: 10,
+          }}
+        >
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              minWidth: 0,
+            }}
+          >
+            {site.icon_uri ? (
+              <Image
+                src={site.icon_uri}
+                style={{ width: 22, height: 22, borderRadius: 5 }}
+              />
+            ) : (
+              <View
+                class="bg-muted border border-border"
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: 5,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Image
+                  src={GLOBE_ICON_URI}
+                  style={{ width: 13, height: 13, tintColor: "#737373" }}
+                />
+              </View>
+            )}
+            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+              <Text
+                class="text-foreground"
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: "500",
+                  numberOfLines: 1,
+                }}
+              >
+                {site.name}
+              </Text>
+              <Text
+                class="text-muted-foreground"
+                style={{
+                  fontSize: 10.5,
+                  lineHeight: 13,
+                  numberOfLines: 1,
+                }}
+              >
+                {statusHint}
+              </Text>
+            </View>
+          </View>
+
+          {renderInputTiles(site.id, () => rowMap().get(site.id) ?? site)}
+        </View>
+        <Separator />
       </View>
     );
   };
@@ -398,6 +709,17 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             label="返回"
             onPress={closeSyncPage}
           />
+        ) : viewMode() === "onboarding" ? (
+          <Button
+            testID="sites-back-btn"
+            variant="ghost"
+            size="xs"
+            icon="chevron-left"
+            class="h-7 px-2 text-xs font-medium text-neutral-700 hover:bg-neutral-100 cursor-default"
+            style={{ cursor: "default" }}
+            label="返回"
+            onPress={closeOnboarding}
+          />
         ) : (
           <View
             testID="app-search-group"
@@ -420,7 +742,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               <InputGroupInput
                 testID="app-search-input"
                 value={query()}
-                placeholder="Search"
+                placeholder={viewMode() === "sites" ? "Search sites" : "Search"}
                 class="h-7 px-1.5 py-0 text-[13px] md:text-[13px]"
                 style={{ fontSize: 13 } as unknown as ViewStyle}
                 onChange={({ value }) => query.set(value)}
@@ -453,6 +775,24 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             }}
           >
             <Button
+              testID="sites-toggle-btn"
+              variant="ghost"
+              size="icon-sm"
+              accessibilityLabel="Website input rules"
+              class={
+                isSitesModeActive()
+                  ? "w-7 h-7 gap-0 rounded-md bg-neutral-200/80 hover:bg-neutral-200 cursor-default"
+                  : "w-7 h-7 gap-0 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
+              }
+              style={{ cursor: "default" }}
+              onPress={toggleSitesView}
+            >
+              <Image
+                src={GLOBE_ICON_URI}
+                style={{ width: 15, height: 15, tintColor: "#171717" }}
+              />
+            </Button>
+            <Button
               testID="sync-settings-btn"
               variant="ghost"
               size="icon-sm"
@@ -466,14 +806,14 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                 <Spinner testID="sync-settings-spinner" />
               ) : null}
             </Button>
-            {props.snapshot().pending_recommend_count > 0 ? (
+            {pendingApplyCount() > 0 ? (
               <Button
                 testID="apply-recommended-btn"
                 variant="default"
                 size="xs"
                 class="h-7 px-2.5 text-xs cursor-default"
                 style={{ cursor: "default" }}
-                label={`Apply (${props.snapshot().pending_recommend_count})`}
+                label={`Apply (${pendingApplyCount()})`}
                 onPress={handleApplyRecommended}
               />
             ) : null}
@@ -496,6 +836,95 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           onClose={closeSyncPage}
           draftState={props.uiState?.syncDraft}
         />
+      ) : viewMode() === "onboarding" ? (
+        <SiteOnboardingView
+          syncedSiteCount={siteRowCount()}
+          onOpenInstallGuide={handleOpenInstallGuide}
+          onViewSyncedSites={viewSyncedSites}
+        />
+      ) : viewMode() === "sites" ? (
+        <View
+          testID="sites-view"
+          style={{
+            flex: 1,
+            paddingHorizontal: 14,
+            paddingBottom: 14,
+            gap: 10,
+          }}
+        >
+          <Card class="flex-1 py-0 gap-0 overflow-hidden">
+            {!props.snapshot().browser_extension?.connected ? (
+              <View>
+                <View
+                  testID="sites-disconnected-strip"
+                  class="bg-muted/40"
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: 14,
+                    paddingVertical: 7,
+                    gap: 8,
+                  }}
+                >
+                  <Text
+                    class="text-muted-foreground"
+                    style={{
+                      fontSize: 11.5,
+                      lineHeight: 16,
+                      numberOfLines: 1,
+                      flex: 1,
+                    }}
+                  >
+                    Browser extension disconnected
+                  </Text>
+                  <Button
+                    testID="sites-open-onboarding-btn"
+                    variant="ghost"
+                    size="xs"
+                    class="h-6 px-2 text-xs text-neutral-700 hover:bg-neutral-200/70 cursor-default"
+                    style={{ cursor: "default" }}
+                    label="Install guide"
+                    onPress={openOnboardingFromSites}
+                  />
+                </View>
+                <Separator />
+              </View>
+            ) : null}
+            <ScrollArea
+              class="flex-1"
+              style={{ display: isSitesEmpty() ? "none" : "flex" }}
+            >
+              <View>
+                {visibleSiteRows().map((site, index) =>
+                  renderSiteRow(site, index),
+                )}
+              </View>
+            </ScrollArea>
+            {isSitesEmpty() ? (
+              <Empty class="flex-1">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <Image
+                      src={GLOBE_ICON_URI}
+                      style={{ width: 20, height: 20, tintColor: "#737373" }}
+                    />
+                  </EmptyMedia>
+                  <EmptyTitle
+                    title={query().trim() ? "No matching sites" : "No sites yet"}
+                  />
+                  <EmptyDescription
+                    description={
+                      query().trim()
+                        ? "Try a different keyword or clear the search."
+                        : "Visit websites with the browser extension enabled to configure them here."
+                    }
+                  />
+                </EmptyHeader>
+              </Empty>
+            ) : null}
+          </Card>
+        </View>
       ) : (
         <View
           style={{
@@ -517,6 +946,9 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           ) : null}
 
           <Card class="flex-1 py-0 gap-0 overflow-hidden">
+            {currentSiteDisplay()
+              ? renderCurrentSiteStrip(currentSiteDisplay()!)
+              : null}
             <ScrollArea
               class="flex-1"
               style={{ display: isEmpty() ? "none" : "flex" }}

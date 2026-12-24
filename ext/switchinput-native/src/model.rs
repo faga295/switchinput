@@ -451,6 +451,8 @@ pub struct AppRowSnapshot {
     pub is_active: bool,
     #[serde(default)]
     pub is_running: bool,
+    #[serde(default)]
+    pub inherited_from: Option<String>,
 }
 
 pub fn merge_app_entry(existing: &mut AppEntry, incoming: &AppEntry) {
@@ -520,6 +522,21 @@ pub struct ActionResult {
     pub can_undo: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserExtensionStatus {
+    pub connected: bool,
+    #[serde(default)]
+    pub connected_browsers: Vec<String>,
+    #[serde(default)]
+    pub active_site_host: Option<String>,
+    #[serde(default)]
+    pub active_browser_app_id: Option<String>,
+    #[serde(default)]
+    pub active_browser_name: Option<String>,
+    #[serde(default)]
+    pub extension_dir: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub revision: u64,
@@ -531,6 +548,10 @@ pub struct AppSnapshot {
     pub input_sources: Vec<InputSource>,
     pub rows: Vec<AppRowSnapshot>,
     pub pending_recommend_count: usize,
+    #[serde(default)]
+    pub pending_site_recommend_count: usize,
+    #[serde(default)]
+    pub browser_extension: BrowserExtensionStatus,
     pub can_undo: bool,
     pub undo_label: Option<String>,
     pub permission: PermissionStatus,

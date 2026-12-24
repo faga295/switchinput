@@ -3,7 +3,11 @@
   "name": "SwitchInput Browser Bridge",
   "version": "0.1.0",
   "description": "Reports active site domain and page focus state to SwitchInput via Native Messaging.",
-  "permissions": ["tabs", "nativeMessaging", "storage"],
+  "permissions": ["tabs", "nativeMessaging", "storage", "favicon"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SwitchInput"
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"

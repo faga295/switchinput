@@ -1,9 +1,9 @@
 //! Local IPC server and OS-verified browser peer-identity resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -15,8 +15,10 @@ use crate::platform::{EventCallback, PlatformEvent};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const IPC_FRAME_VERSION: u32 = 1;
-pub const MAX_IPC_FRAME_BYTES: usize = 4096;
+pub const MAX_IPC_FRAME_BYTES: usize = 512 * 1024;
 const MAX_PARTIAL_READ_TIMEOUTS: usize = 8;
+
+pub type RpcHandler = Arc<dyn Fn(&PeerIdentity, &[u8]) -> Vec<u8> + Send + Sync>;
 
 #[cfg(target_os = "macos")]
 const MAX_SUN_PATH_BYTES: usize = 104;
@@ -141,7 +143,6 @@ fn read_ipc_frame_with_stop<R: Read>(
     Ok(Some(payload))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn write_ipc_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), String> {
     if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(format!(
@@ -245,6 +246,9 @@ struct ServerHandle {
 
 pub struct IpcServer {
     live_states: Arc<Mutex<BTreeMap<(String, String), BrowserSiteEvent>>>,
+    connected_clients: Arc<Mutex<BTreeMap<u64, String>>>,
+    connection_revision: Arc<AtomicU64>,
+    next_conn_id: Arc<AtomicU64>,
     handle: Mutex<Option<ServerHandle>>,
     #[cfg(unix)]
     custom_socket_path: Option<PathBuf>,
@@ -256,6 +260,9 @@ impl IpcServer {
     pub fn new() -> Self {
         Self {
             live_states: Arc::new(Mutex::new(BTreeMap::new())),
+            connected_clients: Arc::new(Mutex::new(BTreeMap::new())),
+            connection_revision: Arc::new(AtomicU64::new(0)),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
             handle: Mutex::new(None),
             #[cfg(unix)]
             custom_socket_path: None,
@@ -269,6 +276,9 @@ impl IpcServer {
     pub fn with_custom_uds(path: PathBuf, peer_resolver: UdsPeerResolver) -> Self {
         Self {
             live_states: Arc::new(Mutex::new(BTreeMap::new())),
+            connected_clients: Arc::new(Mutex::new(BTreeMap::new())),
+            connection_revision: Arc::new(AtomicU64::new(0)),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
             handle: Mutex::new(None),
             custom_socket_path: Some(path),
             custom_peer_resolver: Some(peer_resolver),
@@ -282,7 +292,34 @@ impl IpcServer {
             .unwrap_or_default()
     }
 
+    pub fn connected_browsers(&self) -> Vec<String> {
+        let Ok(map) = self.connected_clients.lock() else {
+            return Vec::new();
+        };
+        let unique: BTreeSet<String> = map.values().cloned().collect();
+        unique.into_iter().collect()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected_clients
+            .lock()
+            .is_ok_and(|map| !map.is_empty())
+    }
+
+    pub fn connection_revision(&self) -> u64 {
+        self.connection_revision.load(Ordering::SeqCst)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(&self, on_event: EventCallback) -> Result<(), String> {
+        self.start_with_rpc(on_event, None)
+    }
+
+    pub fn start_with_rpc(
+        &self,
+        on_event: EventCallback,
+        on_rpc: Option<RpcHandler>,
+    ) -> Result<(), String> {
         let mut guard = self
             .handle
             .lock()
@@ -301,7 +338,7 @@ impl IpcServer {
                 Some(resolver) => resolver,
                 None => Arc::new(macos::resolve_macos_peer),
             };
-            let server_handle = self.start_uds(socket_path, resolver, on_event)?;
+            let server_handle = self.start_uds(socket_path, resolver, on_event, on_rpc)?;
             *guard = Some(server_handle);
             return Ok(());
         }
@@ -312,7 +349,11 @@ impl IpcServer {
             let server_handle = windows_pipe::start_named_pipe(
                 pipe_name,
                 Arc::clone(&self.live_states),
+                Arc::clone(&self.connected_clients),
+                Arc::clone(&self.connection_revision),
+                Arc::clone(&self.next_conn_id),
                 on_event,
+                on_rpc,
             )?;
             *guard = Some(server_handle);
             return Ok(());
@@ -325,10 +366,11 @@ impl IpcServer {
                 self.custom_socket_path.clone(),
                 self.custom_peer_resolver.clone(),
             ) {
-                let server_handle = self.start_uds(socket_path, resolver, on_event)?;
+                let server_handle = self.start_uds(socket_path, resolver, on_event, on_rpc)?;
                 *guard = Some(server_handle);
             }
             let _ = on_event;
+            let _ = on_rpc;
             Ok(())
         }
     }
@@ -365,6 +407,7 @@ impl IpcServer {
         socket_path: PathBuf,
         resolver: UdsPeerResolver,
         on_event: EventCallback,
+        on_rpc: Option<RpcHandler>,
     ) -> Result<ServerHandle, String> {
         use std::os::unix::net::UnixListener;
 
@@ -372,6 +415,9 @@ impl IpcServer {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let accept_stop = Arc::clone(&stop_flag);
         let live_states = Arc::clone(&self.live_states);
+        let connected_clients = Arc::clone(&self.connected_clients);
+        let connection_revision = Arc::clone(&self.connection_revision);
+        let next_conn_id = Arc::clone(&self.next_conn_id);
         let accept_thread = thread::Builder::new()
             .name("switchinput-ipc-accept".into())
             .spawn(move || {
@@ -391,7 +437,11 @@ impl IpcServer {
                     let client_stop = Arc::clone(&accept_stop);
                     let client_resolver = Arc::clone(&resolver);
                     let client_states = Arc::clone(&live_states);
+                    let client_connected = Arc::clone(&connected_clients);
+                    let client_conn_rev = Arc::clone(&connection_revision);
+                    let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                     let client_cb = Arc::clone(&on_event);
+                    let client_rpc = on_rpc.clone();
                     let _ = thread::Builder::new()
                         .name("switchinput-ipc-client".into())
                         .spawn(move || {
@@ -406,7 +456,11 @@ impl IpcServer {
                                 peer,
                                 client_stop,
                                 client_states,
+                                client_connected,
+                                client_conn_rev,
+                                conn_id,
                                 client_cb,
+                                client_rpc,
                                 is_pid_alive_unix,
                             );
                         });
@@ -433,12 +487,37 @@ impl Drop for IpcServer {
     }
 }
 
-fn serve_client_stream<R: Read>(
-    mut stream: R,
+struct ConnectedClientGuard {
+    connected_clients: Arc<Mutex<BTreeMap<u64, String>>>,
+    connection_revision: Arc<AtomicU64>,
+    conn_id: u64,
+}
+
+impl Drop for ConnectedClientGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.connected_clients.lock() {
+            map.remove(&self.conn_id);
+        }
+        self.connection_revision.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn is_rpc_frame(bytes: &[u8]) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    value.as_object()?.get("rpc")?.as_str()?;
+    Some(value)
+}
+
+fn serve_client_stream<S: Read + Write>(
+    mut stream: S,
     peer: PeerIdentity,
     stop_flag: Arc<AtomicBool>,
     live_states: Arc<Mutex<BTreeMap<(String, String), BrowserSiteEvent>>>,
+    connected_clients: Arc<Mutex<BTreeMap<u64, String>>>,
+    connection_revision: Arc<AtomicU64>,
+    conn_id: u64,
     on_event: EventCallback,
+    on_rpc: Option<RpcHandler>,
     pid_alive: fn(u32) -> bool,
 ) {
     let handshake_bytes = loop {
@@ -455,6 +534,15 @@ fn serve_client_stream<R: Read>(
     if parse_handshake(&handshake_bytes).is_err() {
         return;
     }
+    if let Ok(mut map) = connected_clients.lock() {
+        map.insert(conn_id, peer.browser_app_id.clone());
+    }
+    connection_revision.fetch_add(1, Ordering::SeqCst);
+    let _connected_guard = ConnectedClientGuard {
+        connected_clients,
+        connection_revision,
+        conn_id,
+    };
 
     let mut seen_instances: Vec<String> = Vec::new();
     loop {
@@ -467,6 +555,26 @@ fn serve_client_stream<R: Read>(
             Err(err) if err == "IPC_READ_TIMEOUT" => continue,
             Err(_) => break,
         };
+        if let Some(rpc_value) = is_rpc_frame(&frame_bytes) {
+            let reply = if let Some(handler) = on_rpc.as_ref() {
+                handler(&peer, &frame_bytes)
+            } else {
+                let req_id = rpc_value
+                    .get("req_id")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                serde_json::to_vec(&serde_json::json!({
+                    "req_id": req_id,
+                    "ok": false,
+                    "error": "RPC handler unavailable"
+                }))
+                .unwrap_or_default()
+            };
+            if write_ipc_frame(&mut stream, &reply).is_err() {
+                break;
+            }
+            continue;
+        }
         let Ok(frame) = parse_site_frame(&frame_bytes) else {
             break;
         };
@@ -840,10 +948,10 @@ mod macos {
 mod windows_pipe {
     use std::collections::{BTreeMap, HashMap};
     use std::ffi::OsString;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -861,7 +969,7 @@ mod windows_pipe {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile,
+        PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -877,7 +985,7 @@ mod windows_pipe {
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    use super::{PeerIdentity, ServerHandle, serve_client_stream};
+    use super::{PeerIdentity, RpcHandler, ServerHandle, serve_client_stream};
     use crate::model::BrowserSiteEvent;
     use crate::platform::EventCallback;
     use crate::platform::windows_helpers::canonical_windows_app_id;
@@ -897,9 +1005,9 @@ mod windows_pipe {
         }
     }
 
-    struct PipeReader(HANDLE);
+    struct PipeStream(HANDLE);
 
-    impl Read for PipeReader {
+    impl Read for PipeStream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let mut bytes_read = 0u32;
             let ok = unsafe {
@@ -923,6 +1031,30 @@ mod windows_pipe {
             } else {
                 Err(err)
             }
+        }
+    }
+
+    impl Write for PipeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut bytes_written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.0,
+                    buf.as_ptr(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    &mut bytes_written,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                Ok(bytes_written as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -1017,8 +1149,8 @@ mod windows_pipe {
                 open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
-                4096,
-                4096,
+                65536,
+                65536,
                 0,
                 &sa,
             )
@@ -1166,7 +1298,11 @@ mod windows_pipe {
     pub fn start_named_pipe(
         pipe_name: String,
         live_states: Arc<Mutex<BTreeMap<(String, String), BrowserSiteEvent>>>,
+        connected_clients: Arc<Mutex<BTreeMap<u64, String>>>,
+        connection_revision: Arc<AtomicU64>,
+        next_conn_id: Arc<AtomicU64>,
         on_event: EventCallback,
+        on_rpc: Option<RpcHandler>,
     ) -> Result<ServerHandle, String> {
         let sid = current_user_sid_string()?;
         let first_pipe = create_pipe_instance(&pipe_name, &sid, true)?;
@@ -1199,7 +1335,11 @@ mod windows_pipe {
                     }
                     let client_stop = Arc::clone(&accept_stop);
                     let client_states = Arc::clone(&live_states);
+                    let client_connected = Arc::clone(&connected_clients);
+                    let client_conn_rev = Arc::clone(&connection_revision);
+                    let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                     let client_cb = Arc::clone(&on_event);
+                    let client_rpc = on_rpc.clone();
                     let _ = thread::Builder::new()
                         .name("switchinput-pipe-client".into())
                         .spawn(move || {
@@ -1211,11 +1351,15 @@ mod windows_pipe {
                                 }
                             };
                             serve_client_stream(
-                                PipeReader(pipe.0),
+                                PipeStream(pipe.0),
                                 peer,
                                 client_stop,
                                 client_states,
+                                client_connected,
+                                client_conn_rev,
+                                conn_id,
                                 client_cb,
+                                client_rpc,
                                 is_pid_alive_windows,
                             );
                             unsafe { DisconnectNamedPipe(pipe.0) };
@@ -1459,6 +1603,88 @@ mod tests {
         );
         restarted.start(Arc::new(|_| {})).expect("bind over stale socket");
         restarted.stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uds_server_tracks_connected_clients_and_handles_rpc_without_disconnect() {
+        use std::os::unix::net::UnixStream;
+
+        let base = std::env::temp_dir().join(format!("si-ipc-rpc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sock_path = base.join("ipc.sock");
+
+        let server = IpcServer::with_custom_uds(
+            sock_path.clone(),
+            Arc::new(|_stream| {
+                Ok(PeerIdentity {
+                    browser_app_id: "com.google.Chrome".to_owned(),
+                    browser_pid: Some(std::process::id()),
+                })
+            }),
+        );
+        assert!(!server.is_connected());
+        assert!(server.connected_browsers().is_empty());
+
+        server
+            .start_with_rpc(
+                Arc::new(|_| {}),
+                Some(Arc::new(|peer, raw| {
+                    let req: serde_json::Value = serde_json::from_slice(raw).expect("rpc json");
+                    let req_id = req.get("req_id").cloned().unwrap_or(serde_json::Value::Null);
+                    if req.get("rpc").and_then(|v| v.as_str()) == Some("fail") {
+                        return serde_json::to_vec(&serde_json::json!({
+                            "req_id": req_id,
+                            "ok": false,
+                            "error": "boom"
+                        }))
+                        .unwrap();
+                    }
+                    serde_json::to_vec(&serde_json::json!({
+                        "req_id": req_id,
+                        "ok": true,
+                        "browser": peer.browser_app_id
+                    }))
+                    .unwrap()
+                })),
+            )
+            .expect("start server");
+
+        let mut client = UnixStream::connect(&sock_path).expect("connect");
+        write_ipc_frame(&mut client, br#"{"proto":1,"host_version":"0.1.0"}"#)
+            .expect("handshake");
+
+        wait_for(Duration::from_secs(2), || server.is_connected());
+        assert_eq!(server.connected_browsers(), vec!["com.google.Chrome"]);
+
+        write_ipc_frame(&mut client, br#"{"req_id":1,"rpc":"fail"}"#).expect("send fail rpc");
+        let reply1: serde_json::Value = serde_json::from_slice(
+            &read_ipc_frame(&mut client)
+                .expect("read reply1")
+                .expect("reply1 frame"),
+        )
+        .expect("reply1 json");
+        assert_eq!(reply1["req_id"], 1);
+        assert_eq!(reply1["ok"], false);
+
+        // Connection MUST stay open after an RPC error reply.
+        write_ipc_frame(&mut client, br#"{"req_id":2,"rpc":"ping"}"#).expect("send ping rpc");
+        let reply2: serde_json::Value = serde_json::from_slice(
+            &read_ipc_frame(&mut client)
+                .expect("read reply2")
+                .expect("reply2 frame"),
+        )
+        .expect("reply2 json");
+        assert_eq!(reply2["req_id"], 2);
+        assert_eq!(reply2["ok"], true);
+        assert_eq!(reply2["browser"], "com.google.Chrome");
+
+        drop(client);
+        wait_for(Duration::from_secs(2), || !server.is_connected());
+        assert!(server.connected_browsers().is_empty());
+
+        server.stop();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

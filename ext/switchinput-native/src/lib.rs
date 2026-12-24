@@ -5,6 +5,7 @@ mod browser_ipc;
 mod engine;
 mod model;
 mod platform;
+mod site_icons;
 mod storage;
 mod sync;
 
@@ -14,11 +15,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nsh_core::prelude::*;
 
-use crate::browser_ipc::IpcServer;
+use crate::browser_ipc::{IpcServer, PeerIdentity};
 use crate::engine::{AppActivationOutcome, SwitchEngine};
 use crate::model::{
-    ActionResult, AppEntry, AppSnapshot, InputPreferenceStats, InputSource, PermissionStatus,
-    PersistedConfig, SaveSyncConfigRequest, SaveSyncConfigResult,
+    ActionResult, AppEntry, AppSnapshot, BrowserExtensionStatus, InputPreferenceStats,
+    InputSource, PermissionStatus, PersistedConfig, SaveSyncConfigRequest, SaveSyncConfigResult,
+    TargetKind, canonicalize_site_host, site_key_for_host,
 };
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent, create_platform_backend};
 use crate::storage::ConfigStorage;
@@ -449,15 +451,45 @@ impl BridgeInner {
         let running = self.backend.is_monitoring();
         let (sync_state, last_synced_ms, last_error, secrets_present) =
             self.sync.runtime_status();
+        let ipc_rev = self
+            .browser_ipc
+            .as_ref()
+            .map(IpcServer::connection_revision)
+            .unwrap_or(0);
+        let connected = self
+            .browser_ipc
+            .as_ref()
+            .is_some_and(IpcServer::is_connected);
+        let connected_browsers = self
+            .browser_ipc
+            .as_ref()
+            .map(IpcServer::connected_browsers)
+            .unwrap_or_default();
+        let extension_dir = browser_install::resolve_local_extension_dir();
         self.engine.lock().ok().map(|engine| {
-            engine.snapshot(
+            let mut snapshot = engine.snapshot(
                 permission,
                 running,
                 sync_state,
                 last_synced_ms,
                 last_error,
                 secrets_present,
-            )
+            );
+            snapshot.revision = snapshot.revision.wrapping_add(ipc_rev);
+            let (active_site_host, active_browser_app_id, active_browser_name) = if connected {
+                engine.active_browser_site_context()
+            } else {
+                (None, None, None)
+            };
+            snapshot.browser_extension = BrowserExtensionStatus {
+                connected,
+                connected_browsers,
+                active_site_host,
+                active_browser_app_id,
+                active_browser_name,
+                extension_dir,
+            };
+            snapshot
         })
     }
 
@@ -826,6 +858,160 @@ pub struct SwitchInputBridge {
     inner: Arc<BridgeInner>,
 }
 
+fn rpc_error_bytes(req_id: serde_json::Value, error: impl Into<String>) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "req_id": req_id,
+        "ok": false,
+        "error": error.into(),
+    }))
+    .unwrap_or_default()
+}
+
+fn build_sites_rpc_response(
+    inner: &Arc<BridgeInner>,
+    peer: &PeerIdentity,
+    req_id: serde_json::Value,
+    active_host_param: Option<&str>,
+) -> Vec<u8> {
+    let Some(snapshot) = inner.snapshot() else {
+        return rpc_error_bytes(req_id, "Failed to read SwitchInput snapshot");
+    };
+    let (engine_active_host, browser_app_input_id) = inner
+        .engine
+        .lock()
+        .ok()
+        .map(|engine| {
+            (
+                engine.active_browser_site_context().0,
+                engine.site_rule_effective_for_browser(&peer.browser_app_id),
+            )
+        })
+        .unwrap_or((None, None));
+    let active_site_host = active_host_param
+        .and_then(canonicalize_site_host)
+        .or(engine_active_host);
+    let browser_app_name = snapshot
+        .rows
+        .iter()
+        .find(|row| row.kind == TargetKind::App && row.id == peer.browser_app_id)
+        .map(|row| row.name.clone())
+        .unwrap_or_else(|| peer.browser_app_id.clone());
+    let site_rows: Vec<_> = snapshot
+        .rows
+        .into_iter()
+        .filter(|row| row.kind == TargetKind::Site)
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "req_id": req_id,
+        "ok": true,
+        "data": {
+            "input_sources": snapshot.input_sources,
+            "site_rows": site_rows,
+            "pending_site_recommend_count": snapshot.pending_site_recommend_count,
+            "active_site_host": active_site_host,
+            "browser_app_input_id": browser_app_input_id,
+            "browser_app_name": browser_app_name,
+        }
+    }))
+    .unwrap_or_default()
+}
+
+fn handle_browser_rpc(inner: &Arc<BridgeInner>, peer: &PeerIdentity, raw: &[u8]) -> Vec<u8> {
+    let req: serde_json::Value = match serde_json::from_slice(raw) {
+        Ok(value) => value,
+        Err(err) => {
+            return rpc_error_bytes(serde_json::Value::Null, format!("Invalid RPC JSON: {err}"));
+        }
+    };
+    let req_id = req
+        .get("req_id")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let rpc_name = req
+        .get("rpc")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let params = req.get("params");
+    let active_host_param = params
+        .and_then(|value| value.get("active_host"))
+        .and_then(serde_json::Value::as_str);
+
+    match rpc_name {
+        "get_sites_snapshot" => build_sites_rpc_response(inner, peer, req_id, active_host_param),
+        "set_site_rule" => {
+            let Some(host) = params
+                .and_then(|value| value.get("host"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return rpc_error_bytes(req_id, "Missing host parameter");
+            };
+            let Some(site_key) = site_key_for_host(host) else {
+                return rpc_error_bytes(req_id, "Invalid site host");
+            };
+            let input_id = match params.and_then(|value| value.get("input_id")) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return rpc_error_bytes(req_id, "Invalid input_id parameter");
+                }
+            };
+            let updated = inner
+                .engine
+                .lock()
+                .ok()
+                .map(|mut engine| engine.set_rule(&site_key, input_id).updated)
+                .unwrap_or(0);
+            if updated > 0 {
+                inner.persist_config();
+                inner.notify_rules_changed();
+            }
+            build_sites_rpc_response(inner, peer, req_id, active_host_param)
+        }
+        "apply_recommended_sites" => {
+            let updated = inner
+                .engine
+                .lock()
+                .ok()
+                .map(|mut engine| engine.apply_recommended_sites().updated)
+                .unwrap_or(0);
+            if updated > 0 {
+                inner.persist_config();
+                inner.notify_rules_changed();
+            }
+            build_sites_rpc_response(inner, peer, req_id, active_host_param)
+        }
+        "cache_site_icon" => {
+            let Some(host) = params
+                .and_then(|value| value.get("host"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return rpc_error_bytes(req_id, "Missing host parameter");
+            };
+            let Some(png_base64) = params
+                .and_then(|value| value.get("png_base64"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return rpc_error_bytes(req_id, "Missing png_base64 parameter");
+            };
+            let cache_dir = site_icons::default_site_icon_cache_dir();
+            match site_icons::save_site_icon_png(&cache_dir, host, png_base64) {
+                Ok(uri) => {
+                    if let Ok(mut engine) = inner.engine.lock() {
+                        engine.set_site_icon_uri(host, uri);
+                    }
+                    serde_json::to_vec(&serde_json::json!({
+                        "req_id": req_id,
+                        "ok": true,
+                    }))
+                    .unwrap_or_default()
+                }
+                Err(err) => rpc_error_bytes(req_id, err),
+            }
+        }
+        other => rpc_error_bytes(req_id, format!("Unknown RPC method: {other}")),
+    }
+}
+
 #[class]
 impl SwitchInputBridge {
     /// Creates the live native bridge with local persistence and OS backend.
@@ -835,6 +1021,7 @@ impl SwitchInputBridge {
         let (config, load_warning) = storage.load();
         let self_id = backend.self_app_id();
         let mut engine = SwitchEngine::new(config, self_id);
+        engine.preload_site_icons_from_dir(&site_icons::default_site_icon_cache_dir());
         match load_warning {
             Some(warning) => engine.set_last_error(Some(warning)),
             None => {
@@ -906,9 +1093,19 @@ impl SwitchInputBridge {
         }
         if let Some(ipc) = self.inner.browser_ipc.as_ref() {
             let ipc_backend = Arc::clone(&self.inner.backend);
-            if let Err(err) = ipc.start(Arc::new(move |event| {
-                ipc_backend.inject_event(event);
-            })) && let Ok(mut engine) = self.inner.engine.lock()
+            let rpc_inner = Arc::downgrade(&self.inner);
+            let rpc_handler = Arc::new(move |peer: &PeerIdentity, raw: &[u8]| {
+                let Some(inner) = rpc_inner.upgrade() else {
+                    return rpc_error_bytes(serde_json::Value::Null, "SwitchInput bridge shutting down");
+                };
+                handle_browser_rpc(&inner, peer, raw)
+            });
+            if let Err(err) = ipc.start_with_rpc(
+                Arc::new(move |event| {
+                    ipc_backend.inject_event(event);
+                }),
+                Some(rpc_handler),
+            ) && let Ok(mut engine) = self.inner.engine.lock()
             {
                 engine.set_last_error(Some(err));
             }
@@ -958,11 +1155,19 @@ impl SwitchInputBridge {
     /// Current monotonic state revision for lightweight UI change checks.
     #[getter]
     pub fn revision(&self) -> u64 {
-        self.inner
+        let engine_rev = self
+            .inner
             .engine
             .lock()
             .map(|engine| engine.revision())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let ipc_rev = self
+            .inner
+            .browser_ipc
+            .as_ref()
+            .map(IpcServer::connection_revision)
+            .unwrap_or(0);
+        engine_rev.wrapping_add(ipc_rev)
     }
 
     /// Full JSON snapshot of SwitchInput state for TSX.
@@ -1028,6 +1233,55 @@ impl SwitchInputBridge {
             self.inner.notify_rules_changed();
         }
         serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Applies recommended first-input defaults to all unconfigured browser sites without overwriting existing rules.
+    pub fn apply_recommended_sites_json(&self) -> String {
+        let result = self
+            .inner
+            .engine
+            .lock()
+            .map(|mut engine| engine.apply_recommended_sites())
+            .unwrap_or_else(|_| ActionResult {
+                updated: 0,
+                skipped_existing: 0,
+                message: "Failed to apply site defaults".to_owned(),
+                can_undo: false,
+            });
+        if result.updated > 0 {
+            self.inner.persist_config();
+            self.inner.notify_rules_changed();
+        }
+        serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Opens the local browser extension directory if available, or the project guide URL otherwise.
+    pub fn open_extension_install_guide(&self) -> bool {
+        let local_dir = browser_install::resolve_local_extension_dir();
+        let fallback_url = "https://github.com/faga295/switchinput";
+        #[cfg(target_os = "macos")]
+        {
+            let target = local_dir.as_deref().unwrap_or(fallback_url);
+            return std::process::Command::new("open")
+                .arg(target)
+                .status()
+                .is_ok_and(|status| status.success());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return match local_dir {
+                Some(dir) => std::process::Command::new("explorer").arg(dir).spawn().is_ok(),
+                None => std::process::Command::new("cmd")
+                    .args(["/C", "start", "", fallback_url])
+                    .spawn()
+                    .is_ok(),
+            };
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (local_dir, fallback_url);
+            false
+        }
     }
 
     /// Batch-sets or clears the default input source for a JSON array of app IDs.
@@ -3061,5 +3315,108 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(backend.current_input_source_id().as_deref(), Some(en));
+    }
+
+    #[test]
+    fn browser_rpc_handles_sites_snapshot_rules_recommendations_and_errors() {
+        let chrome = "com.google.Chrome";
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+
+        let mut cfg = PersistedConfig::default();
+        cfg.rules.insert(chrome.into(), en.into());
+        let mut app_stats = InputPreferenceStats::default();
+        app_stats.record_preferences(en, 3, true, 100);
+        cfg.stats.insert("com.microsoft.VSCode".into(), app_stats);
+        let mut site_stats = InputPreferenceStats::default();
+        site_stats.record_preferences(en, 3, true, 200);
+        cfg.stats.insert("site:docs.feishu.cn".into(), site_stats);
+        cfg.rules.insert("site:feishu.cn".into(), zh.into());
+
+        let backend = Arc::new(EventBackend::new(
+            Some(en.into()),
+            Some(app_entry(chrome, "Chrome", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(cfg, None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend,
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+        let peer = PeerIdentity {
+            browser_app_id: chrome.to_owned(),
+            browser_pid: None,
+        };
+
+        let snap = inner.snapshot().expect("snapshot");
+        assert_eq!(snap.pending_recommend_count, 1);
+        assert_eq!(snap.pending_site_recommend_count, 1);
+        assert!(!snap.browser_extension.connected);
+
+        let get_res: serde_json::Value = serde_json::from_slice(&handle_browser_rpc(
+            &inner,
+            &peer,
+            br#"{"req_id":1,"rpc":"get_sites_snapshot","params":{"active_host":"WWW.docs.feishu.cn"}}"#,
+        ))
+        .expect("get response");
+        assert_eq!(get_res["ok"], true);
+        assert_eq!(get_res["data"]["active_site_host"], "docs.feishu.cn");
+        assert_eq!(get_res["data"]["browser_app_input_id"], en);
+        assert_eq!(get_res["data"]["pending_site_recommend_count"], 1);
+        let docs_row = get_res["data"]["site_rows"]
+            .as_array()
+            .expect("site_rows")
+            .iter()
+            .find(|row| row["id"] == "site:docs.feishu.cn")
+            .expect("docs row");
+        assert_eq!(docs_row["inherited_from"], "feishu.cn");
+
+        let set_res: serde_json::Value = serde_json::from_slice(&handle_browser_rpc(
+            &inner,
+            &peer,
+            br#"{"req_id":2,"rpc":"set_site_rule","params":{"host":"github.com","input_id":"com.apple.keylayout.ABC"}}"#,
+        ))
+        .expect("set response");
+        assert_eq!(set_res["ok"], true);
+        assert!(
+            set_res["data"]["site_rows"]
+                .as_array()
+                .expect("site_rows")
+                .iter()
+                .any(|row| row["id"] == "site:github.com" && row["configured_input_id"] == en)
+        );
+
+        let apply_res: serde_json::Value = serde_json::from_slice(&handle_browser_rpc(
+            &inner,
+            &peer,
+            br#"{"req_id":3,"rpc":"apply_recommended_sites"}"#,
+        ))
+        .expect("apply response");
+        assert_eq!(apply_res["ok"], true);
+        assert_eq!(apply_res["data"]["pending_site_recommend_count"], 0);
+        let after_snap = inner.snapshot().expect("after snap");
+        assert_eq!(after_snap.pending_recommend_count, 1);
+        assert_eq!(after_snap.pending_site_recommend_count, 0);
+
+        let err_res: serde_json::Value = serde_json::from_slice(&handle_browser_rpc(
+            &inner,
+            &peer,
+            br#"{"req_id":4,"rpc":"unknown_op"}"#,
+        ))
+        .expect("err response");
+        assert_eq!(err_res["ok"], false);
+        assert_eq!(err_res["req_id"], 4);
     }
 }

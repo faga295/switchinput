@@ -23,7 +23,8 @@ fn main() -> ExitCode {
         forwarder::run_stdin_reader(stdin.lock(), &reader_inbox)
     });
 
-    forwarder::run_forwarder(&inbox, env!("CARGO_PKG_VERSION"), || {
+    let stdout = io::stdout();
+    forwarder::run_forwarder(&inbox, env!("CARGO_PKG_VERSION"), stdout.lock(), || {
         ipc::connect(&endpoint)
     });
 

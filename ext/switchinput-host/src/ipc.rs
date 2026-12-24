@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub trait IpcTransport {
     fn send_frame(&mut self, payload: &[u8]) -> io::Result<()>;
+    fn recv_frame(&mut self) -> io::Result<Vec<u8>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +123,7 @@ pub fn resolve_endpoint() -> io::Result<IpcEndpoint> {
 pub fn connect(endpoint: &IpcEndpoint) -> io::Result<UnixTransport> {
     let IpcEndpoint::UnixSocket(path) = endpoint;
     let stream = std::os::unix::net::UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     Ok(UnixTransport { stream })
 }
 
@@ -135,6 +137,18 @@ impl IpcTransport for UnixTransport {
     fn send_frame(&mut self, payload: &[u8]) -> io::Result<()> {
         crate::protocol::write_ipc_frame(&mut self.stream, payload)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    fn recv_frame(&mut self) -> io::Result<Vec<u8>> {
+        match crate::protocol::read_ipc_frame(&mut self.stream) {
+            Ok(Some(payload)) => Ok(payload),
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "IPC peer closed connection",
+            )),
+            Err(crate::protocol::FrameError::Io(err)) => Err(err),
+            Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
+        }
     }
 }
 
@@ -169,6 +183,18 @@ impl IpcTransport for NamedPipeTransport {
     fn send_frame(&mut self, payload: &[u8]) -> io::Result<()> {
         crate::protocol::write_ipc_frame(&mut self.file, payload)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    fn recv_frame(&mut self) -> io::Result<Vec<u8>> {
+        match crate::protocol::read_ipc_frame(&mut self.file) {
+            Ok(Some(payload)) => Ok(payload),
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "IPC peer closed connection",
+            )),
+            Err(crate::protocol::FrameError::Io(err)) => Err(err),
+            Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
+        }
     }
 }
 

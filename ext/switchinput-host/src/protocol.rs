@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 
-pub const MAX_FRAME_BYTES: usize = 4096;
+pub const MAX_FRAME_BYTES: usize = 512 * 1024;
 pub const IPC_PROTO_VERSION: u32 = 1;
 
 #[derive(Debug)]
@@ -47,12 +47,10 @@ pub fn read_native_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, Fra
     read_frame(reader, u32::from_ne_bytes)
 }
 
-#[cfg(test)]
 pub fn write_native_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), FrameError> {
     write_frame(writer, payload, u32::to_ne_bytes)
 }
 
-#[cfg(test)]
 pub fn read_ipc_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
     read_frame(reader, u32::from_le_bytes)
 }
@@ -193,7 +191,7 @@ mod tests {
         let mut oversized = Cursor::new(oversized_len.to_ne_bytes());
         assert!(matches!(
             read_native_frame(&mut oversized),
-            Err(FrameError::TooLarge(4097))
+            Err(FrameError::TooLarge(len)) if len == MAX_FRAME_BYTES + 1
         ));
 
         let mut out = Vec::new();
@@ -201,7 +199,7 @@ mod tests {
         let big = vec![b'a'; MAX_FRAME_BYTES + 1];
         assert!(matches!(
             write_native_frame(&mut out, &big),
-            Err(FrameError::TooLarge(4097))
+            Err(FrameError::TooLarge(len)) if len == MAX_FRAME_BYTES + 1
         ));
 
         let mut bad_utf8 = Vec::new();

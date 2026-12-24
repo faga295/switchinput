@@ -30,6 +30,16 @@ export interface AppRowSnapshot {
   last_seen_ms: number;
   is_active: boolean;
   is_running: boolean;
+  inherited_from?: string | null;
+}
+
+export interface BrowserExtensionStatus {
+  connected: boolean;
+  connected_browsers: string[];
+  active_site_host: string | null;
+  active_browser_app_id: string | null;
+  active_browser_name: string | null;
+  extension_dir: string | null;
 }
 
 export interface PermissionStatus {
@@ -128,6 +138,8 @@ export interface AppSnapshot {
   input_sources: InputSource[];
   rows: AppRowSnapshot[];
   pending_recommend_count: number;
+  pending_site_recommend_count?: number;
+  browser_extension?: BrowserExtensionStatus;
   can_undo: boolean;
   undo_label: string | null;
   permission: PermissionStatus;
@@ -146,6 +158,7 @@ export interface SwitchInputController {
   setEnabled(enabled: boolean): AppSnapshot;
   setRule(appId: string, inputId: string | null): ActionResult;
   applyRecommended(): ActionResult;
+  applyRecommendedSites(): ActionResult;
   batchSetRule(appIds: string[], inputId: string | null): ActionResult;
   addApp(appId: string, appName: string, inputId: string | null): ActionResult;
   undo(): ActionResult;
@@ -153,6 +166,7 @@ export interface SwitchInputController {
   requestAccessibilityPermission(): boolean;
   refreshPermissions(): AppSnapshot;
   relaunchApp(): boolean;
+  openExtensionInstallGuide(): boolean;
   saveSyncConfig(req: SaveSyncConfigRequest): SaveSyncConfigResult;
   disableSync(): AppSnapshot;
 }

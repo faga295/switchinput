@@ -8,6 +8,7 @@ export const FRAME_VERSION = 1;
 export const BLUR_DEBOUNCE_MS = 40;
 export const WINDOW_NONE_COALESCE_MS = 15;
 export const TAB_QUERY_TIMEOUT_MS = 50;
+export const RPC_TIMEOUT_MS = 3000;
 export const RECONNECT_BACKOFF_MS = [250, 500, 1000, 2000, 5000];
 const HEALTHY_RESET_MS = 1000;
 const MAX_STALE_DOC_IDS = 16;
@@ -111,9 +112,12 @@ export function createBackgroundController(api, options = {}) {
 
   let disposed = false;
   let started = false;
+  let configLoaded = false;
+  let configReadyPromise = null;
   let instanceId = null;
   let hostName = HOST_NAME_RELEASE;
   let seq = 1;
+  let rpcSeq = 1;
 
   let activePort = null;
   let permanentlyDisconnected = false;
@@ -130,6 +134,7 @@ export function createBackgroundController(api, options = {}) {
   let blurTarget = null;
   let windowNoneTimer = null;
   const activeQueryTimers = new Set();
+  const pendingRpcs = new Map();
 
   const activeTabByWindow = new Map();
   const tabStates = new Map();
@@ -176,6 +181,38 @@ export function createBackgroundController(api, options = {}) {
     if (healthyTimer !== null) {
       cancelTimeout(healthyTimer);
       healthyTimer = null;
+    }
+  }
+
+  function settleAllPendingRpcs(errorMessage) {
+    for (const [reqId, entry] of pendingRpcs.entries()) {
+      cancelTimeout(entry.timer);
+      pendingRpcs.delete(reqId);
+      entry.resolve({ ok: false, error: errorMessage });
+    }
+  }
+
+  function handlePortMessage(message) {
+    if (!message || typeof message !== "object" || typeof message.req_id !== "string") {
+      return;
+    }
+    const entry = pendingRpcs.get(message.req_id);
+    if (!entry) {
+      return;
+    }
+    pendingRpcs.delete(message.req_id);
+    cancelTimeout(entry.timer);
+    if (message.ok === true) {
+      entry.resolve({ req_id: message.req_id, ok: true, data: message.data });
+    } else {
+      entry.resolve({
+        req_id: message.req_id,
+        ok: false,
+        error:
+          typeof message.error === "string" && message.error.length > 0
+            ? message.error
+            : "SwitchInput RPC failed",
+      });
     }
   }
 
@@ -281,6 +318,10 @@ export function createBackgroundController(api, options = {}) {
       }
     }, healthyResetMs);
 
+    if (port?.onMessage && typeof port.onMessage.addListener === "function") {
+      port.onMessage.addListener(handlePortMessage);
+    }
+
     if (port?.onDisconnect && typeof port.onDisconnect.addListener === "function") {
       port.onDisconnect.addListener((disconnectedPort) => {
         const target = disconnectedPort || port;
@@ -290,6 +331,7 @@ export function createBackgroundController(api, options = {}) {
         clearHealthyTimer();
         const errorMessage = getDisconnectErrorMessage(api, target);
         activePort = null;
+        settleAllPendingRpcs("Disconnected from SwitchInput");
         if (PERMANENT_DISCONNECT_PATTERN.test(errorMessage)) {
           permanentlyDisconnected = true;
           clearReconnectTimer();
@@ -306,6 +348,51 @@ export function createBackgroundController(api, options = {}) {
     if (lastState) {
       emitTuple(lastState, { force: true });
     }
+  }
+
+  async function sendRpc(rpc, params = {}, timeoutMs = RPC_TIMEOUT_MS) {
+    if (disposed) {
+      return { ok: false, error: "Disconnected from SwitchInput" };
+    }
+    if (typeof rpc !== "string" || rpc.length === 0) {
+      return { ok: false, error: "Invalid RPC method" };
+    }
+    if (configReadyPromise && !configLoaded) {
+      await configReadyPromise;
+      if (disposed) {
+        return { ok: false, error: "Disconnected from SwitchInput" };
+      }
+    }
+    if (!activePort && !permanentlyDisconnected) {
+      connectPort(true);
+    }
+    if (!activePort) {
+      return { ok: false, error: "SwitchInput desktop is not running" };
+    }
+    const reqId = `r${rpcSeq}`;
+    rpcSeq += 1;
+    const port = activePort;
+    return new Promise((resolve) => {
+      const timer = scheduleTimeout(() => {
+        if (!pendingRpcs.has(reqId)) {
+          return;
+        }
+        pendingRpcs.delete(reqId);
+        resolve({ ok: false, error: "SwitchInput RPC timed out" });
+      }, timeoutMs);
+      pendingRpcs.set(reqId, { resolve, timer });
+      try {
+        port.postMessage({
+          req_id: reqId,
+          rpc,
+          params: params && typeof params === "object" ? params : {},
+        });
+      } catch {
+        pendingRpcs.delete(reqId);
+        cancelTimeout(timer);
+        resolve({ ok: false, error: "Disconnected from SwitchInput" });
+      }
+    });
   }
 
   async function getNormalWindows(populate = false) {
@@ -607,8 +694,35 @@ export function createBackgroundController(api, options = {}) {
     });
   }
 
-  function handleRuntimeMessage(message, sender) {
-    if (disposed || !message || !sender || !sender.tab || sender.tab.id == null) {
+  function handleRuntimeMessage(message, sender, sendResponse) {
+    if (disposed || !message) {
+      return;
+    }
+    const isExtensionSender = !sender || !sender.tab;
+    if (isExtensionSender && message.type === "popup_get_state") {
+      if (typeof sendResponse === "function") {
+        sendResponse({
+          connected: activePort !== null,
+          active_host: lastState?.host ?? null,
+        });
+      }
+      return false;
+    }
+    if (isExtensionSender && message.type === "popup_rpc") {
+      const reply = (payload) => {
+        if (typeof sendResponse === "function") {
+          sendResponse(payload);
+        }
+      };
+      sendRpc(message.rpc, message.params, message.timeoutMs).then(reply, (error) => {
+        reply({
+          ok: false,
+          error: String(error?.message || error || "SwitchInput RPC failed"),
+        });
+      });
+      return true;
+    }
+    if (!sender || !sender.tab || sender.tab.id == null) {
       return;
     }
     if (sender.documentLifecycle !== undefined && sender.documentLifecycle !== "active") {
@@ -923,6 +1037,7 @@ export function createBackgroundController(api, options = {}) {
     const manifest =
       api?.runtime && typeof api.runtime.getManifest === "function" ? api.runtime.getManifest() : null;
     hostName = resolveHostName(manifest, stored[HOST_NAME_STORAGE_KEY]);
+    configLoaded = true;
   }
 
   async function start() {
@@ -939,7 +1054,8 @@ export function createBackgroundController(api, options = {}) {
     addEventListener(api?.windows?.onCreated, handleWindowCreated);
     addEventListener(api?.windows?.onRemoved, handleWindowRemoved);
 
-    await loadStorageConfig();
+    configReadyPromise = loadStorageConfig();
+    await configReadyPromise;
     if (disposed) {
       return;
     }
@@ -982,6 +1098,7 @@ export function createBackgroundController(api, options = {}) {
     clearWindowNoneTimer();
     clearReconnectTimer();
     clearHealthyTimer();
+    settleAllPendingRpcs("Disconnected from SwitchInput");
     for (const timer of activeQueryTimers) {
       cancelTimeout(timer);
     }
@@ -1003,6 +1120,7 @@ export function createBackgroundController(api, options = {}) {
   return {
     start,
     dispose,
+    sendRpc,
     getState: () => ({
       hostName,
       instanceId,

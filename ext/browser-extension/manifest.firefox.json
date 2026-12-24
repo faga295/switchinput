@@ -4,6 +4,10 @@
   "version": "0.1.0",
   "description": "Reports active site domain and page focus state to SwitchInput via Native Messaging.",
   "permissions": ["tabs", "nativeMessaging", "storage"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SwitchInput"
+  },
   "background": {
     "scripts": ["background.js"],
     "type": "module"

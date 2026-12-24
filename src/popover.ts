@@ -1,11 +1,190 @@
 import { signal, type Bounds, type Point, type Signal, type Size } from "nsh";
 import type { Display } from "nsh/desktop";
-import type { SyncBackendKind } from "./types";
+import type {
+  AppRowSnapshot,
+  BrowserExtensionStatus,
+  SyncBackendKind,
+} from "./types";
 
 export const MACOS_POPOVER_SIZE: Size = { width: 420, height: 560 };
 export const POPOVER_GAP = 6;
 export const POPOVER_SCREEN_MARGIN = 10;
 export const BLUR_TOGGLE_SUPPRESS_MS = 260;
+
+export const GLOBE_ICON_URI =
+  "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%23171717'%20stroke-width='1.75'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'/%3E%3Cpath%20d='M3.6%209h16.8M3.6%2015h16.8'/%3E%3Cpath%20d='M12%203a13.5%2013.5%200%200%201%200%2018a13.5%2013.5%200%200%201%200-18Z'/%3E%3C/svg%3E";
+
+export type MainViewMode = "apps" | "sites" | "onboarding";
+
+export function normalizeSiteHost(host: string): string {
+  return host.trim().toLowerCase().replace(/\.+$/, "");
+}
+
+export function filterAppRows(rows: readonly AppRowSnapshot[]): AppRowSnapshot[] {
+  return rows.filter((row) => row.kind !== "site");
+}
+
+export function filterSiteRows(rows: readonly AppRowSnapshot[]): AppRowSnapshot[] {
+  return rows.filter((row) => row.kind === "site");
+}
+
+export function resolveInheritedParentDomain(
+  host: string,
+  siteRows: readonly AppRowSnapshot[],
+): string | null {
+  const normalizedHost = normalizeSiteHost(host);
+  const parts = normalizedHost.split(".").filter(Boolean);
+  if (parts.length <= 2) return null;
+
+  const configuredByHost = new Map<string, string>();
+  for (const row of siteRows) {
+    if (!row.configured_input_id) continue;
+    configuredByHost.set(normalizeSiteHost(row.name), row.name);
+  }
+
+  for (let start = 1; start <= parts.length - 2; start += 1) {
+    const candidate = parts.slice(start).join(".");
+    const matched = configuredByHost.get(candidate);
+    if (matched) return matched;
+  }
+  return null;
+}
+
+export function shouldShowCurrentSiteStrip(
+  extension: BrowserExtensionStatus | undefined,
+  query: string,
+): boolean {
+  return Boolean(
+    extension?.connected &&
+      extension.active_site_host &&
+      normalizeSiteHost(extension.active_site_host) &&
+      !query.trim(),
+  );
+}
+
+export function resolveSitesToggleTarget(
+  currentMode: MainViewMode,
+  extension: BrowserExtensionStatus | undefined,
+): MainViewMode {
+  if (currentMode === "sites" || currentMode === "onboarding") {
+    return "apps";
+  }
+  return extension?.connected ? "sites" : "onboarding";
+}
+
+function synthesizeSiteRow(
+  host: string,
+  allSiteRows: readonly AppRowSnapshot[],
+): AppRowSnapshot {
+  return {
+    id: `site:${host}`,
+    name: host,
+    kind: "site",
+    icon_uri: null,
+    configured_input_id: null,
+    recommended_input_id: null,
+    recommended_count: 0,
+    use_count: 0,
+    total_samples: 0,
+    last_seen_ms: 0,
+    is_active: true,
+    is_running: true,
+    inherited_from: resolveInheritedParentDomain(host, allSiteRows),
+  };
+}
+
+function withResolvedInheritance(
+  row: AppRowSnapshot,
+  allSiteRows: readonly AppRowSnapshot[],
+): AppRowSnapshot {
+  if (row.configured_input_id || row.inherited_from) {
+    return row;
+  }
+  const inheritedFrom = resolveInheritedParentDomain(row.name, allSiteRows);
+  return inheritedFrom ? { ...row, inherited_from: inheritedFrom } : row;
+}
+
+export function getCurrentSiteDisplay(
+  rows: readonly AppRowSnapshot[],
+  extension: BrowserExtensionStatus | undefined,
+): AppRowSnapshot | null {
+  if (!extension?.connected || !extension.active_site_host) return null;
+  const activeHost = normalizeSiteHost(extension.active_site_host);
+  if (!activeHost) return null;
+
+  const siteRows = filterSiteRows(rows);
+  const existing = siteRows.find(
+    (row) =>
+      row.id === `site:${activeHost}` ||
+      normalizeSiteHost(row.name) === activeHost,
+  );
+  if (existing) {
+    return withResolvedInheritance({ ...existing, is_active: true }, siteRows);
+  }
+  return synthesizeSiteRow(activeHost, siteRows);
+}
+
+export function buildVisibleSiteRows(
+  rows: readonly AppRowSnapshot[],
+  extension: BrowserExtensionStatus | undefined,
+  query: string,
+  orderedIds?: readonly string[],
+): AppRowSnapshot[] {
+  const siteRows = filterSiteRows(rows);
+  const siteMap = new Map<string, AppRowSnapshot>(
+    siteRows.map((row) => [row.id, row]),
+  );
+  const orderedSiteRows: AppRowSnapshot[] = [];
+  const seenIds = new Set<string>();
+
+  if (orderedIds) {
+    for (const id of orderedIds) {
+      const row = siteMap.get(id);
+      if (row) {
+        orderedSiteRows.push(row);
+        seenIds.add(id);
+      }
+    }
+  }
+  for (const row of siteRows) {
+    if (!seenIds.has(row.id)) {
+      orderedSiteRows.push(row);
+      seenIds.add(row.id);
+    }
+  }
+
+  const activeHost =
+    extension?.connected && extension.active_site_host
+      ? normalizeSiteHost(extension.active_site_host)
+      : "";
+
+  const combined: AppRowSnapshot[] = [];
+  let activeRowId: string | null = null;
+  if (activeHost) {
+    const existing = orderedSiteRows.find(
+      (row) =>
+        row.id === `site:${activeHost}` ||
+        normalizeSiteHost(row.name) === activeHost,
+    );
+    if (existing) {
+      activeRowId = existing.id;
+      combined.push(
+        withResolvedInheritance({ ...existing, is_active: true }, siteRows),
+      );
+    } else {
+      combined.push(synthesizeSiteRow(activeHost, siteRows));
+    }
+  }
+
+  for (const row of orderedSiteRows) {
+    if (row.id === activeRowId) continue;
+    combined.push(withResolvedInheritance(row, siteRows));
+  }
+
+  const keyword = query.trim().toLowerCase();
+  if (!keyword) return combined;
+  return combined.filter((row) => row.name.toLowerCase().includes(keyword));
+}
 
 export interface ResolvePopoverOriginOptions {
   anchorBounds: Bounds | null;
@@ -130,6 +309,7 @@ export interface SyncDraftState {
 export interface SwitchInputUiState {
   query: Signal<string>;
   syncPageOpen: Signal<boolean>;
+  viewMode: Signal<MainViewMode>;
   syncDraft: SyncDraftState;
   inputMonitoringRequested: Signal<boolean>;
 }
@@ -190,6 +370,7 @@ export function createSwitchInputUiState(): SwitchInputUiState {
   return {
     query: signal(""),
     syncPageOpen: signal(false),
+    viewMode: signal<MainViewMode>("apps"),
     syncDraft: createSyncDraftState(),
     inputMonitoringRequested: signal(false),
   };

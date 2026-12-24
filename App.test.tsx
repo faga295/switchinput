@@ -10,12 +10,23 @@ import {
 } from "./src/controller";
 import {
   MACOS_POPOVER_SIZE,
+  buildVisibleSiteRows,
   createSyncDraftState,
+  filterAppRows,
+  filterSiteRows,
+  getCurrentSiteDisplay,
   resetSyncDraftState,
+  resolveInheritedParentDomain,
   resolvePopoverOrigin,
+  resolveSitesToggleTarget,
+  shouldShowCurrentSiteStrip,
   shouldIgnoreTrayClickAfterBlur,
 } from "./src/popover";
-import type { AppSnapshot } from "./src/types";
+import type {
+  AppRowSnapshot,
+  AppSnapshot,
+  BrowserExtensionStatus,
+} from "./src/types";
 
 const DESKTOP_OPTS = { platform: "macos" as const, width: 460, height: 640 };
 const SHORT_WINDOW_OPTS = { platform: "macos" as const, width: 460, height: 300 };
@@ -1438,4 +1449,192 @@ test("permission polling selects intervals across modes and detects runtime macO
   expect(getPermissionPollIntervalMs(true, needsPermissionGate(current.permission))).toBe(
     PERMISSION_POLL_BACKGROUND_MS,
   );
+});
+
+function makeSiteRow(
+  id: string,
+  name: string,
+  overrides: Partial<AppRowSnapshot> = {},
+): AppRowSnapshot {
+  return {
+    id,
+    name,
+    kind: "site",
+    icon_uri: null,
+    configured_input_id: null,
+    recommended_input_id: null,
+    recommended_count: 0,
+    use_count: 0,
+    total_samples: 0,
+    last_seen_ms: 0,
+    is_active: false,
+    is_running: true,
+    ...overrides,
+  };
+}
+
+test("filters site rows out of apps list and resolves parent-domain inheritance", () => {
+  const appRow: AppRowSnapshot = {
+    id: "com.microsoft.VSCode",
+    name: "VS Code",
+    kind: "app",
+    icon_uri: null,
+    configured_input_id: "com.apple.keylayout.ABC",
+    recommended_input_id: null,
+    recommended_count: 0,
+    use_count: 5,
+    total_samples: 5,
+    last_seen_ms: 100,
+    is_active: false,
+    is_running: true,
+  };
+  const legacyAppRow: AppRowSnapshot = {
+    ...appRow,
+    id: "com.apple.Terminal",
+    name: "Terminal",
+    kind: undefined,
+  };
+  const githubRoot = makeSiteRow("site:github.com", "github.com", {
+    configured_input_id: "com.apple.keylayout.ABC",
+  });
+  const githubDocs = makeSiteRow("site:docs.github.com", "docs.github.com");
+  const unconfiguredParent = makeSiteRow("site:example.org", "example.org");
+  const mixedRows = [appRow, githubRoot, legacyAppRow, githubDocs, unconfiguredParent];
+
+  expect(filterAppRows(mixedRows).map((row) => row.id)).toEqual([
+    "com.microsoft.VSCode",
+    "com.apple.Terminal",
+  ]);
+  expect(filterSiteRows(mixedRows).map((row) => row.id)).toEqual([
+    "site:github.com",
+    "site:docs.github.com",
+    "site:example.org",
+  ]);
+
+  const siteRows = filterSiteRows(mixedRows);
+  expect(resolveInheritedParentDomain("docs.github.com", siteRows)).toBe("github.com");
+  expect(resolveInheritedParentDomain("api.docs.github.com", siteRows)).toBe("github.com");
+  expect(resolveInheritedParentDomain("github.com", siteRows)).toBeNull();
+  expect(resolveInheritedParentDomain("sub.example.org", siteRows)).toBeNull();
+  expect(resolveInheritedParentDomain("unknown.dev", siteRows)).toBeNull();
+});
+
+test("computes current-site strip visibility, pinned visible site rows, and sites toggle routing", () => {
+  const disconnected: BrowserExtensionStatus = {
+    connected: false,
+    connected_browsers: [],
+    active_site_host: "docs.github.com",
+    active_browser_app_id: null,
+    active_browser_name: null,
+    extension_dir: null,
+  };
+  const connected: BrowserExtensionStatus = {
+    connected: true,
+    connected_browsers: ["chrome"],
+    active_site_host: "sub.github.com",
+    active_browser_app_id: "com.google.Chrome",
+    active_browser_name: "Google Chrome",
+    extension_dir: "/tmp/ext",
+  };
+  const connectedNoHost: BrowserExtensionStatus = {
+    ...connected,
+    active_site_host: null,
+  };
+
+  expect(shouldShowCurrentSiteStrip(undefined, "")).toBe(false);
+  expect(shouldShowCurrentSiteStrip(disconnected, "")).toBe(false);
+  expect(shouldShowCurrentSiteStrip(connectedNoHost, "")).toBe(false);
+  expect(shouldShowCurrentSiteStrip(connected, "git")).toBe(false);
+  expect(shouldShowCurrentSiteStrip(connected, "")).toBe(true);
+
+  expect(resolveSitesToggleTarget("apps", disconnected)).toBe("onboarding");
+  expect(resolveSitesToggleTarget("apps", undefined)).toBe("onboarding");
+  expect(resolveSitesToggleTarget("apps", connected)).toBe("sites");
+  expect(resolveSitesToggleTarget("sites", connected)).toBe("apps");
+  expect(resolveSitesToggleTarget("sites", disconnected)).toBe("apps");
+  expect(resolveSitesToggleTarget("onboarding", disconnected)).toBe("apps");
+  expect(resolveSitesToggleTarget("onboarding", connected)).toBe("apps");
+
+  const rows: AppRowSnapshot[] = [
+    makeSiteRow("site:notion.so", "notion.so", {
+      configured_input_id: "com.apple.inputmethod.SCIM.ITABC",
+    }),
+    makeSiteRow("site:github.com", "github.com", {
+      configured_input_id: "com.apple.keylayout.ABC",
+    }),
+    makeSiteRow("site:docs.github.com", "docs.github.com"),
+  ];
+
+  const synthesized = getCurrentSiteDisplay(rows, connected);
+  expect(synthesized).not.toBeNull();
+  expect(synthesized?.id).toBe("site:sub.github.com");
+  expect(synthesized?.is_active).toBe(true);
+  expect(synthesized?.inherited_from).toBe("github.com");
+
+  const pinned = buildVisibleSiteRows(rows, connected, "", [
+    "site:docs.github.com",
+    "site:notion.so",
+    "site:github.com",
+  ]);
+  expect(pinned.map((row) => row.id)).toEqual([
+    "site:sub.github.com",
+    "site:docs.github.com",
+    "site:notion.so",
+    "site:github.com",
+  ]);
+  expect(pinned[0]?.inherited_from).toBe("github.com");
+  expect(pinned[1]?.inherited_from).toBe("github.com");
+
+  const searched = buildVisibleSiteRows(rows, connected, "notion");
+  expect(searched.map((row) => row.id)).toEqual(["site:notion.so"]);
+
+  const existingActive = buildVisibleSiteRows(rows, {
+    ...connected,
+    active_site_host: "github.com",
+  }, "");
+  expect(existingActive.map((row) => row.id)).toEqual([
+    "site:github.com",
+    "site:notion.so",
+    "site:docs.github.com",
+  ]);
+  expect(existingActive[0]?.is_active).toBe(true);
+});
+
+test("opens site onboarding when disconnected and returns cleanly to apps view", async () => {
+  const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
+
+  expect(app.shows("id:sites-toggle-btn")).toBe(true);
+  expect(app.accessibility("id:sites-toggle-btn")?.label).toBe("Website input rules");
+  expect(app.shows("id:current-site-strip")).toBe(false);
+  expectNoRemovedOrRecommendationWording(app);
+
+  const sitesLayout = app.layout("id:sites-toggle-btn");
+  const syncLayout = app.layout("id:sync-settings-btn");
+  expect(sitesLayout).not.toBeNull();
+  expect(syncLayout).not.toBeNull();
+  expect(sitesLayout!.x + sitesLayout!.width).toBeLessThanOrEqual(syncLayout!.x + 0.5);
+
+  await app.press("id:sites-toggle-btn");
+  expect(app.shows("id:site-onboarding-view")).toBe(true);
+  expect(app.shows("id:open-extension-install-btn")).toBe(true);
+  expect(app.shows("id:sites-back-btn")).toBe(true);
+  expect(app.shows("id:app-search-input")).toBe(false);
+  expect(app.shows("id:apply-recommended-btn")).toBe(false);
+  expect(app.texts()).toContain("安装浏览器扩展以按网站切换");
+
+  await app.press("id:sites-back-btn");
+  expect(app.shows("id:site-onboarding-view")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
+  expect(app.shows("id:apply-recommended-btn")).toBe(true);
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  await app.press("id:sites-toggle-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:site-onboarding-view")).toBe(true);
+
+  await app.press("id:sites-toggle-btn");
+  expect(app.shows("id:site-onboarding-view")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
 });

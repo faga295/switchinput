@@ -582,6 +582,30 @@ pub fn ensure_installed_if_embedded() -> Result<bool, String> {
     Ok(binary_changed || manifests_changed > 0)
 }
 
+pub fn resolve_local_extension_dir() -> Option<String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut current = exe.parent().map(Path::to_path_buf);
+        for _ in 0..6 {
+            let Some(dir) = current else {
+                break;
+            };
+            roots.push(dir.clone());
+            current = dir.parent().map(Path::to_path_buf);
+        }
+    }
+    for root in roots {
+        let candidate = root.join("ext").join("browser-extension");
+        if candidate.join("manifest.json").is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

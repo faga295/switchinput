@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
     AUTO_SWITCH_SUPPRESS_MS, ActionResult, AppEntry, AppRowSnapshot, AppSnapshot,
-    BrowserHostDisconnect, BrowserSiteEvent, EARLY_SWITCH_WINDOW_MS, HABIT_CHANGE_MIN_SAMPLES,
+    BrowserExtensionStatus, BrowserHostDisconnect, BrowserSiteEvent, EARLY_SWITCH_WINDOW_MS,
+    HABIT_CHANGE_MIN_SAMPLES,
     HABIT_CHANGE_RATIO_DEN, HABIT_CHANGE_RATIO_NUM, HABIT_OVERRIDE_STREAK_MIN, IMPLICIT_MIN_CHARS,
     InputPreferenceStats, InputSource, KeyEventInfo, PRE_LEAVE_SWITCH_GUARD_MS, PermissionStatus,
     PersistedConfig, RuleRevision, SITE_KEY_PREFIX, SyncBackendKind, SyncDocument,
@@ -136,6 +138,10 @@ fn app_word(count: usize) -> &'static str {
     if count == 1 { "app" } else { "apps" }
 }
 
+fn site_word(count: usize) -> &'static str {
+    if count == 1 { "site" } else { "sites" }
+}
+
 #[derive(Debug)]
 pub struct SwitchEngine {
     config: PersistedConfig,
@@ -147,6 +153,7 @@ pub struct SwitchEngine {
     next_auto_switch_seq: u64,
     last_emitted_auto_switch_seq: Option<u64>,
     browser_states: BTreeMap<String, BTreeMap<String, BrowserInstanceState>>,
+    site_icons: BTreeMap<String, String>,
     parked_site_context: Option<ParkedSiteContext>,
     browser_resolving: Option<BrowserResolvingState>,
     browser_blur_degrade_deadline: Option<u64>,
@@ -208,6 +215,7 @@ impl SwitchEngine {
             next_auto_switch_seq: 1,
             last_emitted_auto_switch_seq: None,
             browser_states: BTreeMap::new(),
+            site_icons: BTreeMap::new(),
             parked_site_context: None,
             browser_resolving: None,
             browser_blur_degrade_deadline: None,
@@ -246,6 +254,84 @@ impl SwitchEngine {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn set_site_icon_uri(&mut self, host: &str, icon_uri: String) -> bool {
+        let Some(canonical_host) = canonicalize_site_host(host) else {
+            return false;
+        };
+        let trimmed = icon_uri.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.site_icons.get(&canonical_host).map(String::as_str) == Some(trimmed) {
+            return false;
+        }
+        self.site_icons.insert(canonical_host, trimmed.to_owned());
+        self.bump_revision();
+        true
+    }
+
+    pub fn preload_site_icons_from_dir(&mut self, cache_dir: &Path) {
+        let hosts: BTreeSet<String> = self
+            .config
+            .rules
+            .keys()
+            .chain(self.config.stats.keys())
+            .chain(self.config.apps.keys())
+            .filter_map(|id| site_host_from_key(id))
+            .collect();
+        for host in hosts {
+            if let Some(uri) = crate::site_icons::load_cached_site_icon_uri(cache_dir, &host) {
+                self.site_icons.insert(host, uri);
+            }
+        }
+    }
+
+    pub fn active_browser_site_context(&self) -> (Option<String>, Option<String>, Option<String>) {
+        let Some(visit) = self.current_visit.as_ref() else {
+            return (None, None, None);
+        };
+        let browser_app_id = visit.physical_app.id.as_str();
+        let Some(instances) = self.browser_states.get(browser_app_id) else {
+            return (None, None, None);
+        };
+        let focused_host = self
+            .active_instance_for_browser(browser_app_id, false)
+            .and_then(|(_, snap)| snap.host.as_deref().and_then(canonicalize_site_host));
+        let live_host = focused_host
+            .or_else(|| {
+                instances
+                    .iter()
+                    .filter_map(|(instance_id, state)| {
+                        state
+                            .live
+                            .host
+                            .as_deref()
+                            .and_then(canonicalize_site_host)
+                            .map(|host| (state.last_ts, state.last_seq, instance_id.as_str(), host))
+                    })
+                    .max_by(|left, right| {
+                        left.0
+                            .cmp(&right.0)
+                            .then_with(|| left.1.cmp(&right.1))
+                            .then_with(|| left.2.cmp(&right.2))
+                    })
+                    .map(|(_, _, _, host)| host)
+            })
+            .or_else(|| site_host_from_key(&visit.target_key));
+        match live_host {
+            Some(host) => (
+                Some(host),
+                Some(visit.physical_app.id.clone()),
+                Some(visit.physical_app.name.clone()),
+            ),
+            None => (None, None, None),
+        }
+    }
+
+    pub fn site_rule_effective_for_browser(&self, browser_app_id: &str) -> Option<String> {
+        self.config.rules.get(browser_app_id).cloned()
     }
 
     pub fn set_enabled(&mut self, enabled: bool) -> bool {
@@ -2537,6 +2623,65 @@ impl SwitchEngine {
         }
     }
 
+    pub fn apply_recommended_sites(&mut self) -> ActionResult {
+        let mut to_apply: Vec<(String, String)> = Vec::new();
+        let mut skipped_existing = 0usize;
+
+        let site_ids: Vec<String> = self
+            .config
+            .stats
+            .keys()
+            .filter(|id| is_site_key(id))
+            .cloned()
+            .collect();
+        for site_id in site_ids {
+            if self.config.rules.contains_key(&site_id) {
+                skipped_existing += 1;
+                continue;
+            }
+            if let Some((input_id, _)) = self.recommended_input_for(&site_id) {
+                to_apply.push((site_id, input_id));
+            }
+        }
+
+        if to_apply.is_empty() {
+            return ActionResult {
+                updated: 0,
+                skipped_existing,
+                message: "No unconfigured sites to apply".to_owned(),
+                can_undo: self.undo_state.is_some(),
+            };
+        }
+
+        let applied = to_apply.len();
+        let description = if skipped_existing > 0 {
+            format!(
+                "Applied to {} {}, kept {} existing",
+                applied,
+                site_word(applied),
+                skipped_existing
+            )
+        } else {
+            format!("Applied to {} {}", applied, site_word(applied))
+        };
+        let affected_ids: Vec<String> = to_apply.iter().map(|(id, _)| id.clone()).collect();
+        self.save_undo(&description, &affected_ids);
+
+        for (site_id, input_id) in &to_apply {
+            self.config.rules.insert(site_id.clone(), input_id.clone());
+            self.clear_pending_for_app(site_id);
+            self.record_rule_revision(site_id, Some(input_id.clone()));
+        }
+        self.bump_revision();
+
+        ActionResult {
+            updated: to_apply.len(),
+            skipped_existing,
+            message: description,
+            can_undo: true,
+        }
+    }
+
     pub fn set_rule(&mut self, app_id: &str, input_id: Option<String>) -> ActionResult {
         let Some(canonical_id) = Self::normalize_rule_key(app_id) else {
             return ActionResult {
@@ -2865,10 +3010,30 @@ impl SwitchEngine {
                 let last_seen_ms = stats.map(|value| value.last_seen_ms).unwrap_or(0);
                 let effective_last_used_ms = entry.last_used_ms.max(last_seen_ms);
                 let is_site = is_site_key(&entry.id);
+                let site_host = is_site.then(|| site_host_from_key(&entry.id)).flatten();
+                let inherited_from = if is_site && configured_input_id.is_none() {
+                    site_host.as_deref().and_then(|host| {
+                        site_parent_hosts(host).into_iter().find(|parent| {
+                            self.config
+                                .rules
+                                .contains_key(&format!("{SITE_KEY_PREFIX}{parent}"))
+                        })
+                    })
+                } else {
+                    None
+                };
+                let icon_uri = if is_site {
+                    site_host
+                        .as_deref()
+                        .and_then(|host| self.site_icons.get(host).cloned())
+                        .or_else(|| normalized_icon_uri(entry.icon_uri.as_deref()))
+                } else {
+                    normalized_icon_uri(entry.icon_uri.as_deref())
+                };
                 let row = AppRowSnapshot {
                     id: entry.id.clone(),
                     name: if is_site {
-                        site_host_from_key(&entry.id).unwrap_or_else(|| entry.name.clone())
+                        site_host.unwrap_or_else(|| entry.name.clone())
                     } else {
                         entry.name.clone()
                     },
@@ -2877,7 +3042,7 @@ impl SwitchEngine {
                     } else {
                         TargetKind::App
                     },
-                    icon_uri: normalized_icon_uri(entry.icon_uri.as_deref()),
+                    icon_uri,
                     configured_input_id,
                     recommended_input_id: recommended.as_ref().map(|(id, _)| id.clone()),
                     recommended_count: recommended.as_ref().map(|(_, count)| *count).unwrap_or(0),
@@ -2886,6 +3051,7 @@ impl SwitchEngine {
                     last_seen_ms,
                     is_active: active_app_id == Some(entry.id.as_str()),
                     is_running: if is_site { false } else { entry.is_running },
+                    inherited_from,
                 };
                 (row, effective_last_used_ms, entry.last_used_ms)
             })
@@ -2944,7 +3110,19 @@ impl SwitchEngine {
 
         let pending_recommend_count = rows
             .iter()
-            .filter(|row| row.configured_input_id.is_none() && row.recommended_input_id.is_some())
+            .filter(|row| {
+                row.kind == TargetKind::App
+                    && row.configured_input_id.is_none()
+                    && row.recommended_input_id.is_some()
+            })
+            .count();
+        let pending_site_recommend_count = rows
+            .iter()
+            .filter(|row| {
+                row.kind == TargetKind::Site
+                    && row.configured_input_id.is_none()
+                    && row.recommended_input_id.is_some()
+            })
             .count();
 
         AppSnapshot {
@@ -2968,6 +3146,8 @@ impl SwitchEngine {
             input_sources: self.input_sources.clone(),
             rows,
             pending_recommend_count,
+            pending_site_recommend_count,
+            browser_extension: BrowserExtensionStatus::default(),
             can_undo: self.undo_state.is_some(),
             undo_label: self
                 .undo_state
@@ -6052,5 +6232,78 @@ mod tests {
             3_100,
         );
         assert!(engine.parked_site_context.is_none());
+    }
+
+    #[test]
+    fn active_browser_site_context_survives_self_app_activation_and_icons_stay_local() {
+        let chrome = "com.google.Chrome";
+        let self_id = "com.switchinput.app";
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+
+        let mut cfg = PersistedConfig::default();
+        cfg.rules.insert(chrome.into(), en.into());
+        cfg.rules.insert("site:feishu.cn".into(), zh.into());
+        let mut engine = SwitchEngine::new(cfg, Some(self_id.into()));
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        engine.on_browser_site_changed(
+            site_event(
+                chrome,
+                "inst1",
+                1,
+                1_050,
+                1,
+                Some(10),
+                1,
+                true,
+                Some(true),
+                Some("docs.feishu.cn"),
+            ),
+            None,
+            1_050,
+        );
+        engine.on_app_activated(app(self_id, "SwitchInput"), 1_200);
+
+        let (host, app_id, app_name) = engine.active_browser_site_context();
+        assert_eq!(host.as_deref(), Some("docs.feishu.cn"));
+        assert_eq!(app_id.as_deref(), Some(chrome));
+        assert_eq!(app_name.as_deref(), Some("Chrome"));
+        assert_eq!(
+            engine.site_rule_effective_for_browser(chrome).as_deref(),
+            Some(en)
+        );
+
+        assert!(engine.set_site_icon_uri("WWW.docs.feishu.cn", "file:///tmp/docs.png".into()));
+        assert!(!engine.set_site_icon_uri("docs.feishu.cn", "file:///tmp/docs.png".into()));
+        assert!(!engine.config().apps.contains_key("site:docs.feishu.cn"));
+        let snap = engine.snapshot(
+            permission(),
+            true,
+            SyncRuntimeState::Idle,
+            None,
+            None,
+            SyncSecretsPresence::default(),
+        );
+        let row = snap
+            .rows
+            .iter()
+            .find(|r| r.id == "site:feishu.cn")
+            .expect("feishu row");
+        assert_eq!(row.inherited_from, None);
+        engine.set_site_icon_uri("feishu.cn", "file:///tmp/feishu.png".into());
+        let snap2 = engine.snapshot(
+            permission(),
+            true,
+            SyncRuntimeState::Idle,
+            None,
+            None,
+            SyncSecretsPresence::default(),
+        );
+        let row2 = snap2
+            .rows
+            .iter()
+            .find(|r| r.id == "site:feishu.cn")
+            .expect("feishu row");
+        assert_eq!(row2.icon_uri.as_deref(), Some("file:///tmp/feishu.png"));
     }
 }

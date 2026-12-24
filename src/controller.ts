@@ -82,6 +82,15 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   input_sources: [],
   rows: [],
   pending_recommend_count: 0,
+  pending_site_recommend_count: 0,
+  browser_extension: {
+    connected: false,
+    connected_browsers: [],
+    active_site_host: null,
+    active_browser_app_id: null,
+    active_browser_name: null,
+    extension_dir: null,
+  },
   can_undo: false,
   undo_label: null,
   permission: {
@@ -172,6 +181,14 @@ export function createSwitchInputController(bridge: SwitchInputBridge): SwitchIn
         can_undo: false,
       });
     },
+    applyRecommendedSites() {
+      return parseJson<ActionResult>(bridge.applyRecommendedSitesJson(), {
+        updated: 0,
+        skipped_existing: 0,
+        message: "",
+        can_undo: false,
+      });
+    },
     batchSetRule(appIds: string[], inputId: string | null) {
       return parseJson<ActionResult>(
         bridge.batchSetRuleJson(JSON.stringify(appIds), inputId),
@@ -210,6 +227,9 @@ export function createSwitchInputController(bridge: SwitchInputBridge): SwitchIn
     },
     relaunchApp() {
       return bridge.relaunchApp();
+    },
+    openExtensionInstallGuide() {
+      return bridge.openExtensionInstallGuide();
     },
     saveSyncConfig(req: SaveSyncConfigRequest) {
       return parseJson<SaveSyncConfigResult>(
