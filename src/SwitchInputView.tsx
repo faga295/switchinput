@@ -32,7 +32,6 @@ import {
   type MainViewMode,
   type SwitchInputUiState,
 } from "./popover";
-import { SiteOnboardingView } from "./SiteOnboardingView";
 import { SyncPage } from "./SyncPage";
 import type {
   AppRowSnapshot,
@@ -134,32 +133,20 @@ export function SwitchInputView(props: SwitchInputViewProps) {
         resetSyncDraftState(props.uiState.syncDraft);
       }
     }
-    const nextMode = resolveSitesToggleTarget(
+    const nextAction = resolveSitesToggleTarget(
       viewMode(),
       props.snapshot().browser_extension,
     );
-    viewMode.set(nextMode);
+    if (nextAction === "open-extension-store") {
+      props.controller.openExtensionInstallGuide();
+      viewMode.set("apps");
+      syncSnapshot();
+      return;
+    }
+    viewMode.set(nextAction);
     query.set("");
     searchFocused.set(false);
     syncSnapshot();
-  };
-
-  const closeOnboarding = () => {
-    viewMode.set("apps");
-    query.set("");
-    searchFocused.set(false);
-  };
-
-  const openOnboardingFromSites = () => {
-    viewMode.set("onboarding");
-    query.set("");
-    searchFocused.set(false);
-  };
-
-  const viewSyncedSites = () => {
-    viewMode.set("sites");
-    query.set("");
-    searchFocused.set(false);
   };
 
   const handleOpenInstallGuide = () => {
@@ -178,10 +165,6 @@ export function SwitchInputView(props: SwitchInputViewProps) {
 
   const appRows = computed<AppRowSnapshot[]>(() =>
     filterAppRows(props.snapshot().rows),
-  );
-
-  const siteRowCount = computed<number>(
-    () => filterSiteRows(props.snapshot().rows).length,
   );
 
   const pinnedOrder = computed<string[]>(
@@ -288,7 +271,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   );
 
   const pendingApplyCount = computed(() => {
-    if (syncPageOpen() || viewMode() === "onboarding") return 0;
+    if (syncPageOpen()) return 0;
     if (viewMode() === "sites") {
       return props.snapshot().pending_site_recommend_count ?? 0;
     }
@@ -296,7 +279,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   });
 
   const isSitesModeActive = computed(
-    () => viewMode() === "sites" || viewMode() === "onboarding",
+    () => viewMode() === "sites",
   );
 
   const handleApplyRecommended = () => {
@@ -784,17 +767,6 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             label="返回"
             onPress={closeSyncPage}
           />
-        ) : viewMode() === "onboarding" ? (
-          <Button
-            testID="sites-back-btn"
-            variant="ghost"
-            size="xs"
-            icon="chevron-left"
-            class="h-7 px-2 text-xs font-medium text-neutral-700 hover:bg-neutral-100 cursor-default"
-            style={{ cursor: "default" }}
-            label="返回"
-            onPress={closeOnboarding}
-          />
         ) : (
           <View
             testID="app-search-group"
@@ -916,12 +888,6 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           onClose={closeSyncPage}
           draftState={props.uiState?.syncDraft}
         />
-      ) : viewMode() === "onboarding" ? (
-        <SiteOnboardingView
-          syncedSiteCount={siteRowCount()}
-          onOpenInstallGuide={handleOpenInstallGuide}
-          onViewSyncedSites={viewSyncedSites}
-        />
       ) : viewMode() === "sites" ? (
         <View
           testID="sites-view"
@@ -960,13 +926,13 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                     Browser extension disconnected
                   </Text>
                   <Button
-                    testID="sites-open-onboarding-btn"
+                    testID="sites-install-extension-btn"
                     variant="ghost"
                     size="xs"
                     class="h-6 px-2 text-xs text-neutral-700 hover:bg-neutral-200/70 cursor-default"
                     style={{ cursor: "default" }}
-                    label="Install guide"
-                    onPress={openOnboardingFromSites}
+                    label="Install extension"
+                    onPress={handleOpenInstallGuide}
                   />
                 </View>
                 <Separator />

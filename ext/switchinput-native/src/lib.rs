@@ -1320,31 +1320,26 @@ impl SwitchInputBridge {
         serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned())
     }
 
-    /// Opens the local browser extension directory if available, or the project guide URL otherwise.
+    /// Opens the Chrome Web Store extension listing in the system default browser.
     pub fn open_extension_install_guide(&self) -> bool {
-        let local_dir = browser_install::resolve_local_extension_dir();
-        let fallback_url = "https://github.com/faga295/switchinput";
+        let url = browser_install::CHROME_WEB_STORE_EXTENSION_URL;
         #[cfg(target_os = "macos")]
         {
-            let target = local_dir.as_deref().unwrap_or(fallback_url);
             return std::process::Command::new("open")
-                .arg(target)
+                .arg(url)
                 .status()
                 .is_ok_and(|status| status.success());
         }
         #[cfg(target_os = "windows")]
         {
-            return match local_dir {
-                Some(dir) => std::process::Command::new("explorer").arg(dir).spawn().is_ok(),
-                None => std::process::Command::new("cmd")
-                    .args(["/C", "start", "", fallback_url])
-                    .spawn()
-                    .is_ok(),
-            };
+            return std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .spawn()
+                .is_ok();
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (local_dir, fallback_url);
+            let _ = url;
             false
         }
     }

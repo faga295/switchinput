@@ -1,4 +1,4 @@
-import { View, mount, signal } from "nsh";
+import { Text, View, mount, signal } from "nsh";
 import { Button } from "nsh-shadcn";
 import { Window } from "nsh/desktop";
 import { SwitchInputBridge } from "switchinput-native";
@@ -12,6 +12,7 @@ function TestPopoverApp() {
   const baseController = createSwitchInputController(bridge);
   const holdSyncing = signal(false);
   const seedLongSite = signal(false);
+  const installOpenCount = signal(0);
 
   const patchSyncState = (next: AppSnapshot): AppSnapshot => {
     let patched = next;
@@ -68,6 +69,10 @@ function TestPopoverApp() {
         snapshot: patchSyncState(result.snapshot),
       };
     },
+    openExtensionInstallGuide() {
+      installOpenCount.set(installOpenCount() + 1);
+      return true;
+    },
   };
 
   const snapshot = signal(controller.snapshot());
@@ -107,6 +112,7 @@ function TestPopoverApp() {
               snapshot.set(controller.snapshot());
             }}
           />
+          <Text testID="test-install-open-count">{`install-opens:${installOpenCount()}`}</Text>
         </View>
         {mounted() ? (
           <SwitchInputView

@@ -1550,13 +1550,11 @@ test("computes current-site strip visibility, pinned visible site rows, and site
   expect(shouldShowCurrentSiteStrip(connected, "git")).toBe(false);
   expect(shouldShowCurrentSiteStrip(connected, "")).toBe(true);
 
-  expect(resolveSitesToggleTarget("apps", disconnected)).toBe("onboarding");
-  expect(resolveSitesToggleTarget("apps", undefined)).toBe("onboarding");
+  expect(resolveSitesToggleTarget("apps", disconnected)).toBe("open-extension-store");
+  expect(resolveSitesToggleTarget("apps", undefined)).toBe("open-extension-store");
   expect(resolveSitesToggleTarget("apps", connected)).toBe("sites");
   expect(resolveSitesToggleTarget("sites", connected)).toBe("apps");
   expect(resolveSitesToggleTarget("sites", disconnected)).toBe("apps");
-  expect(resolveSitesToggleTarget("onboarding", disconnected)).toBe("apps");
-  expect(resolveSitesToggleTarget("onboarding", connected)).toBe("apps");
 
   const rows: AppRowSnapshot[] = [
     makeSiteRow("site:notion.so", "notion.so", {
@@ -1614,12 +1612,13 @@ test("computes current-site strip visibility, pinned visible site rows, and site
   expect(visibleWithIcon[0]?.icon_uri).toBe("file:///tmp/sub-github.png");
 });
 
-test("opens site onboarding when disconnected and returns cleanly to apps view", async () => {
+test("opens extension store directly when disconnected and stays on apps view", async () => {
   const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
 
   expect(app.shows("id:sites-toggle-btn")).toBe(true);
   expect(app.accessibility("id:sites-toggle-btn")?.label).toBe("Website input rules");
   expect(app.shows("id:current-site-strip")).toBe(false);
+  expect(app.texts()).toContain("install-opens:0");
   expectNoRemovedOrRecommendationWording(app);
 
   const sitesLayout = app.layout("id:sites-toggle-btn");
@@ -1629,28 +1628,24 @@ test("opens site onboarding when disconnected and returns cleanly to apps view",
   expect(sitesLayout!.x + sitesLayout!.width).toBeLessThanOrEqual(syncLayout!.x + 0.5);
 
   await app.press("id:sites-toggle-btn");
-  expect(app.shows("id:site-onboarding-view")).toBe(true);
-  expect(app.shows("id:open-extension-install-btn")).toBe(true);
-  expect(app.shows("id:sites-back-btn")).toBe(true);
-  expect(app.shows("id:app-search-input")).toBe(false);
-  expect(app.shows("id:apply-recommended-btn")).toBe(false);
-  expect(app.texts()).toContain("安装浏览器扩展以按网站切换");
-
-  await app.press("id:sites-back-btn");
   expect(app.shows("id:site-onboarding-view")).toBe(false);
+  expect(app.shows("id:sites-back-btn")).toBe(false);
+  expect(app.shows("id:sites-view")).toBe(false);
   expect(app.shows("id:app-search-input")).toBe(true);
   expect(app.shows("id:apply-recommended-btn")).toBe(true);
   expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+  expect(app.texts()).toContain("install-opens:1");
 
   await app.press("id:sync-settings-btn");
   expect(app.shows("id:sync-page")).toBe(true);
   await app.press("id:sites-toggle-btn");
   expect(app.shows("id:sync-page")).toBe(false);
-  expect(app.shows("id:site-onboarding-view")).toBe(true);
-
-  await app.press("id:sites-toggle-btn");
   expect(app.shows("id:site-onboarding-view")).toBe(false);
+  expect(app.shows("id:sites-view")).toBe(false);
   expect(app.shows("id:app-search-input")).toBe(true);
+  expect(app.shows("id:apply-recommended-btn")).toBe(true);
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+  expect(app.texts()).toContain("install-opens:2");
 });
 
 test("long site hostname truncates cleanly without overlapping input source tiles", async () => {

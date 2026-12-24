@@ -17,7 +17,8 @@ export const GLOBE_ICON_URI =
 export const CLOUD_ICON_URI =
   "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%23171717'%20stroke-width='1.75'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpath%20d='M17.5%2019H9a7%207%200%201%201%206.71-9h1.79a4.5%204.5%200%201%201%200%209Z'/%3E%3C/svg%3E";
 
-export type MainViewMode = "apps" | "sites" | "onboarding";
+export type MainViewMode = "apps" | "sites";
+export type SitesToggleAction = "apps" | "sites" | "open-extension-store";
 
 export function normalizeSiteHost(host: string): string {
   return host.trim().toLowerCase().replace(/\.+$/, "");
@@ -68,11 +69,11 @@ export function shouldShowCurrentSiteStrip(
 export function resolveSitesToggleTarget(
   currentMode: MainViewMode,
   extension: BrowserExtensionStatus | undefined,
-): MainViewMode {
-  if (currentMode === "sites" || currentMode === "onboarding") {
+): SitesToggleAction {
+  if (currentMode === "sites") {
     return "apps";
   }
-  return extension?.connected ? "sites" : "onboarding";
+  return extension?.connected ? "sites" : "open-extension-store";
 }
 
 function synthesizeSiteRow(
