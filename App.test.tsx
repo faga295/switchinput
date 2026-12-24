@@ -1347,16 +1347,6 @@ test("permission polling selects intervals across modes and detects runtime macO
   let current = unlocked;
   let nextPermissionSnapshot = makeGateSnapshot(7, true, true);
   let refreshCalls = 0;
-  let windowOpen = false;
-  let wasGateRequired = needsPermissionGate(current.permission);
-
-  const syncGateTransition = () => {
-    const required = needsPermissionGate(current.permission);
-    if (required && !wasGateRequired && !windowOpen) {
-      windowOpen = true;
-    }
-    wasGateRequired = required;
-  };
 
   const applySnapshot = createGateAwareSnapshotSetter(
     {
@@ -1368,7 +1358,6 @@ test("permission polling selects intervals across modes and detects runtime macO
     {
       set(next: AppSnapshot) {
         current = next;
-        syncGateTransition();
       },
     },
     () => needsPermissionGate(current.permission),
@@ -1382,13 +1371,11 @@ test("permission polling selects intervals across modes and detects runtime macO
 
   expect(pollPermissionSnapshot(controller, () => current, applySnapshot)).toBe(false);
   expect(needsPermissionGate(current.permission)).toBe(false);
-  expect(windowOpen).toBe(false);
 
   nextPermissionSnapshot = makeGateSnapshot(7, false, true);
   expect(pollPermissionSnapshot(controller, () => current, applySnapshot)).toBe(true);
   expect(current.revision).toBe(7);
   expect(needsPermissionGate(current.permission)).toBe(true);
-  expect(windowOpen).toBe(true);
   expect(getPermissionPollIntervalMs(true, needsPermissionGate(current.permission))).toBe(
     PERMISSION_POLL_GATED_MS,
   );
