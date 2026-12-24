@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -204,6 +205,29 @@ test("manifests configure popup action and Chromium-only favicon permission", ()
   });
   assert.equal(chromium.permissions.includes("favicon"), true);
   assert.equal(firefox.permissions.includes("favicon"), false);
+});
+
+test("Chromium manifest pins RSA key deriving expected extension ID while Firefox omits key", () => {
+  const chromium = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
+  const firefox = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.firefox.json"), "utf8"));
+  assert.equal(typeof chromium.key, "string");
+  assert.ok(chromium.key.length > 0);
+  const der = Buffer.from(chromium.key, "base64");
+  const digest = createHash("sha256").update(der).digest("hex").slice(0, 32);
+  const derivedId = [...digest]
+    .map((ch) => String.fromCharCode("a".charCodeAt(0) + parseInt(ch, 16)))
+    .join("");
+  assert.equal(derivedId, "lbbcpdfniommgoaafnopdfmncgcpomfi");
+  assert.equal("key" in firefox, false);
+});
+
+test("manifest icon files exist with valid PNG signatures", () => {
+  const expectedIcons = {
+    16: "icons/icon-16.png",
+    32: "icons/icon-32.png",
+    48: "icons/icon-48.png",
+    128: "icons/icon-128.png",
+  };
 
   const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   for (const relPath of Object.values(expectedIcons)) {

@@ -89,17 +89,86 @@ pub fn save_site_icon_png(
         ));
     }
 
-    Ok(format!("file://{}", dest_path.display()))
+    Ok(path_to_file_uri(&dest_path))
 }
 
 pub fn load_cached_site_icon_uri(cache_dir: &Path, canonical_host: &str) -> Option<String> {
     let path = site_icon_path(cache_dir, canonical_host);
     let meta = std::fs::metadata(&path).ok()?;
     if meta.is_file() && meta.len() > 0 {
-        Some(format!("file://{}", path.display()))
+        Some(path_to_file_uri(&path))
     } else {
         None
     }
+}
+
+fn is_uri_path_unencoded(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b'@')
+}
+
+fn percent_encode_uri_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if is_uri_path_unencoded(byte) {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_value(bytes[idx + 1]), hex_value(bytes[idx + 2]))
+        {
+            out.push((high << 4) | low);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub(crate) fn path_to_file_uri_str(raw_path: &str) -> String {
+    let normalized = raw_path.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &normalized[..2];
+        let rest = &normalized[2..];
+        if rest.starts_with('/') {
+            return format!("file:///{drive}{}", percent_encode_uri_path(rest));
+        }
+        return format!("file:///{drive}/{}", percent_encode_uri_path(rest));
+    }
+    if normalized.starts_with('/') {
+        format!("file://{}", percent_encode_uri_path(&normalized))
+    } else {
+        format!("file:///{}", percent_encode_uri_path(&normalized))
+    }
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    path_to_file_uri_str(&path.to_string_lossy())
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -107,15 +176,23 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     if rest.is_empty() {
         return None;
     }
-    let bytes = rest.as_bytes();
+    let rest = if rest.len() >= "localhost/".len()
+        && rest[.."localhost/".len()].eq_ignore_ascii_case("localhost/")
+    {
+        &rest["localhost".len()..]
+    } else {
+        rest
+    };
+    let decoded = percent_decode_uri_path(rest)?;
+    let bytes = decoded.as_bytes();
     if bytes.len() >= 3
         && bytes[0] == b'/'
         && bytes[1].is_ascii_alphabetic()
         && bytes[2] == b':'
     {
-        return Some(PathBuf::from(&rest[1..]));
+        return Some(PathBuf::from(&decoded[1..]));
     }
-    Some(PathBuf::from(rest))
+    Some(PathBuf::from(decoded))
 }
 
 /// Converts a local cached `file://` PNG URI into a `data:image/png;base64,...` URI
@@ -236,5 +313,36 @@ mod tests {
         assert_eq!(inline_local_png_data_uri(None), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c7_encodes_rfc8089_windows_uri_and_decodes_percent_encoded_paths() {
+        assert_eq!(
+            path_to_file_uri_str(r"C:\Users\my user\AppData\Local\SwitchInput\site-icons\abcd.png"),
+            "file:///C:/Users/my%20user/AppData/Local/SwitchInput/site-icons/abcd.png"
+        );
+
+        let dir = temp_cache_dir("percent").join("my user 中文");
+        std::fs::create_dir_all(&dir).expect("create spaced unicode dir");
+        let payload = [PNG_MAGIC.as_slice(), b"encoded-body"].concat();
+        let saved_uri =
+            save_site_icon_png(&dir, "feishu.cn", &STANDARD.encode(&payload)).expect("save");
+        assert!(saved_uri.contains("my%20user%20%E4%B8%AD%E6%96%87"));
+        let expected = format!("{DATA_URI_PREFIX}{}", STANDARD.encode(&payload));
+        assert_eq!(
+            inline_local_png_data_uri(Some(&saved_uri)).as_deref(),
+            Some(expected.as_str())
+        );
+
+        let png_path = dir.join("pinyin@2x.png");
+        std::fs::write(&png_path, &payload).expect("write pinyin");
+        let uri = path_to_file_uri(&png_path);
+        assert!(uri.ends_with("/pinyin@2x.png"));
+        assert_eq!(
+            inline_local_png_data_uri(Some(&uri)).as_deref(),
+            Some(expected.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("parent"));
     }
 }

@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "SwitchInput Browser Bridge",
   "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqjJ3NU7HYdqZQ9PCaLbSigjRvAwFou31IV3CLDA+ZwEA67BDLlUvJvru1aXeT5pE6veTDBKC0V9gPHAqSNNE/+WitFq1Vpzc56LZqpzJi04Ibo3uMtQ5QQKIPUaxBvLgi5Zi8gXrB2dMFebIn7ALV4fSfatIg61mOPycz0C8JTj4a+jZnT+1vcgiO3a0OeaW3X0N9EcpXDuzDHcBgQ8HHyjUZWCB5b8yFDw9T/1zamjEiAw9pCnlWmPXnrw12vxtj2tE+RtNPSO+v4OBuj8EsRPSFA2UqEHwEdZDO5AYKOqOP4ZAquGdWymZw54dJJz+rjYeNm9gfgSD2jvzaYQ6MQIDAQAB",
   "description": "Reports active site domain and page focus state to SwitchInput via Native Messaging.",
   "permissions": ["tabs", "nativeMessaging", "storage", "favicon"],
   "icons": {

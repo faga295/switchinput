@@ -191,6 +191,7 @@ pub fn parse_site_frame(bytes: &[u8]) -> Result<HostSiteFrame, String> {
 /// Constructs a `BrowserSiteEvent` using ONLY the OS-resolved `browser_app_id`.
 pub fn site_frame_to_event(frame: HostSiteFrame, browser_app_id: &str) -> BrowserSiteEvent {
     BrowserSiteEvent {
+        conn_id: 0,
         browser_app_id: browser_app_id.to_owned(),
         instance_id: frame.instance_id,
         seq: frame.seq,
@@ -210,24 +211,42 @@ fn record_live_state(
 ) {
     let key = (event.browser_app_id.clone(), event.instance_id.clone());
     if let Ok(mut map) = live_states.lock() {
-        let should_replace = map
-            .get(&key)
-            .is_none_or(|existing| {
-                event.ts > existing.ts || (event.ts == existing.ts && event.seq >= existing.seq)
-            });
+        let should_replace = match map.get(&key) {
+            None => true,
+            Some(existing)
+                if event.conn_id != 0
+                    && existing.conn_id != 0
+                    && event.conn_id < existing.conn_id =>
+            {
+                false
+            }
+            Some(existing) if event.conn_id > existing.conn_id => true,
+            Some(existing) => {
+                event.conn_id == existing.conn_id
+                    && (event.ts > existing.ts
+                        || (event.ts == existing.ts && event.seq >= existing.seq))
+            }
+        };
         if should_replace {
             map.insert(key, event.clone());
         }
     }
 }
 
-fn remove_live_state(
+fn remove_live_state_for_conn(
     live_states: &Arc<Mutex<BTreeMap<(String, String), BrowserSiteEvent>>>,
     browser_app_id: &str,
     instance_id: &str,
+    conn_id: u64,
 ) {
+    let key = (browser_app_id.to_owned(), instance_id.to_owned());
     if let Ok(mut map) = live_states.lock() {
-        map.remove(&(browser_app_id.to_owned(), instance_id.to_owned()));
+        if map
+            .get(&key)
+            .is_some_and(|existing| existing.conn_id == conn_id)
+        {
+            map.remove(&key);
+        }
     }
 }
 
@@ -581,7 +600,8 @@ fn serve_client_stream<S: Read + Write>(
         if !seen_instances.iter().any(|id| id == &frame.instance_id) {
             seen_instances.push(frame.instance_id.clone());
         }
-        let event = site_frame_to_event(frame, &peer.browser_app_id);
+        let mut event = site_frame_to_event(frame, &peer.browser_app_id);
+        event.conn_id = conn_id;
         record_live_state(&live_states, &event);
         on_event(PlatformEvent::BrowserSiteChanged(event));
     }
@@ -591,11 +611,10 @@ fn serve_client_stream<S: Read + Write>(
     }
     let browser_exited = peer.browser_pid.is_some_and(|pid| !pid_alive(pid));
     for instance_id in seen_instances {
-        if browser_exited {
-            remove_live_state(&live_states, &peer.browser_app_id, &instance_id);
-        }
+        remove_live_state_for_conn(&live_states, &peer.browser_app_id, &instance_id, conn_id);
         on_event(PlatformEvent::BrowserHostDisconnected(
             BrowserHostDisconnect {
+                conn_id,
                 browser_app_id: peer.browser_app_id.clone(),
                 instance_id,
                 browser_exited,
@@ -1683,6 +1702,111 @@ mod tests {
         drop(client);
         wait_for(Duration::from_secs(2), || !server.is_connected());
         assert!(server.connected_browsers().is_empty());
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c8_non_exit_disconnect_clears_live_state_without_evicting_newer_conn() {
+        use std::os::unix::net::UnixStream;
+
+        let base = std::env::temp_dir().join(format!("si-ipc-c8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sock_path = base.join("ipc.sock");
+
+        let events: Arc<Mutex<Vec<PlatformEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let server = IpcServer::with_custom_uds(
+            sock_path.clone(),
+            Arc::new(|_stream| {
+                Ok(PeerIdentity {
+                    browser_app_id: "com.google.Chrome".to_owned(),
+                    browser_pid: Some(std::process::id()),
+                })
+            }),
+        );
+        server
+            .start(Arc::new(move |ev| {
+                events_cb.lock().expect("events lock").push(ev);
+            }))
+            .expect("start server");
+
+        // Non-browser-exit disconnect (pid is alive) MUST remove live_states entry.
+        let mut client1 = UnixStream::connect(&sock_path).expect("connect c1");
+        write_ipc_frame(&mut client1, br#"{"proto":1,"host_version":"0.1.0"}"#).expect("hs1");
+        write_ipc_frame(
+            &mut client1,
+            br#"{"v":1,"seq":5,"ts":500,"instance_id":"i1","window_id":1,"tab_id":1,"window_count":1,"window_focused":true,"page_focused":true,"host":"old.example.com"}"#,
+        )
+        .expect("frame1");
+        wait_for(Duration::from_secs(2), || {
+            server
+                .replay_states()
+                .iter()
+                .any(|s| s.host.as_deref() == Some("old.example.com"))
+        });
+        let old_conn_id = server.replay_states()[0].conn_id;
+        assert!(old_conn_id > 0);
+
+        drop(client1);
+        wait_for(Duration::from_secs(2), || {
+            events.lock().expect("events").iter().any(|ev| {
+                matches!(
+                    ev,
+                    PlatformEvent::BrowserHostDisconnected(d)
+                        if !d.browser_exited && d.conn_id == old_conn_id
+                )
+            })
+        });
+        assert!(server.replay_states().is_empty());
+
+        // Concurrent reconnect: delayed disconnect of conn_a MUST NOT remove conn_b's state.
+        let mut conn_a = UnixStream::connect(&sock_path).expect("connect a");
+        write_ipc_frame(&mut conn_a, br#"{"proto":1,"host_version":"0.1.0"}"#).expect("hs a");
+        write_ipc_frame(
+            &mut conn_a,
+            br#"{"v":1,"seq":10,"ts":600,"instance_id":"i1","window_id":1,"tab_id":1,"window_count":1,"window_focused":true,"page_focused":true,"host":"a.example.com"}"#,
+        )
+        .expect("frame a");
+        wait_for(Duration::from_secs(2), || {
+            server
+                .replay_states()
+                .iter()
+                .any(|s| s.host.as_deref() == Some("a.example.com"))
+        });
+        let conn_a_id = server.replay_states()[0].conn_id;
+
+        let mut conn_b = UnixStream::connect(&sock_path).expect("connect b");
+        write_ipc_frame(&mut conn_b, br#"{"proto":1,"host_version":"0.1.0"}"#).expect("hs b");
+        write_ipc_frame(
+            &mut conn_b,
+            br#"{"v":1,"seq":1,"ts":550,"instance_id":"i1","window_id":1,"tab_id":1,"window_count":1,"window_focused":true,"page_focused":true,"host":"b.example.com"}"#,
+        )
+        .expect("frame b");
+        wait_for(Duration::from_secs(2), || {
+            server
+                .replay_states()
+                .iter()
+                .any(|s| s.host.as_deref() == Some("b.example.com"))
+        });
+        let conn_b_id = server.replay_states()[0].conn_id;
+        assert!(conn_b_id > conn_a_id);
+
+        drop(conn_a);
+        wait_for(Duration::from_secs(2), || {
+            events.lock().expect("events").iter().any(|ev| {
+                matches!(
+                    ev,
+                    PlatformEvent::BrowserHostDisconnected(d) if d.conn_id == conn_a_id
+                )
+            })
+        });
+        let replay = server.replay_states();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].conn_id, conn_b_id);
+        assert_eq!(replay[0].host.as_deref(), Some("b.example.com"));
 
         server.stop();
         let _ = std::fs::remove_dir_all(&base);

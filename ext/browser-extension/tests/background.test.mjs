@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   BLUR_DEBOUNCE_MS,
   HOST_NAME_DEV,
@@ -11,6 +14,9 @@ import {
   createBackgroundController,
   resolveHostName,
 } from "../background-core.js";
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const EXT_DIR = path.resolve(TEST_DIR, "..");
 
 function flushMicrotasks(rounds = 8) {
   let chain = Promise.resolve();
@@ -799,4 +805,80 @@ test("returning from OS app directly to browser address bar re-queries frameId 0
   assert.equal(mock.sentFrames.at(-1).page_focused, false);
 
   controller.dispose();
+});
+
+test("multi-window focus switch discards stale blur window check from previous window", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    windows: [
+      { id: 10, type: "normal", focused: true, incognito: false },
+      { id: 20, type: "normal", focused: false, incognito: false },
+    ],
+    tabs: [
+      { id: 101, windowId: 10, active: true, url: "https://feishu.cn/" },
+      { id: 202, windowId: 20, active: true, url: "https://github.com/" },
+    ],
+  });
+  let resolveWindow10;
+  let deferWindow10 = false;
+  const origGetWindow = mock.api.windows.get;
+  mock.api.windows.get = (windowId) => {
+    if (deferWindow10 && windowId === 10) {
+      return new Promise((resolve) => {
+        resolveWindow10 = resolve;
+      });
+    }
+    return origGetWindow(windowId);
+  };
+
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "inst-multi-win",
+  });
+  await controller.start();
+  await flushMicrotasks();
+  assert.equal(mock.sentFrames.at(-1).window_id, 10);
+  assert.equal(mock.sentFrames.at(-1).host, "feishu.cn");
+
+  deferWindow10 = true;
+  mock.api.runtime.onMessage.emit(
+    { type: "page_focus", page_focused: false },
+    {
+      frameId: 0,
+      documentId: "doc-10",
+      documentLifecycle: "active",
+      tab: { id: 101, windowId: 10, url: "https://feishu.cn/", incognito: false },
+    }
+  );
+  await flushMicrotasks();
+  assert.equal(typeof resolveWindow10, "function");
+
+  mock.windowMap.get(10).focused = false;
+  mock.windowMap.get(20).focused = true;
+  mock.api.windows.onFocusChanged.emit(20);
+  await flushMicrotasks();
+  const frameCountAfterSwitch = mock.sentFrames.length;
+  assert.equal(mock.sentFrames.at(-1).window_id, 20);
+  assert.equal(mock.sentFrames.at(-1).window_focused, true);
+  assert.equal(mock.sentFrames.at(-1).host, "github.com");
+
+  resolveWindow10({ id: 10, type: "normal", focused: false, incognito: false });
+  await clock.advanceBy(BLUR_DEBOUNCE_MS);
+  assert.equal(mock.sentFrames.length, frameCountAfterSwitch);
+  assert.equal(controller.getState().lastState.window_id, 20);
+  assert.equal(controller.getState().lastState.window_focused, true);
+  assert.equal(controller.getState().lastState.host, "github.com");
+
+  controller.dispose();
+});
+
+test("resolveHostName defaults Firefox gecko manifest to release host and honors dev override", () => {
+  const firefoxManifest = JSON.parse(
+    fs.readFileSync(path.join(EXT_DIR, "manifest.firefox.json"), "utf8")
+  );
+  assert.equal(resolveHostName(firefoxManifest, undefined), HOST_NAME_RELEASE);
+  assert.equal(resolveHostName(firefoxManifest, HOST_NAME_DEV), HOST_NAME_DEV);
 });

@@ -18,6 +18,9 @@ export function resolveHostName(manifest, storageOverride) {
   if (storageOverride === HOST_NAME_RELEASE || storageOverride === HOST_NAME_DEV) {
     return storageOverride;
   }
+  if (manifest?.browser_specific_settings?.gecko) {
+    return HOST_NAME_RELEASE;
+  }
   return !manifest?.update_url ? HOST_NAME_DEV : HOST_NAME_RELEASE;
 }
 
@@ -560,11 +563,22 @@ export function createBackgroundController(api, options = {}) {
         return;
       }
       const epochAtCheck = tabState.focusEpoch;
+      const focusSeqAtCheck = focusChangeSeq;
       safeGetWindow(windowId).then((win) => {
-        if (disposed || tabState.focusEpoch !== epochAtCheck) {
+        if (
+          disposed ||
+          tabState.focusEpoch !== epochAtCheck ||
+          focusChangeSeq !== focusSeqAtCheck
+        ) {
           return;
         }
         if (!win || !win.focused) {
+          if (
+            (focusedNormalWindowId !== null && focusedNormalWindowId !== windowId) ||
+            activeTabByWindow.get(windowId) !== tabId
+          ) {
+            return;
+          }
           clearBlurTimer();
           emitTuple({
             window_id: windowId,

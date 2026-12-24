@@ -16,7 +16,7 @@ pub const HOST_NAME_DEV: &str = "com.switchinput.host.dev";
 pub const HOST_DESCRIPTION: &str = "SwitchInput Native Messaging Host";
 
 const DEFAULT_CHROMIUM_ALLOWED_ORIGINS: &[&str] = &[
-    "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+    "chrome-extension://lbbcpdfniommgoaafnopdfmncgcpomfi/",
 ];
 const DEFAULT_FIREFOX_ALLOWED_EXTENSIONS: &[&str] = &["switchinput@switchinput.dev"];
 
@@ -721,5 +721,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&manifest_path).expect("read"), firefox_raw);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c6_default_chromium_allowed_origins_is_pinned_and_not_placeholder() {
+        assert_eq!(
+            DEFAULT_CHROMIUM_ALLOWED_ORIGINS,
+            &["chrome-extension://lbbcpdfniommgoaafnopdfmncgcpomfi/"]
+        );
+        if std::env::var_os("SWITCHINPUT_CHROMIUM_ORIGINS").is_none() {
+            assert_eq!(
+                default_chromium_allowed_origins(),
+                vec!["chrome-extension://lbbcpdfniommgoaafnopdfmncgcpomfi/".to_owned()]
+            );
+        }
+        assert!(
+            DEFAULT_CHROMIUM_ALLOWED_ORIGINS
+                .iter()
+                .all(|origin| !origin.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        );
     }
 }

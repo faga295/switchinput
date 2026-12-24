@@ -85,6 +85,8 @@ pub fn site_parent_hosts(canonical_host: &str) -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserSiteEvent {
+    #[serde(default)]
+    pub conn_id: u64,
     pub browser_app_id: String,
     pub instance_id: String,
     pub seq: u64,
@@ -102,6 +104,8 @@ pub struct BrowserSiteEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserHostDisconnect {
+    #[serde(default)]
+    pub conn_id: u64,
     pub browser_app_id: String,
     pub instance_id: String,
     pub browser_exited: bool,

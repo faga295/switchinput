@@ -103,7 +103,12 @@ pub(crate) fn run_event_worker<P, N>(
                             if next.browser_app_id == latest.browser_app_id
                                 && next.instance_id == latest.instance_id =>
                         {
-                            latest = next;
+                            if next.conn_id == 0
+                                || latest.conn_id == 0
+                                || next.conn_id >= latest.conn_id
+                            {
+                                latest = next;
+                            }
                         }
                         Ok(other) => {
                             lookahead = Some(other);
@@ -175,6 +180,7 @@ mod tests {
 
     fn site_event(browser: &str, instance: &str, seq: u64, host: &str) -> BrowserSiteEvent {
         BrowserSiteEvent {
+            conn_id: 0,
             browser_app_id: browser.to_owned(),
             instance_id: instance.to_owned(),
             seq,

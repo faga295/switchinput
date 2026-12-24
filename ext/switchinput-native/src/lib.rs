@@ -914,11 +914,28 @@ fn build_sites_rpc_response(
                 .map(|row| row.name.clone())
         })
         .unwrap_or_else(|| peer.browser_app_id.clone());
-    let site_rows: Vec<_> = snapshot
+    const MAX_SITE_ROW_INLINE_ICON_BYTES: usize = 300 * 1024;
+    let mut site_rows: Vec<_> = snapshot
         .rows
         .into_iter()
         .filter(|row| row.kind == TargetKind::Site)
         .collect();
+    let mut inline_order: Vec<usize> = (0..site_rows.len()).collect();
+    inline_order.sort_by_key(|&idx| (!site_rows[idx].is_active, idx));
+    let mut used_icon_bytes = 0usize;
+    for idx in inline_order {
+        let inlined = site_icons::inline_local_png_data_uri(site_rows[idx].icon_uri.as_deref());
+        site_rows[idx].icon_uri = match inlined {
+            Some(data_uri)
+                if used_icon_bytes.saturating_add(data_uri.len())
+                    <= MAX_SITE_ROW_INLINE_ICON_BYTES =>
+            {
+                used_icon_bytes = used_icon_bytes.saturating_add(data_uri.len());
+                Some(data_uri)
+            }
+            _ => None,
+        };
+    }
     let input_sources: Vec<InputSource> = snapshot
         .input_sources
         .into_iter()
@@ -3091,6 +3108,7 @@ mod tests {
         host: Option<&str>,
     ) -> crate::model::BrowserSiteEvent {
         crate::model::BrowserSiteEvent {
+            conn_id: 0,
             browser_app_id: browser_app_id.to_owned(),
             instance_id: instance_id.to_owned(),
             seq,
@@ -3715,5 +3733,102 @@ mod tests {
         drop(client);
         inner.browser_ipc.as_ref().expect("ipc").stop();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c11_sites_rpc_inlines_site_row_icons_within_byte_budget() {
+        let chrome = "com.google.Chrome";
+        let en = "com.apple.keylayout.ABC";
+        let dir = std::env::temp_dir().join(format!("si-lib-c11-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut payload = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        payload.resize(24 * 1024, 0x42);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &payload);
+
+        let mut cfg = PersistedConfig::default();
+        let mut icon_uris = Vec::new();
+        for idx in 0..14 {
+            let host = format!("site{idx:02}.example.com");
+            cfg.rules.insert(format!("site:{host}"), en.into());
+            let uri = site_icons::save_site_icon_png(&dir, &host, &b64).expect("save site icon");
+            icon_uris.push((host, uri));
+        }
+        let active_host = icon_uris.last().expect("last host").0.clone();
+
+        let backend = Arc::new(EventBackend::new(
+            Some(en.into()),
+            Some(app_entry(chrome, "Chrome", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(cfg, None)));
+        {
+            let mut eng = engine.lock().expect("engine lock");
+            for (host, uri) in &icon_uris {
+                eng.set_site_icon_uri(host, uri.clone());
+            }
+            eng.on_app_activated(app_entry(chrome, "Chrome", 0), 1_000);
+            eng.on_browser_site_changed(
+                test_site_event(chrome, "inst1", 1, 1_050, 1, true, Some(true), Some(&active_host)),
+                None,
+                1_050,
+            );
+        }
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend,
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        let peer = PeerIdentity {
+            browser_app_id: chrome.to_owned(),
+            browser_pid: None,
+        };
+
+        let raw = handle_browser_rpc(
+            &inner,
+            &peer,
+            br#"{"req_id":99,"rpc":"get_sites_snapshot"}"#,
+        );
+        assert!(raw.len() <= crate::browser_ipc::MAX_IPC_FRAME_BYTES);
+        let res: serde_json::Value = serde_json::from_slice(&raw).expect("parse rpc json");
+        assert_eq!(res["ok"], true);
+
+        let rows = res["data"]["site_rows"].as_array().expect("site_rows");
+        assert_eq!(rows.len(), 14);
+        let mut inlined_count = 0usize;
+        let mut null_count = 0usize;
+        for row in rows {
+            match row["icon_uri"].as_str() {
+                Some(uri) => {
+                    assert!(uri.starts_with("data:image/png;base64,"));
+                    assert!(!uri.starts_with("file://"));
+                    inlined_count += 1;
+                }
+                None => null_count += 1,
+            }
+        }
+        assert!(inlined_count > 0 && null_count > 0);
+        let active_row = rows
+            .iter()
+            .find(|r| r["id"] == format!("site:{active_host}"))
+            .expect("active row");
+        assert!(
+            active_row["icon_uri"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
