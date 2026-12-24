@@ -12,6 +12,7 @@ function TestPopoverApp() {
   const baseController = createSwitchInputController(bridge);
   const holdSyncing = signal(false);
   const seedLongSite = signal(false);
+  const seedDisconnectedSite = signal(false);
   const installOpenCount = signal(0);
 
   const patchSyncState = (next: AppSnapshot): AppSnapshot => {
@@ -44,6 +45,37 @@ function TestPopoverApp() {
             configured_input_id: "com.apple.keylayout.ABC",
             recommended_input_id: null,
             is_active: true,
+            is_running: false,
+            inherited_from: null,
+          },
+          ...patched.rows,
+        ],
+      };
+    }
+    if (seedDisconnectedSite()) {
+      patched = {
+        ...patched,
+        browser_extension: {
+          connected: false,
+          connected_browsers: [],
+          active_site_host: null,
+          active_browser_app_id: null,
+          active_browser_name: null,
+          extension_dir: null,
+        },
+        rows: [
+          {
+            id: "site:notion.so",
+            name: "notion.so",
+            kind: "site",
+            icon_uri: null,
+            configured_input_id: "com.apple.keylayout.ABC",
+            recommended_input_id: null,
+            recommended_count: 0,
+            use_count: 0,
+            total_samples: 0,
+            last_seen_ms: 0,
+            is_active: false,
             is_running: false,
             inherited_from: null,
           },
@@ -87,7 +119,7 @@ function TestPopoverApp() {
       defaultSize={MACOS_POPOVER_SIZE}
     >
       <View style={{ flex: 1 }}>
-        <View style={{ flexDirection: "row", gap: 4, padding: 4 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, padding: 4 }}>
           <Button
             testID="test-toggle-popover-mount"
             size="xs"
@@ -109,6 +141,15 @@ function TestPopoverApp() {
             label="Seed Long Site"
             onPress={() => {
               seedLongSite.set(true);
+              snapshot.set(controller.snapshot());
+            }}
+          />
+          <Button
+            testID="test-seed-disconnected-site"
+            size="xs"
+            label="Saved Site"
+            onPress={() => {
+              seedDisconnectedSite.set(true);
               snapshot.set(controller.snapshot());
             }}
           />

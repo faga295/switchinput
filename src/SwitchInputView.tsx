@@ -136,6 +136,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
     const nextAction = resolveSitesToggleTarget(
       viewMode(),
       props.snapshot().browser_extension,
+      filterSiteRows(props.snapshot().rows).length > 0,
     );
     if (nextAction === "open-extension-store") {
       props.controller.openExtensionInstallGuide();

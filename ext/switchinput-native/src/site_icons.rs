@@ -1,5 +1,6 @@
 //! Local disk cache for browser-supplied site favicon PNGs.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,11 +28,10 @@ pub fn site_icon_path(cache_dir: &Path, canonical_host: &str) -> PathBuf {
     cache_dir.join(format!("{hash:016x}.png"))
 }
 
-pub fn save_site_icon_png(
-    cache_dir: &Path,
+pub fn validate_and_decode_site_icon_png(
     host: &str,
     png_base64: &str,
-) -> Result<String, String> {
+) -> Result<(String, Vec<u8>), String> {
     let canonical_host =
         canonicalize_site_host(host).ok_or_else(|| "Invalid site host".to_owned())?;
     let trimmed = png_base64.trim();
@@ -55,7 +55,18 @@ pub fn save_site_icon_png(
     if decoded[..PNG_MAGIC.len()] != PNG_MAGIC {
         return Err("Icon payload is not a valid PNG".to_owned());
     }
+    Ok((canonical_host, decoded))
+}
 
+pub fn encode_site_icon_data_uri(png_bytes: &[u8]) -> String {
+    format!("{DATA_URI_PREFIX}{}", STANDARD.encode(png_bytes))
+}
+
+pub fn save_site_icon_bytes(
+    cache_dir: &Path,
+    canonical_host: &str,
+    png_bytes: &[u8],
+) -> Result<String, String> {
     std::fs::create_dir_all(cache_dir).map_err(|err| {
         format!(
             "Failed to create site icon cache directory {}: {err}",
@@ -63,7 +74,7 @@ pub fn save_site_icon_png(
         )
     })?;
 
-    let dest_path = site_icon_path(cache_dir, &canonical_host);
+    let dest_path = site_icon_path(cache_dir, canonical_host);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = cache_dir.join(format!(
         ".{}-{}-{seq}.tmp",
@@ -74,7 +85,7 @@ pub fn save_site_icon_png(
         std::process::id()
     ));
 
-    if let Err(err) = std::fs::write(&tmp_path, &decoded) {
+    if let Err(err) = std::fs::write(&tmp_path, png_bytes) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!(
             "Failed to write temporary site icon {}: {err}",
@@ -90,6 +101,49 @@ pub fn save_site_icon_png(
     }
 
     Ok(path_to_file_uri(&dest_path))
+}
+
+pub fn save_site_icon_png(
+    cache_dir: &Path,
+    host: &str,
+    png_base64: &str,
+) -> Result<String, String> {
+    let (canonical_host, decoded) = validate_and_decode_site_icon_png(host, png_base64)?;
+    save_site_icon_bytes(cache_dir, &canonical_host, &decoded)
+}
+
+pub fn prune_unreferenced_site_icons(cache_dir: &Path, keep_hosts: &BTreeSet<String>) -> usize {
+    if !cache_dir.exists() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let allowed: BTreeSet<String> = keep_hosts
+        .iter()
+        .filter_map(|host| canonicalize_site_host(host))
+        .map(|host| format!("{:016x}.png", fnv1a_64(host.as_bytes())))
+        .collect();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let is_png = Path::new(name_str)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        if is_png && !allowed.contains(name_str) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub fn load_cached_site_icon_uri(cache_dir: &Path, canonical_host: &str) -> Option<String> {
@@ -400,5 +454,28 @@ mod tests {
         );
         assert_eq!(file_uri_to_path("file://"), None);
         assert_eq!(file_uri_to_path("https://example.com/a.png"), None);
+    }
+
+    #[test]
+    fn prune_unreferenced_site_icons_removes_only_orphan_pngs() {
+        let dir = temp_cache_dir("prune");
+        assert_eq!(prune_unreferenced_site_icons(&dir, &BTreeSet::new()), 0);
+
+        let payload = [PNG_MAGIC.as_slice(), b"prune-data"].concat();
+        let b64 = STANDARD.encode(&payload);
+        save_site_icon_png(&dir, "github.com", &b64).expect("save keep");
+        save_site_icon_png(&dir, "bank.example.com", &b64).expect("save orphan");
+        std::fs::write(dir.join("notes.txt"), b"keep").expect("write txt");
+
+        let mut keep = BTreeSet::new();
+        keep.insert("WWW.github.com".to_owned());
+
+        let removed = prune_unreferenced_site_icons(&dir, &keep);
+        assert_eq!(removed, 1);
+        assert!(load_cached_site_icon_uri(&dir, "github.com").is_some());
+        assert!(load_cached_site_icon_uri(&dir, "bank.example.com").is_none());
+        assert!(dir.join("notes.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

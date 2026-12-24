@@ -7,12 +7,14 @@ import {
   BLUR_DEBOUNCE_MS,
   HOST_NAME_DEV,
   HOST_NAME_RELEASE,
+  HOST_NAME_STORAGE_KEY,
   INSTANCE_ID_STORAGE_KEY,
   RECONNECT_BACKOFF_MS,
   TAB_QUERY_TIMEOUT_MS,
   WINDOW_NONE_COALESCE_MS,
   createBackgroundController,
   resolveHostName,
+  resolveHostNameCandidates,
 } from "../background-core.js";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -881,4 +883,148 @@ test("resolveHostName defaults Firefox gecko manifest to release host and honors
   );
   assert.equal(resolveHostName(firefoxManifest, undefined), HOST_NAME_RELEASE);
   assert.equal(resolveHostName(firefoxManifest, HOST_NAME_DEV), HOST_NAME_DEV);
+});
+
+test("resolveHostNameCandidates orders fallback candidates and respects explicit overrides", () => {
+  const firefoxManifest = JSON.parse(
+    fs.readFileSync(path.join(EXT_DIR, "manifest.firefox.json"), "utf8")
+  );
+  assert.deepEqual(resolveHostNameCandidates({}, undefined), [HOST_NAME_DEV, HOST_NAME_RELEASE]);
+  assert.deepEqual(
+    resolveHostNameCandidates({ update_url: "https://example.com/u" }, undefined),
+    [HOST_NAME_RELEASE, HOST_NAME_DEV]
+  );
+  assert.deepEqual(resolveHostNameCandidates(firefoxManifest, undefined), [
+    HOST_NAME_RELEASE,
+    HOST_NAME_DEV,
+  ]);
+  assert.deepEqual(resolveHostNameCandidates({}, HOST_NAME_DEV), [HOST_NAME_DEV]);
+  assert.deepEqual(
+    resolveHostNameCandidates({ update_url: "https://example.com/u" }, HOST_NAME_RELEASE),
+    [HOST_NAME_RELEASE]
+  );
+});
+
+test("unpacked extension falls back from missing dev host to release host and delivers frames", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: {},
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://feishu.cn/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "fb-unpacked",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  assert.equal(mock.ports.length, 1);
+  assert.equal(mock.ports[0].name, HOST_NAME_DEV);
+  assert.equal(mock.sentFrames.length, 1);
+
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 2);
+  assert.equal(mock.ports[1].name, HOST_NAME_RELEASE);
+  assert.equal(controller.getState().hostName, HOST_NAME_RELEASE);
+  assert.equal(controller.getState().connected, true);
+  assert.equal(controller.getState().permanentlyDisconnected, false);
+  assert.equal(mock.warnings.length, 0);
+  assert.equal(mock.sentFrames.length, 2);
+  assert.equal(mock.sentFrames[1].host, "feishu.cn");
+
+  controller.dispose();
+});
+
+test("CWS extension falls back from missing release host to dev host", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: { update_url: "https://clients2.google.com/service/update2/crx" },
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://github.com/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "fb-cws",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  assert.equal(mock.ports[0].name, HOST_NAME_RELEASE);
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 2);
+  assert.equal(mock.ports[1].name, HOST_NAME_DEV);
+  assert.equal(controller.getState().hostName, HOST_NAME_DEV);
+  assert.equal(controller.getState().connected, true);
+  assert.equal(controller.getState().permanentlyDisconnected, false);
+  assert.equal(mock.warnings.length, 0);
+  assert.equal(mock.sentFrames[1].host, "github.com");
+
+  controller.dispose();
+});
+
+test("explicit storage host override does not fall back when missing", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: {},
+    storageData: { [HOST_NAME_STORAGE_KEY]: HOST_NAME_RELEASE },
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://github.com/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "fb-override",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  assert.equal(mock.ports.length, 1);
+  assert.equal(mock.ports[0].name, HOST_NAME_RELEASE);
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 1);
+  assert.equal(controller.getState().permanentlyDisconnected, true);
+  assert.equal(mock.warnings.length, 1);
+  assert.deepEqual(clock.pendingDelays(), []);
+
+  controller.dispose();
+});
+
+test("neither native host installed tries primary then fallback and halts cleanly", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: {},
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://github.com/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "fb-none",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  assert.equal(mock.ports.length, 1);
+  assert.equal(mock.ports[0].name, HOST_NAME_DEV);
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 2);
+  assert.equal(mock.ports[1].name, HOST_NAME_RELEASE);
+  mock.ports[1].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 2);
+  assert.equal(controller.getState().permanentlyDisconnected, true);
+  assert.equal(mock.warnings.length, 1);
+  assert.deepEqual(clock.pendingDelays(), []);
+
+  controller.dispose();
 });

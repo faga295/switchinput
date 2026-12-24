@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,6 +26,7 @@ const BROWSER_BLUR_DEGRADE_MS: u64 = 120;
 const UNKNOWN_PAGE_FOCUS_TIMEOUT_MS: u64 = 300;
 const LINK_OPEN_GRACE_MS: u64 = 300;
 const HOST_DISCONNECT_GRACE_MS: u64 = 2_000;
+const MAX_EPHEMERAL_SITE_ICONS: usize = 32;
 static DEVICE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -158,6 +159,7 @@ pub struct SwitchEngine {
     last_emitted_auto_switch_seq: Option<u64>,
     browser_states: BTreeMap<String, BTreeMap<String, BrowserInstanceState>>,
     site_icons: BTreeMap<String, String>,
+    ephemeral_site_icons: VecDeque<(String, String)>,
     parked_site_context: Option<ParkedSiteContext>,
     browser_resolving: Option<BrowserResolvingState>,
     browser_blur_degrade_deadline: Option<u64>,
@@ -220,6 +222,7 @@ impl SwitchEngine {
             last_emitted_auto_switch_seq: None,
             browser_states: BTreeMap::new(),
             site_icons: BTreeMap::new(),
+            ephemeral_site_icons: VecDeque::new(),
             parked_site_context: None,
             browser_resolving: None,
             browser_blur_degrade_deadline: None,
@@ -260,7 +263,45 @@ impl SwitchEngine {
         self.revision
     }
 
+    pub fn persisted_site_hosts(&self) -> BTreeSet<String> {
+        self.config
+            .rules
+            .keys()
+            .chain(self.config.stats.keys())
+            .chain(self.config.apps.keys())
+            .filter_map(|id| site_host_from_key(id))
+            .collect()
+    }
+
+    pub fn is_persisted_site(&self, host: &str) -> bool {
+        let Some(canonical_host) = canonicalize_site_host(host) else {
+            return false;
+        };
+        let key = format!("{SITE_KEY_PREFIX}{canonical_host}");
+        self.config.rules.contains_key(&key)
+            || self.config.stats.contains_key(&key)
+            || self.config.apps.contains_key(&key)
+    }
+
     pub fn set_site_icon_uri(&mut self, host: &str, icon_uri: String) -> bool {
+        let Some(canonical_host) = canonicalize_site_host(host) else {
+            return false;
+        };
+        let trimmed = icon_uri.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.ephemeral_site_icons
+            .retain(|(existing_host, _)| existing_host != &canonical_host);
+        if self.site_icons.get(&canonical_host).map(String::as_str) == Some(trimmed) {
+            return false;
+        }
+        self.site_icons.insert(canonical_host, trimmed.to_owned());
+        self.bump_revision();
+        true
+    }
+
+    pub fn set_ephemeral_site_icon_uri(&mut self, host: &str, icon_uri: String) -> bool {
         let Some(canonical_host) = canonicalize_site_host(host) else {
             return false;
         };
@@ -271,26 +312,63 @@ impl SwitchEngine {
         if self.site_icons.get(&canonical_host).map(String::as_str) == Some(trimmed) {
             return false;
         }
-        self.site_icons.insert(canonical_host, trimmed.to_owned());
+        if let Some(pos) = self
+            .ephemeral_site_icons
+            .iter()
+            .position(|(existing_host, _)| existing_host == &canonical_host)
+        {
+            let existing = self.ephemeral_site_icons.remove(pos);
+            let changed = existing
+                .as_ref()
+                .is_none_or(|(_, existing_uri)| existing_uri != trimmed);
+            self.ephemeral_site_icons
+                .push_back((canonical_host, trimmed.to_owned()));
+            if changed {
+                self.bump_revision();
+                return true;
+            }
+            return false;
+        }
+        self.ephemeral_site_icons
+            .push_back((canonical_host, trimmed.to_owned()));
+        while self.ephemeral_site_icons.len() > MAX_EPHEMERAL_SITE_ICONS {
+            self.ephemeral_site_icons.pop_front();
+        }
         self.bump_revision();
         true
     }
 
+    pub fn promotable_ephemeral_site_icons(&self) -> Vec<(String, String)> {
+        self.ephemeral_site_icons
+            .iter()
+            .filter(|(host, _)| self.is_persisted_site(host))
+            .cloned()
+            .collect()
+    }
+
+    pub fn prune_unreferenced_site_icon_uris(&mut self, keep_hosts: &BTreeSet<String>) -> bool {
+        let before = self.site_icons.len();
+        self.site_icons.retain(|host, _| keep_hosts.contains(host));
+        if self.site_icons.len() != before {
+            self.bump_revision();
+            return true;
+        }
+        false
+    }
+
     pub fn site_icon_uri(&self, host: &str) -> Option<String> {
         let canonical_host = canonicalize_site_host(host)?;
-        self.site_icons.get(&canonical_host).cloned()
+        self.site_icons.get(&canonical_host).cloned().or_else(|| {
+            self.ephemeral_site_icons
+                .iter()
+                .rev()
+                .find(|(h, _)| h == &canonical_host)
+                .map(|(_, uri)| uri.clone())
+        })
     }
 
     pub fn preload_site_icons_from_dir(&mut self, cache_dir: &Path) {
-        let hosts: BTreeSet<String> = self
-            .config
-            .rules
-            .keys()
-            .chain(self.config.stats.keys())
-            .chain(self.config.apps.keys())
-            .filter_map(|id| site_host_from_key(id))
-            .collect();
-        for host in hosts {
+        for host in self.persisted_site_hosts() {
             if let Some(uri) = crate::site_icons::load_cached_site_icon_uri(cache_dir, &host) {
                 self.site_icons.insert(host, uri);
             }
@@ -3236,7 +3314,7 @@ impl SwitchEngine {
                 let icon_uri = if is_site {
                     site_host
                         .as_deref()
-                        .and_then(|host| self.site_icons.get(host).cloned())
+                        .and_then(|host| self.site_icon_uri(host))
                         .or_else(|| normalized_icon_uri(entry.icon_uri.as_deref()))
                 } else {
                     normalized_icon_uri(entry.icon_uri.as_deref())
@@ -6524,6 +6602,57 @@ mod tests {
             .find(|r| r.id == "site:feishu.cn")
             .expect("feishu row");
         assert_eq!(row2.icon_uri.as_deref(), Some("file:///tmp/feishu.png"));
+    }
+
+    #[test]
+    fn ephemeral_site_icons_cap_at_lru_limit_and_promote_when_persisted() {
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some("com.apple.keylayout.ABC".into()));
+
+        for idx in 0..MAX_EPHEMERAL_SITE_ICONS {
+            let host = format!("site{idx}.example.com");
+            assert!(engine.set_ephemeral_site_icon_uri(
+                &host,
+                format!("data:image/png;base64,icon{idx}"),
+            ));
+        }
+        assert!(!engine.set_ephemeral_site_icon_uri(
+            "site0.example.com",
+            "data:image/png;base64,icon0".into(),
+        ));
+        assert!(engine.set_ephemeral_site_icon_uri(
+            "site32.example.com",
+            "data:image/png;base64,icon32".into(),
+        ));
+
+        assert_eq!(
+            engine.site_icon_uri("site0.example.com").as_deref(),
+            Some("data:image/png;base64,icon0")
+        );
+        assert_eq!(engine.site_icon_uri("site1.example.com"), None);
+        assert_eq!(engine.ephemeral_site_icons.len(), MAX_EPHEMERAL_SITE_ICONS);
+
+        engine.set_rule("site:site0.example.com", Some("com.apple.keylayout.ABC".into()));
+        let promoted = engine.promotable_ephemeral_site_icons();
+        assert_eq!(
+            promoted,
+            vec![(
+                "site0.example.com".to_owned(),
+                "data:image/png;base64,icon0".to_owned()
+            )]
+        );
+        assert_eq!(
+            engine.site_icon_uri("site0.example.com").as_deref(),
+            Some("data:image/png;base64,icon0")
+        );
+        assert!(engine.set_site_icon_uri("site0.example.com", "file:///tmp/site0.png".into()));
+        assert!(engine.promotable_ephemeral_site_icons().is_empty());
+        assert_eq!(
+            engine.site_icon_uri("site0.example.com").as_deref(),
+            Some("file:///tmp/site0.png")
+        );
+        assert!(engine.prune_unreferenced_site_icon_uris(&BTreeSet::new()));
+        assert_eq!(engine.site_icon_uri("site0.example.com"), None);
     }
 
     #[test]

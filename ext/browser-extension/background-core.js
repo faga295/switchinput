@@ -24,6 +24,15 @@ export function resolveHostName(manifest, storageOverride) {
   return !manifest?.update_url ? HOST_NAME_DEV : HOST_NAME_RELEASE;
 }
 
+export function resolveHostNameCandidates(manifest, storageOverride) {
+  if (storageOverride === HOST_NAME_RELEASE || storageOverride === HOST_NAME_DEV) {
+    return [storageOverride];
+  }
+  const primary = resolveHostName(manifest, undefined);
+  const alternate = primary === HOST_NAME_DEV ? HOST_NAME_RELEASE : HOST_NAME_DEV;
+  return [primary, alternate];
+}
+
 function generateInstanceId() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
     return globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 16);
@@ -120,7 +129,10 @@ export function createBackgroundController(api, options = {}) {
   let configLoaded = false;
   let configReadyPromise = null;
   let instanceId = null;
+  let hostCandidates = [HOST_NAME_RELEASE, HOST_NAME_DEV];
+  let hostCandidateIndex = 0;
   let hostName = HOST_NAME_RELEASE;
+  let preferredHostSeen = false;
   let seq = 1;
   let rpcSeq = 1;
 
@@ -200,6 +212,9 @@ export function createBackgroundController(api, options = {}) {
   }
 
   function handlePortMessage(message) {
+    if (activePort && hostCandidateIndex === 0) {
+      preferredHostSeen = true;
+    }
     if (!message || typeof message !== "object" || typeof message.req_id !== "string") {
       return;
     }
@@ -293,6 +308,22 @@ export function createBackgroundController(api, options = {}) {
     }, delayMs);
   }
 
+  function handleHostNotFound(message) {
+    if (!preferredHostSeen && hostCandidateIndex + 1 < hostCandidates.length) {
+      hostCandidateIndex += 1;
+      hostName = hostCandidates[hostCandidateIndex];
+      clearReconnectTimer();
+      connectPort(true);
+      return;
+    }
+    permanentlyDisconnected = true;
+    clearReconnectTimer();
+    if (!loggedPermanentDisconnect) {
+      loggedPermanentDisconnect = true;
+      logger.warn("SwitchInput native host not found; halting reconnects:", message);
+    }
+  }
+
   function connectPort(isReconnect) {
     if (disposed || permanentlyDisconnected || activePort) {
       return;
@@ -306,11 +337,7 @@ export function createBackgroundController(api, options = {}) {
     } catch (error) {
       const message = String(error?.message || error || "");
       if (PERMANENT_DISCONNECT_PATTERN.test(message)) {
-        permanentlyDisconnected = true;
-        if (!loggedPermanentDisconnect) {
-          loggedPermanentDisconnect = true;
-          logger.warn("SwitchInput native host not found; halting reconnects:", message);
-        }
+        handleHostNotFound(message);
         return;
       }
       scheduleReconnect();
@@ -322,11 +349,18 @@ export function createBackgroundController(api, options = {}) {
       healthyTimer = null;
       if (activePort === port && !disposed) {
         backoffIndex = 0;
+        if (hostCandidateIndex === 0) {
+          preferredHostSeen = true;
+        }
       }
     }, healthyResetMs);
 
     if (port?.onMessage && typeof port.onMessage.addListener === "function") {
-      port.onMessage.addListener(handlePortMessage);
+      port.onMessage.addListener((message) => {
+        if (activePort === port) {
+          handlePortMessage(message);
+        }
+      });
     }
 
     if (port?.onDisconnect && typeof port.onDisconnect.addListener === "function") {
@@ -340,13 +374,11 @@ export function createBackgroundController(api, options = {}) {
         activePort = null;
         settleAllPendingRpcs("Disconnected from SwitchInput");
         if (PERMANENT_DISCONNECT_PATTERN.test(errorMessage)) {
-          permanentlyDisconnected = true;
-          clearReconnectTimer();
-          if (!loggedPermanentDisconnect) {
-            loggedPermanentDisconnect = true;
-            logger.warn("SwitchInput native host not found; halting reconnects:", errorMessage);
-          }
+          handleHostNotFound(errorMessage);
           return;
+        }
+        if (hostCandidateIndex === 0) {
+          preferredHostSeen = true;
         }
         scheduleReconnect();
       });
@@ -371,7 +403,13 @@ export function createBackgroundController(api, options = {}) {
       }
     }
     if (!activePort) {
-      permanentlyDisconnected = false;
+      if (permanentlyDisconnected) {
+        permanentlyDisconnected = false;
+        loggedPermanentDisconnect = false;
+        hostCandidateIndex = 0;
+        hostName = hostCandidates[0];
+        preferredHostSeen = false;
+      }
       connectPort(true);
     }
     if (!activePort) {
@@ -1121,7 +1159,10 @@ export function createBackgroundController(api, options = {}) {
     }
     const manifest =
       api?.runtime && typeof api.runtime.getManifest === "function" ? api.runtime.getManifest() : null;
-    hostName = resolveHostName(manifest, stored[HOST_NAME_STORAGE_KEY]);
+    hostCandidates = resolveHostNameCandidates(manifest, stored[HOST_NAME_STORAGE_KEY]);
+    hostCandidateIndex = 0;
+    hostName = hostCandidates[0];
+    preferredHostSeen = false;
     configLoaded = true;
   }
 

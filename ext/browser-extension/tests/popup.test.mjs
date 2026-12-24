@@ -660,13 +660,16 @@ test("explicit popup sendRpc clears permanentlyDisconnected and reconnects", asy
   assert.equal(mock.ports.length, 1);
 
   mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 2);
+  assert.equal(controller.getState().permanentlyDisconnected, false);
+  mock.ports[1].triggerDisconnect("Specified native messaging host not found.");
   assert.equal(controller.getState().permanentlyDisconnected, true);
 
   const rpcPromise = controller.sendRpc("get_sites_snapshot", { active_host: "example.com" });
   await flushMicrotasks();
-  assert.equal(mock.ports.length, 2);
+  assert.equal(mock.ports.length, 3);
   assert.equal(controller.getState().permanentlyDisconnected, false);
-  mock.ports[1].triggerMessage({
+  mock.ports[2].triggerMessage({
     req_id: "r1",
     ok: true,
     data: { site_rows: [], input_sources: [] },

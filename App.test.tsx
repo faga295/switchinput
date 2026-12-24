@@ -1550,11 +1550,15 @@ test("computes current-site strip visibility, pinned visible site rows, and site
   expect(shouldShowCurrentSiteStrip(connected, "git")).toBe(false);
   expect(shouldShowCurrentSiteStrip(connected, "")).toBe(true);
 
-  expect(resolveSitesToggleTarget("apps", disconnected)).toBe("open-extension-store");
-  expect(resolveSitesToggleTarget("apps", undefined)).toBe("open-extension-store");
-  expect(resolveSitesToggleTarget("apps", connected)).toBe("sites");
-  expect(resolveSitesToggleTarget("sites", connected)).toBe("apps");
-  expect(resolveSitesToggleTarget("sites", disconnected)).toBe("apps");
+  expect(resolveSitesToggleTarget("apps", disconnected, false)).toBe("open-extension-store");
+  expect(resolveSitesToggleTarget("apps", disconnected, true)).toBe("sites");
+  expect(resolveSitesToggleTarget("apps", undefined, false)).toBe("open-extension-store");
+  expect(resolveSitesToggleTarget("apps", undefined, true)).toBe("sites");
+  expect(resolveSitesToggleTarget("apps", connected, false)).toBe("sites");
+  expect(resolveSitesToggleTarget("sites", connected, false)).toBe("apps");
+  expect(resolveSitesToggleTarget("sites", connected, true)).toBe("apps");
+  expect(resolveSitesToggleTarget("sites", disconnected, false)).toBe("apps");
+  expect(resolveSitesToggleTarget("sites", disconnected, true)).toBe("apps");
 
   const rows: AppRowSnapshot[] = [
     makeSiteRow("site:notion.so", "notion.so", {
@@ -1668,4 +1672,24 @@ test("long site hostname truncates cleanly without overlapping input source tile
   expect(nameLayout!.x + nameLayout!.width).toBeLessThanOrEqual(
     firstTileLayout!.x + 0.5,
   );
+});
+
+test("opens sites view when disconnected if saved site rules exist", async () => {
+  const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
+  await app.press("id:test-seed-disconnected-site");
+  expect(app.texts()).toContain("install-opens:0");
+
+  await app.press("id:sites-toggle-btn");
+  expect(app.shows("id:sites-view")).toBe(true);
+  expect(app.shows("id:sites-disconnected-strip")).toBe(true);
+  expect(app.shows("id:sites-install-extension-btn")).toBe(true);
+  expect(app.shows("id:site-row-site:notion.so")).toBe(true);
+  expect(app.texts()).toContain("install-opens:0");
+
+  await app.press("id:sites-install-extension-btn");
+  expect(app.texts()).toContain("install-opens:1");
+
+  await app.press("id:sites-toggle-btn");
+  expect(app.shows("id:sites-view")).toBe(false);
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
 });

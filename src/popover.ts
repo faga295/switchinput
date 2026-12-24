@@ -69,11 +69,12 @@ export function shouldShowCurrentSiteStrip(
 export function resolveSitesToggleTarget(
   currentMode: MainViewMode,
   extension: BrowserExtensionStatus | undefined,
+  hasSiteRows = false,
 ): SitesToggleAction {
   if (currentMode === "sites") {
     return "apps";
   }
-  return extension?.connected ? "sites" : "open-extension-store";
+  return extension?.connected || hasSiteRows ? "sites" : "open-extension-store";
 }
 
 function synthesizeSiteRow(

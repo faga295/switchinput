@@ -9,6 +9,7 @@ mod site_icons;
 mod storage;
 mod sync;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -388,6 +389,28 @@ fn poll_due_deadlines(
     }
 }
 
+fn sync_persisted_site_icons_on_disk(engine: &Arc<Mutex<SwitchEngine>>, cache_dir: &Path) {
+    let (promotable, keep_hosts) = match engine.lock() {
+        Ok(engine) => (
+            engine.promotable_ephemeral_site_icons(),
+            engine.persisted_site_hosts(),
+        ),
+        Err(_) => return,
+    };
+    for (host, data_uri) in promotable {
+        if let Ok(file_uri) = site_icons::save_site_icon_png(cache_dir, &host, &data_uri)
+            && let Ok(mut engine) = engine.lock()
+        {
+            engine.set_site_icon_uri(&host, file_uri);
+        }
+    }
+    site_icons::prune_unreferenced_site_icons(cache_dir, &keep_hosts);
+    if let Ok(mut engine) = engine.lock() {
+        let current_keep_hosts = engine.persisted_site_hosts();
+        engine.prune_unreferenced_site_icon_uris(&current_keep_hosts);
+    }
+}
+
 fn persist_config_parts(
     engine: &Arc<Mutex<SwitchEngine>>,
     storage: &Option<ConfigStorage>,
@@ -404,10 +427,15 @@ fn persist_config_parts(
         stats_dirty.store(false, Ordering::SeqCst);
         Some(engine.config().clone())
     });
-    if let Err(err) = result {
-        stats_dirty.store(true, Ordering::SeqCst);
-        if let Ok(mut engine) = engine.lock() {
-            engine.set_last_error(Some(err));
+    match result {
+        Ok(()) => {
+            sync_persisted_site_icons_on_disk(engine, &site_icons::default_site_icon_cache_dir());
+        }
+        Err(err) => {
+            stats_dirty.store(true, Ordering::SeqCst);
+            if let Ok(mut engine) = engine.lock() {
+                engine.set_last_error(Some(err));
+            }
         }
     }
 }
@@ -424,6 +452,7 @@ fn flush_dirty_config_parts(
         stats_dirty.store(false, Ordering::SeqCst);
         return;
     };
+    let mut saved = false;
     let result = storage.save_with(|| {
         let Ok(engine) = engine.lock() else {
             return None;
@@ -431,12 +460,23 @@ fn flush_dirty_config_parts(
         if !stats_dirty.swap(false, Ordering::SeqCst) {
             return None;
         }
+        saved = true;
         Some(engine.config().clone())
     });
-    if let Err(err) = result {
-        stats_dirty.store(true, Ordering::SeqCst);
-        if let Ok(mut engine) = engine.lock() {
-            engine.set_last_error(Some(err));
+    match result {
+        Ok(()) => {
+            if saved {
+                sync_persisted_site_icons_on_disk(
+                    engine,
+                    &site_icons::default_site_icon_cache_dir(),
+                );
+            }
+        }
+        Err(err) => {
+            stats_dirty.store(true, Ordering::SeqCst);
+            if let Ok(mut engine) = engine.lock() {
+                engine.set_last_error(Some(err));
+            }
         }
     }
 }
@@ -483,6 +523,9 @@ impl BridgeInner {
             };
             let active_site_icon_uri = active_site_host.as_deref().and_then(|host| {
                 engine.site_icon_uri(host).or_else(|| {
+                    if !engine.is_persisted_site(host) {
+                        return None;
+                    }
                     site_icons::load_cached_site_icon_uri(
                         &site_icons::default_site_icon_cache_dir(),
                         host,
@@ -981,6 +1024,46 @@ fn build_sites_rpc_response(
     }
 }
 
+fn handle_cache_site_icon_rpc(
+    inner: &Arc<BridgeInner>,
+    req_id: serde_json::Value,
+    host: &str,
+    png_base64: &str,
+    cache_dir: &Path,
+) -> Vec<u8> {
+    let (canonical_host, png_bytes) =
+        match site_icons::validate_and_decode_site_icon_png(host, png_base64) {
+            Ok(decoded) => decoded,
+            Err(err) => return rpc_error_bytes(req_id, err),
+        };
+    let is_persisted = {
+        let Ok(engine) = inner.engine.lock() else {
+            return rpc_error_bytes(req_id, "Engine lock unavailable");
+        };
+        engine.is_persisted_site(&canonical_host)
+    };
+    if is_persisted {
+        match site_icons::save_site_icon_bytes(cache_dir, &canonical_host, &png_bytes) {
+            Ok(uri) => {
+                if let Ok(mut engine) = inner.engine.lock() {
+                    engine.set_site_icon_uri(&canonical_host, uri);
+                }
+            }
+            Err(err) => return rpc_error_bytes(req_id, err),
+        }
+    } else {
+        let data_uri = site_icons::encode_site_icon_data_uri(&png_bytes);
+        if let Ok(mut engine) = inner.engine.lock() {
+            engine.set_ephemeral_site_icon_uri(&canonical_host, data_uri);
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "req_id": req_id,
+        "ok": true,
+    }))
+    .unwrap_or_default()
+}
+
 fn handle_browser_rpc(inner: &Arc<BridgeInner>, peer: &PeerIdentity, raw: &[u8]) -> Vec<u8> {
     let req: serde_json::Value = match serde_json::from_slice(raw) {
         Ok(value) => value,
@@ -1059,19 +1142,7 @@ fn handle_browser_rpc(inner: &Arc<BridgeInner>, peer: &PeerIdentity, raw: &[u8])
                 return rpc_error_bytes(req_id, "Missing png_base64 parameter");
             };
             let cache_dir = site_icons::default_site_icon_cache_dir();
-            match site_icons::save_site_icon_png(&cache_dir, host, png_base64) {
-                Ok(uri) => {
-                    if let Ok(mut engine) = inner.engine.lock() {
-                        engine.set_site_icon_uri(host, uri);
-                    }
-                    serde_json::to_vec(&serde_json::json!({
-                        "req_id": req_id,
-                        "ok": true,
-                    }))
-                    .unwrap_or_default()
-                }
-                Err(err) => rpc_error_bytes(req_id, err),
-            }
+            handle_cache_site_icon_rpc(inner, req_id, host, png_base64, &cache_dir)
         }
         other => rpc_error_bytes(req_id, format!("Unknown RPC method: {other}")),
     }
@@ -1086,7 +1157,9 @@ impl SwitchInputBridge {
         let (config, load_warning) = storage.load();
         let self_id = backend.self_app_id();
         let mut engine = SwitchEngine::new(config, self_id);
-        engine.preload_site_icons_from_dir(&site_icons::default_site_icon_cache_dir());
+        let cache_dir = site_icons::default_site_icon_cache_dir();
+        engine.preload_site_icons_from_dir(&cache_dir);
+        site_icons::prune_unreferenced_site_icons(&cache_dir, &engine.persisted_site_hosts());
         match load_warning {
             Some(warning) => engine.set_last_error(Some(warning)),
             None => {
@@ -3980,6 +4053,83 @@ mod tests {
             })
             .count();
         assert!(inlined_count > 0 && null_count > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_cache_site_icon_stays_in_memory_until_persisted_then_promotes_to_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "si-lib-ephemeral-icon-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create cache dir");
+
+        let png_bytes = [
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..],
+            b"passive-icon-body",
+        ]
+        .concat();
+        let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_bytes);
+        let expected_data_uri = format!("data:image/png;base64,{png_b64}");
+
+        let en = "com.apple.keylayout.ABC";
+        let backend = Arc::new(EventBackend::new(
+            Some(en.into()),
+            Some(app_entry("com.google.Chrome", "Chrome", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(PersistedConfig::default(), None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine: Arc::clone(&engine),
+            backend,
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+
+        let raw = handle_cache_site_icon_rpc(
+            &inner,
+            serde_json::json!("r1"),
+            "bank.example.com",
+            &png_b64,
+            &dir,
+        );
+        let res: serde_json::Value = serde_json::from_slice(&raw).expect("parse rpc json");
+        assert_eq!(res["ok"], true);
+        assert_eq!(std::fs::read_dir(&dir).expect("read dir").count(), 0);
+        {
+            let eng = engine.lock().expect("engine lock");
+            assert_eq!(
+                eng.site_icon_uri("bank.example.com").as_deref(),
+                Some(expected_data_uri.as_str())
+            );
+        }
+
+        {
+            let mut eng = engine.lock().expect("engine lock");
+            eng.set_rule("site:bank.example.com", Some(en.into()));
+        }
+        sync_persisted_site_icons_on_disk(&engine, &dir);
+        assert_eq!(std::fs::read_dir(&dir).expect("read dir").count(), 1);
+        assert!(site_icons::site_icon_path(&dir, "bank.example.com").exists());
+        {
+            let eng = engine.lock().expect("engine lock");
+            assert!(
+                eng.site_icon_uri("bank.example.com")
+                    .is_some_and(|uri| uri.starts_with("file://"))
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
