@@ -16,6 +16,7 @@ import {
   InputGroupInput,
   ScrollArea,
   Separator,
+  Spinner,
 } from "nsh-shadcn";
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
 import { PermissionGate, needsPermissionGate } from "./PermissionGate";
@@ -89,6 +90,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   const query = props.uiState?.query ?? signal("");
   const searchFocused = signal(false);
   const syncPageOpen = props.uiState?.syncPageOpen ?? signal(false);
+  const syncLoading = () => props.snapshot().sync.state === "syncing";
 
   const syncSnapshot = () => {
     props.onSnapshotChange(props.controller.snapshot());
@@ -454,16 +456,16 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               testID="sync-settings-btn"
               variant="ghost"
               size="icon-sm"
-              icon={
-                props.snapshot().sync.state === "syncing"
-                  ? "loader-circle"
-                  : "cloud"
-              }
+              icon={syncLoading() ? null : "cloud"}
               accessibilityLabel="Cross-device sync"
-              class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
+              class="w-7 h-7 gap-0 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
               style={{ cursor: "default" }}
               onPress={toggleSyncPage}
-            />
+            >
+              {syncLoading() ? (
+                <Spinner testID="sync-settings-spinner" />
+              ) : null}
+            </Button>
             {props.snapshot().pending_recommend_count > 0 ? (
               <Button
                 testID="apply-recommended-btn"

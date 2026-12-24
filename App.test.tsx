@@ -1180,6 +1180,55 @@ test("popover mode reopens sync-form directly after disabling sync and exiting v
   expect(app.shows("id:app-search-input")).toBe(true);
 });
 
+test("renders animated Spinner in titlebar sync button while saving enters syncing state", async () => {
+  const app = await open("./src/TestPopoverEntry.tsx", POPOVER_OPTS);
+
+  expect(app.shows("id:sync-settings-btn")).toBe(true);
+  expect(app.shows("id:sync-settings-spinner")).toBe(false);
+
+  await app.press("id:test-toggle-syncing");
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-form")).toBe(true);
+
+  await app.type("id:sync-github-repo", "owner/repo");
+  await app.type("id:sync-github-secret", "github-token");
+  await app.press("id:sync-save-btn");
+
+  expect(app.shows("id:sync-summary")).toBe(true);
+  expect(app.shows("text:自动同步中…")).toBe(true);
+  expect(app.shows("id:sync-settings-spinner")).toBe(true);
+  expect(app.accessibility("id:sync-settings-spinner")?.role).toBe("progressbar");
+  expect(app.accessibility("id:sync-settings-btn")?.label).toBe("Cross-device sync");
+
+  const btnLayout = app.layout("id:sync-settings-btn");
+  const spinnerLayout = app.layout("id:sync-settings-spinner");
+  expect(btnLayout).not.toBeNull();
+  expect(spinnerLayout).not.toBeNull();
+  expect(Math.abs(spinnerLayout!.width - 16)).toBeLessThan(1);
+  expect(Math.abs(spinnerLayout!.height - 16)).toBeLessThan(1);
+  expect(
+    Math.abs(
+      spinnerLayout!.x +
+        spinnerLayout!.width / 2 -
+        (btnLayout!.x + btnLayout!.width / 2),
+    ),
+  ).toBeLessThan(1.5);
+  expect(
+    Math.abs(
+      spinnerLayout!.y +
+        spinnerLayout!.height / 2 -
+        (btnLayout!.y + btnLayout!.height / 2),
+    ),
+  ).toBeLessThan(1.5);
+
+  await app.press("id:test-toggle-syncing");
+  expect(app.shows("id:sync-settings-spinner")).toBe(false);
+  expect(app.shows("text:自动同步中…")).toBe(false);
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+});
+
 test("resetSyncDraftState clears all 4 backend drafts and secrets, and leaving SyncPage via back or toggle clears unsaved state", async () => {
   const draft = createSyncDraftState();
   draft.initialized = true;
