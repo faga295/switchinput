@@ -217,6 +217,26 @@ test("chromiumFaviconUrl generates local _favicon URLs and rejects invalid hosts
     chromiumFaviconUrl(runtimeGetUrl, "www.Feishu.cn"),
     "chrome-extension://abcdef/_favicon/?pageUrl=https%3A%2F%2Ffeishu.cn%2F&size=32"
   );
+  assert.equal(
+    chromiumFaviconUrl(runtimeGetUrl, "alpha.test", "http://www.alpha.test:18921/app"),
+    "chrome-extension://abcdef/_favicon/?pageUrl=http%3A%2F%2Fwww.alpha.test%3A18921%2Fapp&size=32"
+  );
+  assert.equal(
+    chromiumFaviconUrl(runtimeGetUrl, "localhost", "http://localhost:3000/"),
+    "chrome-extension://abcdef/_favicon/?pageUrl=http%3A%2F%2Flocalhost%3A3000%2F&size=32"
+  );
+  assert.equal(
+    chromiumFaviconUrl(runtimeGetUrl, "alpha.test", "http://other.test:18921/"),
+    "chrome-extension://abcdef/_favicon/?pageUrl=https%3A%2F%2Falpha.test%2F&size=32"
+  );
+  assert.equal(
+    chromiumFaviconUrl(runtimeGetUrl, "alpha.test", "chrome://settings/"),
+    "chrome-extension://abcdef/_favicon/?pageUrl=https%3A%2F%2Falpha.test%2F&size=32"
+  );
+  assert.equal(
+    chromiumFaviconUrl(runtimeGetUrl, "alpha.test", "not a url"),
+    "chrome-extension://abcdef/_favicon/?pageUrl=https%3A%2F%2Falpha.test%2F&size=32"
+  );
   assert.equal(chromiumFaviconUrl(runtimeGetUrl, ""), null);
   assert.equal(chromiumFaviconUrl(runtimeGetUrl, "bad host"), null);
   assert.equal(chromiumFaviconUrl(null, "feishu.cn"), null);

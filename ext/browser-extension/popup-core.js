@@ -37,13 +37,27 @@ export function inputTileState(row, source) {
   return "idle";
 }
 
-export function chromiumFaviconUrl(runtimeGetUrl, host) {
+export function chromiumFaviconUrl(runtimeGetUrl, host, pageUrl = null) {
   const canonical = canonicalizeSiteHost(host);
   if (!canonical || typeof runtimeGetUrl !== "function") {
     return null;
   }
-  const pageUrl = encodeURIComponent(`https://${canonical}/`);
-  return runtimeGetUrl(`/_favicon/?pageUrl=${pageUrl}&size=32`);
+  let resolvedPageUrl = `https://${canonical}/`;
+  if (typeof pageUrl === "string" && pageUrl.length > 0) {
+    try {
+      const parsed = new URL(pageUrl);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        canonicalizeSiteHost(parsed.hostname) === canonical
+      ) {
+        resolvedPageUrl = parsed.toString();
+      }
+    } catch {
+      // Fall back to canonical https origin.
+    }
+  }
+  const encodedPageUrl = encodeURIComponent(resolvedPageUrl);
+  return runtimeGetUrl(`/_favicon/?pageUrl=${encodedPageUrl}&size=32`);
 }
 
 function rowHostName(row) {
@@ -178,6 +192,7 @@ export function createPopupController(deps = {}) {
     busy: false,
     query: "",
     activeHost: null,
+    activeTabUrl: null,
     activeTabFavIconUrl: null,
     snapshot: null,
     rows: [],
@@ -226,11 +241,10 @@ export function createPopupController(deps = {}) {
     }
     attemptedIconHosts.add(canonical);
     try {
-      const tabIcon =
-        canonical === canonicalizeSiteHost(state.activeHost)
-          ? state.activeTabFavIconUrl
-          : null;
-      const pngBase64 = await extractLocalIconBase64(canonical, tabIcon);
+      const isActiveHost = canonical === canonicalizeSiteHost(state.activeHost);
+      const tabIcon = isActiveHost ? state.activeTabFavIconUrl : null;
+      const tabUrl = isActiveHost ? state.activeTabUrl : null;
+      const pngBase64 = await extractLocalIconBase64(canonical, tabIcon, tabUrl);
       if (typeof pngBase64 !== "string" || pngBase64.length === 0) {
         return false;
       }
@@ -276,19 +290,23 @@ export function createPopupController(deps = {}) {
   async function load() {
     emit({ status: "loading", error: null, busy: false });
     let activeHost = null;
+    let activeTabUrl = null;
     let activeTabFavIconUrl = null;
     try {
       const tabInfo = await getActiveTab();
       activeHost = canonicalizeSiteHost(tabInfo?.host ?? null);
+      activeTabUrl = typeof tabInfo?.url === "string" ? tabInfo.url : null;
       activeTabFavIconUrl =
         typeof tabInfo?.favIconUrl === "string" ? tabInfo.favIconUrl : null;
     } catch {
       activeHost = null;
+      activeTabUrl = null;
       activeTabFavIconUrl = null;
     }
     state = {
       ...state,
       activeHost,
+      activeTabUrl,
       activeTabFavIconUrl,
     };
     const res = await refreshSnapshot();

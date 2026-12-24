@@ -69,17 +69,21 @@ function resolveDisplayIconUrl(row, state) {
     return state.activeTabFavIconUrl;
   }
   if (hasFaviconPermission()) {
-    return chromiumFaviconUrl(getRuntimeUrl, row.name);
+    return chromiumFaviconUrl(
+      getRuntimeUrl,
+      row.name,
+      row.is_active ? state.activeTabUrl : null
+    );
   }
   return null;
 }
 
-function resolveLocalCacheSourceUrl(host, tabFavIconUrl) {
+function resolveLocalCacheSourceUrl(host, tabFavIconUrl, tabUrl) {
   if (isLocalDataImageUri(tabFavIconUrl)) {
     return tabFavIconUrl;
   }
   if (hasFaviconPermission()) {
-    return chromiumFaviconUrl(getRuntimeUrl, host);
+    return chromiumFaviconUrl(getRuntimeUrl, host, tabUrl);
   }
   return null;
 }
@@ -114,8 +118,8 @@ function loadImageElement(src) {
   });
 }
 
-async function extractLocalIconBase64(host, tabFavIconUrl) {
-  const src = resolveLocalCacheSourceUrl(host, tabFavIconUrl);
+async function extractLocalIconBase64(host, tabFavIconUrl, tabUrl) {
+  const src = resolveLocalCacheSourceUrl(host, tabFavIconUrl, tabUrl);
   if (!src) {
     return null;
   }
@@ -173,8 +177,10 @@ async function getActiveTab() {
     if (!host) {
       return null;
     }
+    const rawUrl = tab.pendingUrl || tab.url;
     return {
       host,
+      url: typeof rawUrl === "string" ? rawUrl : null,
       favIconUrl: typeof tab.favIconUrl === "string" ? tab.favIconUrl : null,
     };
   } catch {

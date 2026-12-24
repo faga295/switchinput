@@ -65,9 +65,11 @@ function createEventEmitter() {
     addListener: (fn) => listeners.add(fn),
     removeListener: (fn) => listeners.delete(fn),
     emit: (...args) => {
+      const results = [];
       for (const fn of [...listeners]) {
-        fn(...args);
+        results.push(fn(...args));
       }
+      return results;
     },
   };
 }
@@ -90,6 +92,7 @@ function createMockApi({
   const runtime = {
     lastError: null,
     getManifest: () => manifest,
+    getURL: (path = "") => `chrome-extension://ext-id/${path}`,
     onMessage: createEventEmitter(),
     connectNative(hostName) {
       const port = {
@@ -604,6 +607,77 @@ test("child frame_focus_hint triggers frameId 0 query_focus", async () => {
   });
   await clock.advanceBy(BLUR_DEBOUNCE_MS);
   assert.equal(mock.sentFrames.at(-1).page_focused, false);
+
+  controller.dispose();
+});
+
+test("handleRuntimeMessage allows own extension tab pages and rejects web content scripts", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://example.com/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "inst-ext-tab",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  const ownPageSender = {
+    id: "ext-id",
+    tab: { id: 99, windowId: 1 },
+    url: "chrome-extension://ext-id/popup.html",
+  };
+
+  let stateReply;
+  const stateRet = mock.api.runtime.onMessage.emit(
+    { type: "popup_get_state" },
+    ownPageSender,
+    (reply) => {
+      stateReply = reply;
+    }
+  );
+  assert.equal(stateRet[0], false);
+  assert.deepEqual(stateReply, { connected: true, active_host: "example.com" });
+
+  let rpcReply;
+  const rpcRet = mock.api.runtime.onMessage.emit(
+    { type: "popup_rpc", rpc: "get_sites_snapshot", params: { active_host: "example.com" } },
+    ownPageSender,
+    (reply) => {
+      rpcReply = reply;
+    }
+  );
+  assert.equal(rpcRet[0], true);
+  await flushMicrotasks();
+  const rpcMsg = mock.sentFrames.find((msg) => msg.rpc === "get_sites_snapshot");
+  assert.ok(rpcMsg);
+  mock.ports[0].onMessage.emit({
+    req_id: rpcMsg.req_id,
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+  await flushMicrotasks();
+  assert.deepEqual(rpcReply, {
+    req_id: rpcMsg.req_id,
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+
+  let blockedReply = "untouched";
+  const blockedRet = mock.api.runtime.onMessage.emit(
+    { type: "popup_rpc", rpc: "apply_recommended_sites", params: {} },
+    { id: "ext-id", tab: { id: 10, windowId: 1 }, url: "https://example.com/" },
+    (reply) => {
+      blockedReply = reply;
+    }
+  );
+  assert.equal(blockedRet[0], undefined);
+  assert.equal(blockedReply, "untouched");
 
   controller.dispose();
 });

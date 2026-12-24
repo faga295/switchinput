@@ -876,25 +876,34 @@ fn build_sites_rpc_response(
     let Some(snapshot) = inner.snapshot() else {
         return rpc_error_bytes(req_id, "Failed to read SwitchInput snapshot");
     };
-    let (engine_active_host, browser_app_input_id) = inner
+    let (engine_active_host, active_browser_id, active_browser_name, browser_app_input_id) = inner
         .engine
         .lock()
         .ok()
         .map(|engine| {
+            let (host, browser_id, browser_name) = engine.active_browser_site_context();
             (
-                engine.active_browser_site_context().0,
+                host,
+                browser_id,
+                browser_name,
                 engine.site_rule_effective_for_browser(&peer.browser_app_id),
             )
         })
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, None, None));
     let active_site_host = active_host_param
         .and_then(canonicalize_site_host)
         .or(engine_active_host);
-    let browser_app_name = snapshot
-        .rows
-        .iter()
-        .find(|row| row.kind == TargetKind::App && row.id == peer.browser_app_id)
-        .map(|row| row.name.clone())
+    let browser_app_name = active_browser_name
+        .filter(|name| {
+            !name.is_empty() && active_browser_id.as_deref() == Some(peer.browser_app_id.as_str())
+        })
+        .or_else(|| {
+            snapshot
+                .rows
+                .iter()
+                .find(|row| row.kind == TargetKind::App && row.id == peer.browser_app_id)
+                .map(|row| row.name.clone())
+        })
         .unwrap_or_else(|| peer.browser_app_id.clone());
     let site_rows: Vec<_> = snapshot
         .rows
@@ -3418,5 +3427,84 @@ mod tests {
         .expect("err response");
         assert_eq!(err_res["ok"], false);
         assert_eq!(err_res["req_id"], 4);
+    }
+
+    #[test]
+    fn browser_rpc_prefers_active_browser_name_when_missing_from_snapshot_rows() {
+        let ego = "com.citro.egolite";
+        let other_browser = "com.google.Chrome";
+        let en = "com.apple.keylayout.ABC";
+        let backend = Arc::new(EventBackend::new(Some(en.into()), None));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(PersistedConfig::default(), None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend,
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+
+        {
+            let mut eng = inner.engine.lock().expect("engine lock");
+            eng.on_app_activated(app_entry(ego, "ego lite", 0), 1_000);
+            eng.on_browser_site_changed(
+                test_site_event(
+                    ego,
+                    "inst-ego",
+                    1,
+                    1_000,
+                    1,
+                    true,
+                    Some(true),
+                    Some("example.com"),
+                ),
+                None,
+                1_000,
+            );
+        }
+
+        let snap = inner.snapshot().expect("snapshot");
+        assert!(
+            !snap
+                .rows
+                .iter()
+                .any(|row| row.kind == TargetKind::App && row.id == ego)
+        );
+
+        let ego_peer = PeerIdentity {
+            browser_app_id: ego.to_owned(),
+            browser_pid: None,
+        };
+        let ego_res: serde_json::Value = serde_json::from_slice(&handle_browser_rpc(
+            &inner,
+            &ego_peer,
+            br#"{"req_id":1,"rpc":"get_sites_snapshot"}"#,
+        ))
+        .expect("ego response");
+        assert_eq!(ego_res["ok"], true);
+        assert_eq!(ego_res["data"]["browser_app_name"], "ego lite");
+
+        let other_peer = PeerIdentity {
+            browser_app_id: other_browser.to_owned(),
+            browser_pid: None,
+        };
+        let other_res: serde_json::Value = serde_json::from_slice(&handle_browser_rpc(
+            &inner,
+            &other_peer,
+            br#"{"req_id":2,"rpc":"get_sites_snapshot"}"#,
+        ))
+        .expect("other response");
+        assert_eq!(other_res["ok"], true);
+        assert_eq!(other_res["data"]["browser_app_name"], other_browser);
     }
 }

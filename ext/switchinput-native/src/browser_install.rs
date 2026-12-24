@@ -367,6 +367,9 @@ const MACOS_CHROMIUM_MANIFEST_DIRS: &[&str] = &[
     "Arc/User Data/NativeMessagingHosts",
     "BraveSoftware/Brave-Browser/NativeMessagingHosts",
     "Vivaldi/NativeMessagingHosts",
+    "Chromium/NativeMessagingHosts",
+    "Google/Chrome for Testing/NativeMessagingHosts",
+    "Citro Labs/ego lite/NativeMessagingHosts",
 ];
 
 #[cfg(target_os = "macos")]

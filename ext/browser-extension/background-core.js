@@ -698,7 +698,13 @@ export function createBackgroundController(api, options = {}) {
     if (disposed || !message) {
       return;
     }
-    const isExtensionSender = !sender || !sender.tab;
+    const extensionOriginPrefix =
+      typeof api?.runtime?.getURL === "function" ? api.runtime.getURL("") : null;
+    const isOwnExtensionPage =
+      Boolean(extensionOriginPrefix) &&
+      typeof sender?.url === "string" &&
+      sender.url.startsWith(extensionOriginPrefix);
+    const isExtensionSender = !sender || !sender.tab || isOwnExtensionPage;
     if (isExtensionSender && message.type === "popup_get_state") {
       if (typeof sendResponse === "function") {
         sendResponse({
