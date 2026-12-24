@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::model::GitHubConfig;
 use crate::sync::backend::{
     PutCondition, RemoteFetch, SyncBackend, SyncError, encode_component, encode_path, http_request,
-    remote_relative_path, status_error,
+    remote_relative_path_for_file, status_error,
 };
 
 const GITHUB_COMMIT_AUTHOR_NAME: &str = "github-actions[bot]";
@@ -19,7 +19,7 @@ pub struct GitHubBackend {
     repo: String,
     branch: String,
     folder: String,
-    platform: String,
+    file_name: String,
     token: String,
     last_sha: Mutex<Option<String>>,
 }
@@ -29,9 +29,26 @@ impl GitHubBackend {
         Self::with_api_base(config, platform, token, "https://api.github.com")
     }
 
+    pub fn new_for_file(
+        config: &GitHubConfig,
+        file_name: &str,
+        token: &str,
+    ) -> Result<Self, SyncError> {
+        Self::with_api_base_for_file(config, file_name, token, "https://api.github.com")
+    }
+
     pub fn with_api_base(
         config: &GitHubConfig,
         platform: &str,
+        token: &str,
+        api_base: &str,
+    ) -> Result<Self, SyncError> {
+        Self::with_api_base_for_file(config, &format!("{platform}.json"), token, api_base)
+    }
+
+    pub fn with_api_base_for_file(
+        config: &GitHubConfig,
+        file_name: &str,
         token: &str,
         api_base: &str,
     ) -> Result<Self, SyncError> {
@@ -63,7 +80,7 @@ impl GitHubBackend {
             repo: repo.to_owned(),
             branch: config.branch.trim().to_owned(),
             folder: config.folder.trim().to_owned(),
-            platform: platform.to_owned(),
+            file_name: file_name.to_owned(),
             token: token.trim().to_owned(),
             last_sha: Mutex::new(None),
         })
@@ -103,8 +120,8 @@ impl GitHubBackend {
             .to_owned())
     }
 
-    fn contents_url(&self, branch: &str) -> String {
-        let relative = remote_relative_path(&self.folder, &self.platform);
+    pub(crate) fn contents_url(&self, branch: &str) -> String {
+        let relative = remote_relative_path_for_file(&self.folder, &self.file_name);
         format!(
             "{}{}/contents/{}?ref={}",
             self.api_base,
@@ -478,7 +495,7 @@ impl SyncBackend for GitHubBackend {
 
     fn put(&self, body: &[u8], condition: PutCondition<'_>) -> Result<(), SyncError> {
         let branch = self.resolve_branch()?;
-        let relative = remote_relative_path(&self.folder, &self.platform);
+        let relative = remote_relative_path_for_file(&self.folder, &self.file_name);
         let url = format!(
             "{}{}/contents/{}",
             self.api_base,

@@ -4,7 +4,7 @@ use base64::engine::general_purpose::STANDARD;
 use crate::model::WebDavConfig;
 use crate::sync::backend::{
     PutCondition, RemoteFetch, SyncBackend, SyncError, encode_path, http_request,
-    normalize_http_base_url, remote_relative_path, status_error,
+    normalize_http_base_url, remote_relative_path_for_file, status_error,
 };
 
 pub struct WebDavBackend {
@@ -12,13 +12,21 @@ pub struct WebDavBackend {
     username: String,
     password: String,
     folder: String,
-    platform: String,
+    file_name: String,
 }
 
 impl WebDavBackend {
     pub fn new(
         config: &WebDavConfig,
         platform: &str,
+        password: &str,
+    ) -> Result<Self, SyncError> {
+        Self::new_for_file(config, &format!("{platform}.json"), password)
+    }
+
+    pub fn new_for_file(
+        config: &WebDavConfig,
+        file_name: &str,
         password: &str,
     ) -> Result<Self, SyncError> {
         let base_url = normalize_http_base_url(
@@ -36,7 +44,7 @@ impl WebDavBackend {
             username: config.username.trim().to_owned(),
             password: password.to_owned(),
             folder: config.folder.trim().to_owned(),
-            platform: platform.to_owned(),
+            file_name: file_name.to_owned(),
         })
     }
 
@@ -52,13 +60,13 @@ impl WebDavBackend {
         ]
     }
 
-    fn file_url(&self) -> String {
-        let relative = remote_relative_path(&self.folder, &self.platform);
+    pub(crate) fn file_url(&self) -> String {
+        let relative = remote_relative_path_for_file(&self.folder, &self.file_name);
         format!("{}/{}", self.base_url, encode_path(&relative))
     }
 
     fn ensure_parent_directories(&self) -> Result<(), SyncError> {
-        let relative = remote_relative_path(&self.folder, &self.platform);
+        let relative = remote_relative_path_for_file(&self.folder, &self.file_name);
         let segments: Vec<&str> = relative.split('/').collect();
         if segments.len() <= 1 {
             return Ok(());

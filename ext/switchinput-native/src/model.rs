@@ -17,6 +17,95 @@ pub const VISIT_IDLE_SETTLE_MS: u64 = 3_000;
 pub const EARLY_SWITCH_WINDOW_MS: u64 = 5_000;
 pub const PRE_LEAVE_SWITCH_GUARD_MS: u64 = 1_000;
 pub const AUTO_SWITCH_SUPPRESS_MS: u64 = 1_000;
+pub const SITE_KEY_PREFIX: &str = "site:";
+pub const SITE_UNCONFIGURED_MAX_ENTRIES: usize = 200;
+pub const SITE_UNCONFIGURED_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetKind {
+    #[default]
+    App,
+    Site,
+}
+
+pub fn canonicalize_site_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    if trimmed.starts_with('.') || trimmed.contains("..") {
+        return None;
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | ':' | '?' | '#')
+    }) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = match lower.strip_prefix("www.") {
+        Some(rest) if rest.contains('.') => rest.to_owned(),
+        _ => lower,
+    };
+    if canonical.is_empty() || canonical.len() > 253 {
+        return None;
+    }
+    Some(canonical)
+}
+
+pub fn site_key_for_host(raw: &str) -> Option<String> {
+    canonicalize_site_host(raw).map(|host| format!("{SITE_KEY_PREFIX}{host}"))
+}
+
+pub fn is_site_key(id: &str) -> bool {
+    id.starts_with(SITE_KEY_PREFIX)
+}
+
+pub fn site_host_from_key(id: &str) -> Option<String> {
+    id.strip_prefix(SITE_KEY_PREFIX)
+        .and_then(canonicalize_site_host)
+}
+
+pub fn site_parent_hosts(canonical_host: &str) -> Vec<String> {
+    if canonical_host.parse::<std::net::Ipv4Addr>().is_ok() || !canonical_host.contains('.') {
+        return Vec::new();
+    }
+    let mut parents = Vec::new();
+    let mut current = canonical_host;
+    while let Some((_, rest)) = current.split_once('.') {
+        if rest.contains('.') {
+            parents.push(rest.to_owned());
+            current = rest;
+        } else {
+            break;
+        }
+    }
+    parents
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSiteEvent {
+    pub browser_app_id: String,
+    pub instance_id: String,
+    pub seq: u64,
+    pub ts: u64,
+    pub window_id: i64,
+    #[serde(default)]
+    pub tab_id: Option<i64>,
+    pub window_count: u32,
+    pub window_focused: bool,
+    #[serde(default)]
+    pub page_focused: Option<bool>,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserHostDisconnect {
+    pub browser_app_id: String,
+    pub instance_id: String,
+    pub browser_exited: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -191,6 +280,8 @@ pub struct InputPreferenceStats {
     pub samples: VecDeque<PreferenceSample>,
     pub total: u32,
     pub last_seen_ms: u64,
+    #[serde(default)]
+    pub last_browser_app_id: Option<String>,
 }
 
 impl InputPreferenceStats {
@@ -262,6 +353,7 @@ impl InputPreferenceStats {
         self.total = self.samples.len() as u32;
         if self.samples.is_empty() {
             self.last_seen_ms = 0;
+            self.last_browser_app_id = None;
         }
     }
 }
@@ -295,14 +387,51 @@ impl Default for PersistedConfig {
 
 impl PersistedConfig {
     pub fn normalize(&mut self) {
+        self.normalize_at(0);
+    }
+
+    pub fn normalize_at(&mut self, now_ms: u64) {
         self.version = CONFIG_VERSION;
-        for app in self.apps.values_mut() {
+        for (id, app) in self.apps.iter_mut() {
             app.is_running = false;
+            if let Some(host) = site_host_from_key(id) {
+                app.name = host;
+            }
         }
         for stats in self.stats.values_mut() {
             stats.normalize();
         }
         self.stats.retain(|_, stats| stats.total > 0);
+
+        if now_ms > 0 {
+            self.stats.retain(|id, stats| {
+                if !is_site_key(id) || self.rules.contains_key(id) {
+                    return true;
+                }
+                !(stats.last_seen_ms > 0
+                    && now_ms.saturating_sub(stats.last_seen_ms) > SITE_UNCONFIGURED_TTL_MS)
+            });
+        }
+
+        let mut unconfigured_sites: Vec<(u64, String)> = self
+            .stats
+            .iter()
+            .filter(|(id, _)| is_site_key(id) && !self.rules.contains_key(*id))
+            .map(|(id, stats)| (stats.last_seen_ms, id.clone()))
+            .collect();
+        if unconfigured_sites.len() > SITE_UNCONFIGURED_MAX_ENTRIES {
+            unconfigured_sites.sort_by(|left, right| {
+                left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
+            });
+            let evict_count = unconfigured_sites.len() - SITE_UNCONFIGURED_MAX_ENTRIES;
+            for (_, id) in unconfigured_sites.into_iter().take(evict_count) {
+                self.stats.remove(&id);
+            }
+        }
+
+        self.apps.retain(|id, _| {
+            !is_site_key(id) || self.rules.contains_key(id) || self.stats.contains_key(id)
+        });
     }
 }
 
@@ -310,6 +439,8 @@ impl PersistedConfig {
 pub struct AppRowSnapshot {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: TargetKind,
     pub icon_uri: Option<String>,
     pub configured_input_id: Option<String>,
     pub recommended_input_id: Option<String>,
@@ -323,15 +454,26 @@ pub struct AppRowSnapshot {
 }
 
 pub fn merge_app_entry(existing: &mut AppEntry, incoming: &AppEntry) {
-    if is_more_complete_name(existing, incoming) {
-        existing.name = incoming.name.clone();
-    }
     existing.use_count = existing.use_count.max(incoming.use_count);
     existing.last_used_ms = existing.last_used_ms.max(incoming.last_used_ms);
     if let Some(icon_uri) = normalized_icon_uri(incoming.icon_uri.as_deref()) {
         existing.icon_uri = Some(icon_uri);
     }
-    existing.is_running = existing.is_running || incoming.is_running;
+    if is_site_key(&existing.id) {
+        existing.name = site_host_from_key(&existing.id).unwrap_or_else(|| {
+            existing
+                .id
+                .strip_prefix(SITE_KEY_PREFIX)
+                .unwrap_or(&existing.id)
+                .to_owned()
+        });
+        existing.is_running = false;
+    } else {
+        if is_more_complete_name(existing, incoming) {
+            existing.name = incoming.name.clone();
+        }
+        existing.is_running = existing.is_running || incoming.is_running;
+    }
 }
 
 pub(crate) fn normalized_icon_uri(icon_uri: Option<&str>) -> Option<String> {
@@ -384,6 +526,8 @@ pub struct AppSnapshot {
     pub enabled: bool,
     pub current_input_id: Option<String>,
     pub active_app: Option<AppEntry>,
+    #[serde(default)]
+    pub active_target_id: Option<String>,
     pub input_sources: Vec<InputSource>,
     pub rows: Vec<AppRowSnapshot>,
     pub pending_recommend_count: usize,
@@ -523,6 +667,7 @@ mod tests {
             samples,
             total: 9_999,
             last_seen_ms: 777,
+            last_browser_app_id: None,
         };
 
         stats.normalize();
@@ -548,6 +693,7 @@ mod tests {
             samples: VecDeque::new(),
             total: 9,
             last_seen_ms: 1_700_000_000_000,
+            last_browser_app_id: Some("com.google.Chrome".into()),
         };
 
         stats.normalize();
@@ -555,6 +701,7 @@ mod tests {
         assert!(stats.samples.is_empty());
         assert_eq!(stats.total, 0);
         assert_eq!(stats.last_seen_ms, 0);
+        assert_eq!(stats.last_browser_app_id, None);
         assert!(stats.counts().is_empty());
         assert_eq!(stats.trailing_explicit_streak(), None);
     }
@@ -617,6 +764,7 @@ mod tests {
                 samples: VecDeque::new(),
                 total: 3,
                 last_seen_ms: 50,
+                last_browser_app_id: None,
             },
         );
         let mut valid_stats = InputPreferenceStats::default();
@@ -668,5 +816,136 @@ mod tests {
             ..real
         }
         .is_real_char_input());
+    }
+
+    #[test]
+    fn canonicalize_site_host_and_parent_hosts_handle_edge_cases() {
+        assert_eq!(canonicalize_site_host("  WWW.FeiShu.CN. "), Some("feishu.cn".into()));
+        assert_eq!(canonicalize_site_host("www.com"), Some("www.com".into()));
+        assert_eq!(canonicalize_site_host("a.b.example.com"), Some("a.b.example.com".into()));
+        assert_eq!(canonicalize_site_host("localhost"), Some("localhost".into()));
+        assert_eq!(canonicalize_site_host("127.0.0.1"), Some("127.0.0.1".into()));
+        assert_eq!(site_key_for_host("www.GitHub.com"), Some("site:github.com".into()));
+        assert_eq!(site_host_from_key("site:WWW.Docs.FeiShu.cn."), Some("docs.feishu.cn".into()));
+        assert_eq!(site_host_from_key("com.google.Chrome"), None);
+
+        assert_eq!(canonicalize_site_host(""), None);
+        assert_eq!(canonicalize_site_host("   "), None);
+        assert_eq!(canonicalize_site_host(".example.com"), None);
+        assert_eq!(canonicalize_site_host("a..b.com"), None);
+        assert_eq!(canonicalize_site_host("example.com/path"), None);
+        assert_eq!(canonicalize_site_host("example.com:8080"), None);
+        assert_eq!(canonicalize_site_host("example.com?a=1"), None);
+        assert_eq!(canonicalize_site_host("example.com#hash"), None);
+        assert_eq!(canonicalize_site_host("bad host.com"), None);
+        assert_eq!(canonicalize_site_host("a\nb.com"), None);
+        let too_long = format!("{}.com", "a".repeat(250));
+        assert_eq!(canonicalize_site_host(&too_long), None);
+
+        assert_eq!(
+            site_parent_hosts("a.b.c.example.com"),
+            vec!["b.c.example.com", "c.example.com", "example.com"]
+        );
+        assert!(site_parent_hosts("example.com").is_empty());
+        assert!(site_parent_hosts("localhost").is_empty());
+        assert!(site_parent_hosts("192.168.1.1").is_empty());
+        assert!(site_parent_hosts("www.com").is_empty());
+    }
+
+    #[test]
+    fn persisted_config_normalize_at_enforces_site_lru_ttl_canonical_name_and_orphan_prune() {
+        let now = 40 * 24 * 60 * 60 * 1000u64;
+        let expired_ts = now - SITE_UNCONFIGURED_TTL_MS - 1;
+        let fresh_ts = now - 1_000;
+
+        let mut config = PersistedConfig::default();
+        let configured_key = "site:configured.example.com".to_owned();
+        config.rules.insert(configured_key.clone(), "ime.zh".into());
+        config.apps.insert(
+            configured_key.clone(),
+            AppEntry {
+                id: configured_key.clone(),
+                name: "Bad Page Title".into(),
+                use_count: 10,
+                last_used_ms: 1,
+                icon_uri: None,
+                is_running: true,
+            },
+        );
+        let mut configured_stats = InputPreferenceStats::default();
+        configured_stats.record_preference("ime.zh", true, expired_ts);
+        config.stats.insert(configured_key.clone(), configured_stats);
+
+        let expired_key = "site:expired.example.com".to_owned();
+        config.apps.insert(
+            expired_key.clone(),
+            AppEntry {
+                id: expired_key.clone(),
+                name: "Expired".into(),
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri: None,
+                is_running: false,
+            },
+        );
+        let mut expired_stats = InputPreferenceStats::default();
+        expired_stats.record_preference("ime.en", true, expired_ts);
+        config.stats.insert(expired_key.clone(), expired_stats);
+
+        let orphan_key = "site:orphan.example.com".to_owned();
+        config.apps.insert(
+            orphan_key.clone(),
+            AppEntry {
+                id: orphan_key.clone(),
+                name: "Orphan".into(),
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri: None,
+                is_running: false,
+            },
+        );
+
+        for index in 0..(SITE_UNCONFIGURED_MAX_ENTRIES + 5) {
+            let key = format!("site:s{index:03}.example.com");
+            let mut stats = InputPreferenceStats::default();
+            stats.record_preference("ime.en", true, fresh_ts + index as u64);
+            config.stats.insert(key.clone(), stats);
+            config.apps.insert(
+                key.clone(),
+                AppEntry {
+                    id: key,
+                    name: format!("Title {index}"),
+                    use_count: 0,
+                    last_used_ms: 0,
+                    icon_uri: None,
+                    is_running: true,
+                },
+            );
+        }
+
+        config.normalize_at(now);
+
+        assert!(config.stats.contains_key(&configured_key));
+        assert_eq!(config.apps[&configured_key].name, "configured.example.com");
+        assert!(!config.apps[&configured_key].is_running);
+        assert!(!config.stats.contains_key(&expired_key));
+        assert!(!config.apps.contains_key(&expired_key));
+        assert!(!config.apps.contains_key(&orphan_key));
+
+        let remaining_unconfigured: Vec<&String> = config
+            .stats
+            .keys()
+            .filter(|id| is_site_key(id) && !config.rules.contains_key(*id))
+            .collect();
+        assert_eq!(remaining_unconfigured.len(), SITE_UNCONFIGURED_MAX_ENTRIES);
+        for evicted in 0..5 {
+            let key = format!("site:s{evicted:03}.example.com");
+            assert!(!config.stats.contains_key(&key));
+            assert!(!config.apps.contains_key(&key));
+        }
+        let kept_key = "site:s005.example.com";
+        assert!(config.stats.contains_key(kept_key));
+        assert_eq!(config.apps[kept_key].name, "s005.example.com");
+        assert!(!config.apps[kept_key].is_running);
     }
 }

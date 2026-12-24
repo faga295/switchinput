@@ -1,20 +1,28 @@
 use crate::model::AzureBlobConfig;
 use crate::sync::backend::{
     PutCondition, RemoteFetch, SyncBackend, SyncError, encode_path, http_request,
-    normalize_http_base_url, remote_relative_path, status_error,
+    normalize_http_base_url, remote_relative_path_for_file, status_error,
 };
 
 pub struct AzureBlobBackend {
     container_url: String,
     sas_token: String,
     folder: String,
-    platform: String,
+    file_name: String,
 }
 
 impl AzureBlobBackend {
     pub fn new(
         config: &AzureBlobConfig,
         platform: &str,
+        sas_token: &str,
+    ) -> Result<Self, SyncError> {
+        Self::new_for_file(config, &format!("{platform}.json"), sas_token)
+    }
+
+    pub fn new_for_file(
+        config: &AzureBlobConfig,
+        file_name: &str,
         sas_token: &str,
     ) -> Result<Self, SyncError> {
         let container_url = normalize_http_base_url(
@@ -37,12 +45,12 @@ impl AzureBlobBackend {
             container_url,
             sas_token: token.to_owned(),
             folder: config.folder.trim().to_owned(),
-            platform: platform.to_owned(),
+            file_name: file_name.to_owned(),
         })
     }
 
-    fn file_url(&self) -> String {
-        let relative = remote_relative_path(&self.folder, &self.platform);
+    pub(crate) fn file_url(&self) -> String {
+        let relative = remote_relative_path_for_file(&self.folder, &self.file_name);
         format!(
             "{}/{}?{}",
             self.container_url,

@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::PersistedConfig;
 
@@ -39,7 +40,11 @@ impl ConfigStorage {
         match fs::read_to_string(&self.path) {
             Ok(content) => match serde_json::from_str::<PersistedConfig>(&content) {
                 Ok(mut config) => {
-                    config.normalize();
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    config.normalize_at(now_ms);
                     (config, None)
                 }
                 Err(err) => (

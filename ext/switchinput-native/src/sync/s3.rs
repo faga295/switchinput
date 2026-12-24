@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::model::S3Config;
 use crate::sync::backend::{
     PutCondition, RemoteFetch, SyncBackend, SyncError, encode_component, encode_path, http_request,
-    normalize_http_base_url, remote_relative_path, status_error,
+    normalize_http_base_url, remote_relative_path_for_file, status_error,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -19,13 +19,21 @@ pub struct S3Backend {
     access_key_id: String,
     secret_access_key: String,
     folder: String,
-    platform: String,
+    file_name: String,
 }
 
 impl S3Backend {
     pub fn new(
         config: &S3Config,
         platform: &str,
+        secret_access_key: &str,
+    ) -> Result<Self, SyncError> {
+        Self::new_for_file(config, &format!("{platform}.json"), secret_access_key)
+    }
+
+    pub fn new_for_file(
+        config: &S3Config,
+        file_name: &str,
         secret_access_key: &str,
     ) -> Result<Self, SyncError> {
         let bucket = config.bucket.trim().to_owned();
@@ -63,12 +71,12 @@ impl S3Backend {
             access_key_id,
             secret_access_key: secret_access_key.to_owned(),
             folder: config.folder.trim().to_owned(),
-            platform: platform.to_owned(),
+            file_name: file_name.to_owned(),
         })
     }
 
-    fn object_url(&self) -> String {
-        let relative = remote_relative_path(&self.folder, &self.platform);
+    pub(crate) fn object_url(&self) -> String {
+        let relative = remote_relative_path_for_file(&self.folder, &self.file_name);
         format!(
             "{}/{}/{}",
             self.endpoint,

@@ -15,9 +15,12 @@ export interface AppEntry {
   is_running: boolean;
 }
 
+export type TargetKind = "app" | "site";
+
 export interface AppRowSnapshot {
   id: string;
   name: string;
+  kind?: TargetKind;
   icon_uri: string | null;
   configured_input_id: string | null;
   recommended_input_id: string | null;
@@ -121,6 +124,7 @@ export interface AppSnapshot {
   enabled: boolean;
   current_input_id: string | null;
   active_app: AppEntry | null;
+  active_target_id?: string | null;
   input_sources: InputSource[];
   rows: AppRowSnapshot[];
   pending_recommend_count: number;

@@ -52,11 +52,19 @@ pub trait SyncBackend: Send + Sync {
 }
 
 pub fn remote_relative_path(folder: &str, platform: &str) -> String {
+    remote_relative_path_for_file(folder, &format!("{platform}.json"))
+}
+
+pub fn sites_remote_file_name(platform: &str) -> String {
+    format!("{platform}.sites.json")
+}
+
+pub fn remote_relative_path_for_file(folder: &str, file_name: &str) -> String {
     let folder = folder.trim().trim_matches('/');
     if folder.is_empty() {
-        format!("switchinput/{platform}.json")
+        format!("switchinput/{file_name}")
     } else {
-        format!("{folder}/switchinput/{platform}.json")
+        format!("{folder}/switchinput/{file_name}")
     }
 }
 
@@ -288,6 +296,11 @@ mod tests {
         assert_eq!(
             remote_relative_path("team/sync", "macos"),
             "team/sync/switchinput/macos.json"
+        );
+        assert_eq!(sites_remote_file_name("macos"), "macos.sites.json");
+        assert_eq!(
+            remote_relative_path_for_file("team/sync", "macos.sites.json"),
+            "team/sync/switchinput/macos.sites.json"
         );
     }
 }

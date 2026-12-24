@@ -28,6 +28,35 @@ use webdav::WebDavBackend;
 const PUSH_DEBOUNCE: Duration = Duration::from_secs(2);
 const SILENT_PULL_INTERVAL: Duration = Duration::from_secs(3 * 60);
 const MAX_SYNC_ATTEMPTS: usize = 3;
+const SYNC_APPS_SCHEMA_VERSION: u32 = 1;
+const SYNC_SITES_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncChannel {
+    Apps,
+    Sites,
+}
+
+impl SyncChannel {
+    fn supported_schema_version(self) -> u32 {
+        match self {
+            Self::Apps => SYNC_APPS_SCHEMA_VERSION,
+            Self::Sites => SYNC_SITES_SCHEMA_VERSION,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Apps => "app",
+            Self::Sites => "sites",
+        }
+    }
+}
+
+struct BackendPair {
+    apps: Arc<dyn SyncBackend>,
+    sites: Arc<dyn SyncBackend>,
+}
 
 enum SyncCommand {
     PullNow,
@@ -46,10 +75,13 @@ struct SyncRuntime {
 
 struct SharedSync {
     runtime: Mutex<SyncRuntime>,
-    etag: Mutex<Option<String>>,
+    apps_etag: Mutex<Option<String>>,
+    sites_etag: Mutex<Option<String>>,
     generation: AtomicU64,
-    dirty_seq: AtomicU64,
-    synced_seq: AtomicU64,
+    apps_dirty_seq: AtomicU64,
+    apps_synced_seq: AtomicU64,
+    sites_dirty_seq: AtomicU64,
+    sites_synced_seq: AtomicU64,
 }
 
 impl SharedSync {
@@ -61,10 +93,13 @@ impl SharedSync {
                 last_error: None,
                 secrets_present,
             }),
-            etag: Mutex::new(None),
+            apps_etag: Mutex::new(None),
+            sites_etag: Mutex::new(None),
             generation: AtomicU64::new(0),
-            dirty_seq: AtomicU64::new(0),
-            synced_seq: AtomicU64::new(0),
+            apps_dirty_seq: AtomicU64::new(0),
+            apps_synced_seq: AtomicU64::new(0),
+            sites_dirty_seq: AtomicU64::new(0),
+            sites_synced_seq: AtomicU64::new(0),
         }
     }
 
@@ -72,33 +107,57 @@ impl SharedSync {
         self.generation.load(Ordering::SeqCst)
     }
 
+    fn clear_etags(&self) {
+        if let Ok(mut guard) = self.apps_etag.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.sites_etag.lock() {
+            *guard = None;
+        }
+    }
+
     fn advance_generation(&self) -> u64 {
         let next = self
             .generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
-        if let Ok(mut guard) = self.etag.lock() {
-            *guard = None;
-        }
+        self.clear_etags();
         next
     }
 
-    fn mark_local_dirty(&self) -> u64 {
-        self.dirty_seq
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1)
+    fn channel_seqs(&self, channel: SyncChannel) -> (&AtomicU64, &AtomicU64) {
+        match channel {
+            SyncChannel::Apps => (&self.apps_dirty_seq, &self.apps_synced_seq),
+            SyncChannel::Sites => (&self.sites_dirty_seq, &self.sites_synced_seq),
+        }
     }
 
-    fn ensure_dirty_for_push(&self) -> u64 {
+    fn channel_etag(&self, channel: SyncChannel) -> &Mutex<Option<String>> {
+        match channel {
+            SyncChannel::Apps => &self.apps_etag,
+            SyncChannel::Sites => &self.sites_etag,
+        }
+    }
+
+    fn mark_local_dirty(&self) -> u64 {
+        let apps = self
+            .apps_dirty_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.sites_dirty_seq.fetch_add(1, Ordering::SeqCst);
+        apps
+    }
+
+    fn ensure_dirty_for_push_channel(&self, channel: SyncChannel) -> u64 {
+        let (dirty_seq, synced_seq) = self.channel_seqs(channel);
         loop {
-            let dirty = self.dirty_seq.load(Ordering::SeqCst);
-            let synced = self.synced_seq.load(Ordering::SeqCst);
+            let dirty = dirty_seq.load(Ordering::SeqCst);
+            let synced = synced_seq.load(Ordering::SeqCst);
             if dirty > synced {
                 return dirty;
             }
             let target = synced.saturating_add(1);
-            if self
-                .dirty_seq
+            if dirty_seq
                 .compare_exchange(dirty, target, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
@@ -107,17 +166,27 @@ impl SharedSync {
         }
     }
 
-    fn has_pending_push(&self) -> bool {
-        self.dirty_seq.load(Ordering::SeqCst) > self.synced_seq.load(Ordering::SeqCst)
+    fn has_pending_push_for(&self, channel: SyncChannel) -> bool {
+        let (dirty_seq, synced_seq) = self.channel_seqs(channel);
+        dirty_seq.load(Ordering::SeqCst) > synced_seq.load(Ordering::SeqCst)
     }
 
-    fn mark_synced_through(&self, seq: u64) {
-        self.synced_seq.fetch_max(seq, Ordering::SeqCst);
+    fn has_pending_push(&self) -> bool {
+        self.has_pending_push_for(SyncChannel::Apps)
+            || self.has_pending_push_for(SyncChannel::Sites)
+    }
+
+    fn mark_synced_through_for(&self, channel: SyncChannel, seq: u64) {
+        let (_, synced_seq) = self.channel_seqs(channel);
+        synced_seq.fetch_max(seq, Ordering::SeqCst);
     }
 
     fn clear_pending_push(&self) {
-        let dirty = self.dirty_seq.load(Ordering::SeqCst);
-        self.synced_seq.fetch_max(dirty, Ordering::SeqCst);
+        let apps_dirty = self.apps_dirty_seq.load(Ordering::SeqCst);
+        self.apps_synced_seq.fetch_max(apps_dirty, Ordering::SeqCst);
+        let sites_dirty = self.sites_dirty_seq.load(Ordering::SeqCst);
+        self.sites_synced_seq
+            .fetch_max(sites_dirty, Ordering::SeqCst);
     }
 }
 
@@ -216,10 +285,102 @@ fn cycle_still_current_locked(guard: Option<&CycleGuard<'_>>, engine: &SwitchEng
         .unwrap_or(true)
 }
 
+fn build_backend_pair(
+    settings: &SyncSettings,
+    platform: &str,
+    secrets: &dyn SecretStore,
+) -> Result<BackendPair, SyncError> {
+    let kind = settings.active_backend.ok_or_else(|| {
+        SyncError::InvalidConfig("No sync backend is enabled".to_owned())
+    })?;
+    let secret = secrets
+        .get(backend_secret_key(kind))
+        .map_err(SyncError::Network)?
+        .unwrap_or_default();
+    let apps_file = format!("{platform}.json");
+    let sites_file = backend::sites_remote_file_name(platform);
+    let (apps, sites): (Arc<dyn SyncBackend>, Arc<dyn SyncBackend>) = match kind {
+        SyncBackendKind::Github => (
+            Arc::new(GitHubBackend::new_for_file(
+                &settings.github,
+                &apps_file,
+                &secret,
+            )?),
+            Arc::new(GitHubBackend::new_for_file(
+                &settings.github,
+                &sites_file,
+                &secret,
+            )?),
+        ),
+        SyncBackendKind::Webdav => (
+            Arc::new(WebDavBackend::new_for_file(
+                &settings.webdav,
+                &apps_file,
+                &secret,
+            )?),
+            Arc::new(WebDavBackend::new_for_file(
+                &settings.webdav,
+                &sites_file,
+                &secret,
+            )?),
+        ),
+        SyncBackendKind::S3 => (
+            Arc::new(S3Backend::new_for_file(&settings.s3, &apps_file, &secret)?),
+            Arc::new(S3Backend::new_for_file(&settings.s3, &sites_file, &secret)?),
+        ),
+        SyncBackendKind::Azure => (
+            Arc::new(AzureBlobBackend::new_for_file(
+                &settings.azure,
+                &apps_file,
+                &secret,
+            )?),
+            Arc::new(AzureBlobBackend::new_for_file(
+                &settings.azure,
+                &sites_file,
+                &secret,
+            )?),
+        ),
+    };
+    Ok(BackendPair { apps, sites })
+}
+
 fn sync_once_with_backend(
     engine: &Arc<Mutex<SwitchEngine>>,
     storage: &Option<ConfigStorage>,
     platform: &str,
+    backend: &Arc<dyn SyncBackend>,
+    etag: &Mutex<Option<String>>,
+    push_local: bool,
+    guard: Option<&CycleGuard<'_>>,
+) -> Result<SyncOutcome, SyncError> {
+    sync_once_for_channel(
+        engine,
+        storage,
+        platform,
+        SyncChannel::Apps,
+        backend,
+        etag,
+        push_local,
+        guard,
+    )
+}
+
+fn export_channel_document(
+    engine: &SwitchEngine,
+    platform: &str,
+    channel: SyncChannel,
+) -> SyncDocument {
+    match channel {
+        SyncChannel::Apps => engine.export_sync_document(platform),
+        SyncChannel::Sites => engine.export_sites_sync_document(platform),
+    }
+}
+
+fn sync_once_for_channel(
+    engine: &Arc<Mutex<SwitchEngine>>,
+    storage: &Option<ConfigStorage>,
+    platform: &str,
+    channel: SyncChannel,
     backend: &Arc<dyn SyncBackend>,
     etag: &Mutex<Option<String>>,
     push_local: bool,
@@ -267,7 +428,7 @@ fn sync_once_with_backend(
                     if !cycle_still_current_locked(guard, &locked) {
                         return Ok(SyncOutcome::Aborted);
                     }
-                    locked.export_sync_document(platform)
+                    export_channel_document(&locked, platform, channel)
                 };
                 let bytes = serde_json::to_vec_pretty(&document).map_err(|err| {
                     SyncError::Network(format!("Failed to serialize sync document: {err}"))
@@ -309,6 +470,15 @@ fn sync_once_with_backend(
                 let remote: SyncDocument = serde_json::from_slice(&body).map_err(|err| {
                     SyncError::Network(format!("Invalid remote sync document: {err}"))
                 })?;
+                let supported_version = channel.supported_schema_version();
+                if remote.schema_version == 0 || remote.schema_version > supported_version {
+                    return Err(SyncError::InvalidConfig(format!(
+                        "Unsupported {} sync schema version {} (max supported: {}); please upgrade SwitchInput",
+                        channel.label(),
+                        remote.schema_version,
+                        supported_version
+                    )));
+                }
                 let mut merge_result: Option<
                     Result<Option<(bool, bool, Option<SyncDocument>)>, SyncError>,
                 > = None;
@@ -326,8 +496,15 @@ fn sync_once_with_backend(
                         merge_result = Some(Ok(None));
                         return None;
                     }
-                    let (local_changed, remote_needs_push) = match locked
-                        .merge_sync_document(&remote, platform, now_ms())
+                    let merge_outcome = match channel {
+                        SyncChannel::Apps => {
+                            locked.merge_sync_document(&remote, platform, now_ms())
+                        }
+                        SyncChannel::Sites => {
+                            locked.merge_sites_sync_document(&remote, platform, now_ms())
+                        }
+                    };
+                    let (local_changed, remote_needs_push) = match merge_outcome
                         .map_err(SyncError::Network)
                     {
                         Ok(outcome) => outcome,
@@ -336,8 +513,8 @@ fn sync_once_with_backend(
                             return None;
                         }
                     };
-                    let document_to_push =
-                        remote_needs_push.then(|| locked.export_sync_document(platform));
+                    let document_to_push = remote_needs_push
+                        .then(|| export_channel_document(&locked, platform, channel));
                     merge_result = Some(Ok(Some((
                         local_changed,
                         remote_needs_push,
@@ -412,8 +589,20 @@ fn sync_once_with_backend(
                     if !cycle_still_current_locked(guard, &locked) {
                         return Ok(SyncOutcome::Aborted);
                     }
-                    locked.export_sync_document(platform)
+                    export_channel_document(&locked, platform, channel)
                 };
+                if channel == SyncChannel::Sites && document.rules.is_empty() {
+                    if !cycle_still_current(guard, engine) {
+                        return Ok(SyncOutcome::Aborted);
+                    }
+                    if let Ok(mut etag_guard) = etag.lock() {
+                        *etag_guard = None;
+                    }
+                    return Ok(SyncOutcome::Completed {
+                        local_changed: false,
+                        wrote: false,
+                    });
+                }
                 let bytes = serde_json::to_vec_pretty(&document).map_err(|err| {
                     SyncError::Network(format!("Failed to serialize sync document: {err}"))
                 })?;
@@ -555,7 +744,7 @@ fn run_live_cycle(
     secrets: &Arc<dyn SecretStore>,
     platform: &str,
     shared: &SharedSync,
-    backend_cache: &mut Option<(SyncSettings, Arc<dyn SyncBackend>)>,
+    backend_cache: &mut Option<(SyncSettings, BackendPair)>,
     push_local: bool,
     silent: bool,
 ) {
@@ -576,17 +765,24 @@ fn run_live_cycle(
         expected_settings: &settings,
     };
     if push_local {
-        shared.ensure_dirty_for_push();
+        shared.ensure_dirty_for_push_channel(SyncChannel::Apps);
+        shared.ensure_dirty_for_push_channel(SyncChannel::Sites);
     }
-    let cycle_dirty_seq = shared.dirty_seq.load(Ordering::SeqCst);
-    let effective_push_local = push_local || shared.has_pending_push();
+    let apps_dirty_seq = shared.apps_dirty_seq.load(Ordering::SeqCst);
+    let sites_dirty_seq = shared.sites_dirty_seq.load(Ordering::SeqCst);
+    let apps_push_local = push_local || shared.has_pending_push_for(SyncChannel::Apps);
+    let sites_push_local = push_local || shared.has_pending_push_for(SyncChannel::Sites);
 
-    let backend = match backend_cache {
-        Some((cached_settings, backend)) if cached_settings == &settings => Arc::clone(backend),
-        _ => match build_backend(&settings, platform, secrets.as_ref()) {
-            Ok(backend) => {
-                *backend_cache = Some((settings.clone(), Arc::clone(&backend)));
-                backend
+    let (apps_backend, sites_backend) = match backend_cache {
+        Some((cached_settings, pair)) if cached_settings == &settings => {
+            (Arc::clone(&pair.apps), Arc::clone(&pair.sites))
+        }
+        _ => match build_backend_pair(&settings, platform, secrets.as_ref()) {
+            Ok(pair) => {
+                let apps = Arc::clone(&pair.apps);
+                let sites = Arc::clone(&pair.sites);
+                *backend_cache = Some((settings.clone(), pair));
+                (apps, sites)
             }
             Err(err) => {
                 *backend_cache = None;
@@ -600,28 +796,57 @@ fn run_live_cycle(
     if !silent && guard.is_current(engine) {
         set_runtime_syncing(shared, engine);
     }
-    let result = sync_once_with_backend(
-        engine,
-        storage,
-        platform,
-        &backend,
-        &shared.etag,
-        effective_push_local,
-        Some(&guard),
-    );
+    let mut any_completed = false;
+    let mut any_changed_or_wrote = false;
+    let mut errors: Vec<String> = Vec::new();
+
+    for (channel, backend, dirty_seq, effective_push) in [
+        (
+            SyncChannel::Apps,
+            &apps_backend,
+            apps_dirty_seq,
+            apps_push_local,
+        ),
+        (
+            SyncChannel::Sites,
+            &sites_backend,
+            sites_dirty_seq,
+            sites_push_local,
+        ),
+    ] {
+        let result = sync_once_for_channel(
+            engine,
+            storage,
+            platform,
+            channel,
+            backend,
+            shared.channel_etag(channel),
+            effective_push,
+            Some(&guard),
+        );
+        if !guard.is_current(engine) {
+            return;
+        }
+        match result {
+            Ok(SyncOutcome::Aborted) => return,
+            Ok(SyncOutcome::Completed {
+                local_changed,
+                wrote,
+            }) => {
+                shared.mark_synced_through_for(channel, dirty_seq);
+                any_completed = true;
+                any_changed_or_wrote |= local_changed || wrote;
+            }
+            Err(err) => errors.push(err.message().to_owned()),
+        }
+    }
     if !guard.is_current(engine) {
         return;
     }
-    match result {
-        Ok(SyncOutcome::Aborted) => {}
-        Ok(SyncOutcome::Completed {
-            local_changed,
-            wrote,
-        }) => {
-            shared.mark_synced_through(cycle_dirty_seq);
-            set_runtime_success(shared, engine, local_changed || wrote);
-        }
-        Err(err) => set_runtime_error(shared, engine, err.message()),
+    if !errors.is_empty() {
+        set_runtime_error(shared, engine, &errors.join("; "));
+    } else if any_completed {
+        set_runtime_success(shared, engine, any_changed_or_wrote);
     }
 }
 
@@ -635,7 +860,7 @@ fn worker_loop(
 ) {
     let mut push_deadline: Option<Instant> = None;
     let mut poll_deadline = Instant::now() + SILENT_PULL_INTERVAL;
-    let mut backend_cache: Option<(SyncSettings, Arc<dyn SyncBackend>)> = None;
+    let mut backend_cache: Option<(SyncSettings, BackendPair)> = None;
 
     loop {
         let now = Instant::now();
@@ -666,9 +891,7 @@ fn worker_loop(
             Ok(SyncCommand::Reconfigure) => {
                 push_deadline = None;
                 backend_cache = None;
-                if let Ok(mut guard) = shared.etag.lock() {
-                    *guard = None;
-                }
+                shared.clear_etags();
                 if active_backend_enabled(&engine) {
                     run_live_cycle(
                         &engine,
@@ -868,9 +1091,7 @@ impl SyncCoordinator {
                     runtime.last_error.clone(),
                 );
         }
-        if let Ok(mut guard) = self.shared.etag.lock() {
-            *guard = None;
-        }
+        self.shared.clear_etags();
         if changed
             && let Ok(mut engine) = self.engine.lock()
         {
@@ -1333,21 +1554,29 @@ mod tests {
         let remote_body = serde_json::to_vec(&remote_doc).unwrap();
         let put_successes = Arc::new(AtomicUsize::new(0));
         let put_successes_srv = Arc::clone(&put_successes);
-        let server = TestHttpServer::start(7, move |request, index| match index {
-            0 => (
-                200,
-                vec![("ETag".into(), "\"etag-1\"".into())],
-                remote_body.clone(),
-            ),
-            1 => (304, vec![], vec![]),
-            2 => (405, vec![], vec![]),
-            3 => (500, vec![], b"transient outage".to_vec()),
-            4 => (304, vec![], vec![]),
-            5 => (405, vec![], vec![]),
-            _ => {
-                assert_eq!(request.method, "PUT");
-                put_successes_srv.fetch_add(1, Ordering::SeqCst);
-                (204, vec![], vec![])
+        let apps_step = Arc::new(AtomicUsize::new(0));
+        let apps_step_srv = Arc::clone(&apps_step);
+        let server = TestHttpServer::start(10, move |request, _index| {
+            if request.target.ends_with(".sites.json") {
+                return (404, vec![], vec![]);
+            }
+            let step = apps_step_srv.fetch_add(1, Ordering::SeqCst);
+            match step {
+                0 => (
+                    200,
+                    vec![("ETag".into(), "\"etag-1\"".into())],
+                    remote_body.clone(),
+                ),
+                1 => (304, vec![], vec![]),
+                2 => (405, vec![], vec![]),
+                3 => (500, vec![], b"transient outage".to_vec()),
+                4 => (304, vec![], vec![]),
+                5 => (405, vec![], vec![]),
+                _ => {
+                    assert_eq!(request.method, "PUT");
+                    put_successes_srv.fetch_add(1, Ordering::SeqCst);
+                    (204, vec![], vec![])
+                }
             }
         });
 
@@ -1380,7 +1609,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            shared.etag.lock().unwrap().as_deref(),
+            shared.apps_etag.lock().unwrap().as_deref(),
             Some("\"etag-1\"")
         );
 
@@ -1488,13 +1717,25 @@ mod tests {
             },
             put_calls: Arc::clone(&put_calls_a),
         });
+        let sites_noop_a: Arc<dyn SyncBackend> = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::new()),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
 
         let engine_t = Arc::clone(&engine);
         let storage_t = storage.clone();
         let secrets_t = Arc::clone(&secrets);
         let shared_t = Arc::clone(&shared);
         let worker_a = thread::spawn(move || {
-            let mut cache = Some((settings_a, mock_a));
+            let mut cache = Some((
+                settings_a,
+                BackendPair {
+                    apps: mock_a,
+                    sites: sites_noop_a,
+                },
+            ));
             run_live_cycle(
                 &engine_t,
                 &storage_t,
@@ -1545,12 +1786,24 @@ mod tests {
             },
             put_calls: Arc::clone(&put_calls_b),
         });
+        let sites_noop_b: Arc<dyn SyncBackend> = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::new()),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
 
         let engine_bt = Arc::clone(&engine_b);
         let secrets_bt = Arc::clone(&secrets);
         let shared_bt = Arc::clone(&shared_b);
         let worker_b = thread::spawn(move || {
-            let mut cache = Some((settings_a2, mock_a2));
+            let mut cache = Some((
+                settings_a2,
+                BackendPair {
+                    apps: mock_a2,
+                    sites: sites_noop_b,
+                },
+            ));
             run_live_cycle(
                 &engine_bt,
                 &None,
@@ -1579,10 +1832,253 @@ mod tests {
             engine_b.lock().unwrap().config().rules.get("app.remote_a"),
             None
         );
-        assert_eq!(*shared_b.etag.lock().unwrap(), None);
+        assert_eq!(*shared_b.apps_etag.lock().unwrap(), None);
+        assert_eq!(*shared_b.sites_etag.lock().unwrap(), None);
         assert_eq!(
             shared_b.runtime.lock().unwrap().state,
             SyncRuntimeState::Syncing
+        );
+    }
+
+    #[test]
+    fn sites_channel_skips_empty_push_and_isolates_etags_and_schema_errors() {
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(
+            PersistedConfig::default(),
+            None,
+        )));
+        let apps_etag = Mutex::new(Some("\"apps-v1\"".to_owned()));
+        let sites_etag = Mutex::new(Some("\"sites-v1\"".to_owned()));
+
+        let empty_sites_backend = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::NotFound)])),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
+        let empty_sites_dyn: Arc<dyn SyncBackend> = empty_sites_backend.clone();
+        let outcome = sync_once_for_channel(
+            &engine,
+            &None,
+            "macos",
+            SyncChannel::Sites,
+            &empty_sites_dyn,
+            &sites_etag,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            SyncOutcome::Completed {
+                local_changed: false,
+                wrote: false,
+            }
+        );
+        assert!(empty_sites_backend.put_conditions.lock().unwrap().is_empty());
+        assert_eq!(*sites_etag.lock().unwrap(), None);
+        assert_eq!(apps_etag.lock().unwrap().as_deref(), Some("\"apps-v1\""));
+
+        let future_sites = serde_json::to_vec(&SyncDocument {
+            schema_version: 2,
+            platform: "macos".into(),
+            rules: BTreeMap::new(),
+        })
+        .unwrap();
+        let future_backend = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::Found {
+                body: future_sites,
+                version: Some("\"sites-v2\"".into()),
+            })])),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
+        let future_dyn: Arc<dyn SyncBackend> = future_backend.clone();
+        let err = sync_once_for_channel(
+            &engine,
+            &None,
+            "macos",
+            SyncChannel::Sites,
+            &future_dyn,
+            &sites_etag,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SyncError::InvalidConfig(_)));
+        assert!(future_backend.put_conditions.lock().unwrap().is_empty());
+        assert_eq!(apps_etag.lock().unwrap().as_deref(), Some("\"apps-v1\""));
+
+        engine
+            .lock()
+            .unwrap()
+            .set_rule("site:feishu.cn", Some("ime.zh".into()));
+        let create_sites = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::NotFound)])),
+            puts: Mutex::new(VecDeque::from([Ok(())])),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
+        let create_dyn: Arc<dyn SyncBackend> = create_sites.clone();
+        let wrote = sync_once_for_channel(
+            &engine,
+            &None,
+            "macos",
+            SyncChannel::Sites,
+            &create_dyn,
+            &sites_etag,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            wrote,
+            SyncOutcome::Completed {
+                local_changed: false,
+                wrote: true,
+            }
+        );
+        assert_eq!(
+            create_sites.put_conditions.lock().unwrap().clone(),
+            vec!["create".to_owned()]
+        );
+    }
+
+    #[test]
+    fn all_backends_build_sites_file_paths() {
+        use crate::model::{AzureBlobConfig, GitHubConfig, S3Config, WebDavConfig};
+
+        let webdav = WebDavBackend::new_for_file(
+            &WebDavConfig {
+                url: "https://dav.example.com/root".into(),
+                username: "u".into(),
+                folder: "team".into(),
+            },
+            "macos.sites.json",
+            "secret",
+        )
+        .unwrap();
+        assert!(webdav.file_url().ends_with("/team/switchinput/macos.sites.json"));
+
+        let s3 = S3Backend::new_for_file(
+            &S3Config {
+                bucket: "bucket".into(),
+                region: "us-east-1".into(),
+                endpoint: "https://s3.example.com".into(),
+                access_key_id: "ak".into(),
+                folder: "team".into(),
+            },
+            "macos.sites.json",
+            "sk",
+        )
+        .unwrap();
+        assert!(s3.object_url().ends_with("/bucket/team/switchinput/macos.sites.json"));
+
+        let github = GitHubBackend::new_for_file(
+            &GitHubConfig {
+                repo: "octo/repo".into(),
+                branch: "main".into(),
+                folder: "team".into(),
+            },
+            "macos.sites.json",
+            "tok",
+        )
+        .unwrap();
+        assert!(github
+            .contents_url("main")
+            .contains("/contents/team/switchinput/macos.sites.json?ref=main"));
+
+        let azure = AzureBlobBackend::new_for_file(
+            &AzureBlobConfig {
+                container_url: "https://acct.blob.core.windows.net/c".into(),
+                folder: "team".into(),
+            },
+            "macos.sites.json",
+            "sv=1",
+        )
+        .unwrap();
+        assert!(azure
+            .file_url()
+            .contains("/c/team/switchinput/macos.sites.json?sv=1"));
+    }
+
+    #[test]
+    fn run_live_cycle_isolates_apps_and_sites_etags_and_cursors() {
+        let mut config = PersistedConfig::default();
+        config.sync.active_backend = Some(SyncBackendKind::Webdav);
+        config.sync.webdav.url = "https://dav.example.com".into();
+        let settings = config.sync.clone();
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(config, None)));
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+        let shared = Arc::new(SharedSync::new(SyncSecretsPresence::default()));
+        *shared.sites_etag.lock().unwrap() = Some("\"sites-prev\"".into());
+
+        let apps_remote = serde_json::to_vec(&SyncDocument {
+            schema_version: 1,
+            platform: "macos".into(),
+            rules: BTreeMap::from([(
+                "com.microsoft.VSCode".into(),
+                RuleRevision {
+                    input_id: Some("com.apple.keylayout.ABC".into()),
+                    app_name: "VS Code".into(),
+                    updated_at_ms: 100,
+                    updated_by: "other".into(),
+                },
+            )]),
+        })
+        .unwrap();
+        let sites_future = serde_json::to_vec(&SyncDocument {
+            schema_version: 2,
+            platform: "macos".into(),
+            rules: BTreeMap::new(),
+        })
+        .unwrap();
+
+        let apps_backend: Arc<dyn SyncBackend> = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::Found {
+                body: apps_remote,
+                version: Some("\"apps-v2\"".into()),
+            })])),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
+        let sites_backend: Arc<dyn SyncBackend> = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::Found {
+                body: sites_future,
+                version: Some("\"sites-v2\"".into()),
+            })])),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
+        let mut cache = Some((
+            settings,
+            BackendPair {
+                apps: apps_backend,
+                sites: sites_backend,
+            },
+        ));
+
+        run_live_cycle(&engine, &None, &secrets, "macos", &shared, &mut cache, true, false);
+
+        assert_eq!(
+            engine.lock().unwrap().config().rules.get("com.microsoft.VSCode").map(String::as_str),
+            Some("com.apple.keylayout.ABC")
+        );
+        assert_eq!(
+            shared.apps_etag.lock().unwrap().as_deref(),
+            Some("\"apps-v2\"")
+        );
+        assert!(!shared.has_pending_push_for(SyncChannel::Apps));
+        assert_eq!(
+            shared.sites_etag.lock().unwrap().as_deref(),
+            Some("\"sites-prev\"")
+        );
+        assert!(shared.has_pending_push_for(SyncChannel::Sites));
+        assert_eq!(
+            shared.runtime.lock().unwrap().state,
+            SyncRuntimeState::Error
         );
     }
 }

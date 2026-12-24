@@ -1,20 +1,28 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
     AUTO_SWITCH_SUPPRESS_MS, ActionResult, AppEntry, AppRowSnapshot, AppSnapshot,
-    EARLY_SWITCH_WINDOW_MS, HABIT_CHANGE_MIN_SAMPLES, HABIT_CHANGE_RATIO_DEN,
-    HABIT_CHANGE_RATIO_NUM, HABIT_OVERRIDE_STREAK_MIN, IMPLICIT_MIN_CHARS, InputPreferenceStats,
-    InputSource, KeyEventInfo, PRE_LEAVE_SWITCH_GUARD_MS, PermissionStatus, PersistedConfig,
-    RuleRevision, SyncBackendKind, SyncDocument, SyncRuntimeState, SyncSecretsPresence,
-    SyncSettings, SyncStatusSnapshot, UNCONFIGURED_MIN_SAMPLES, UNCONFIGURED_RATIO_DEN,
-    UNCONFIGURED_RATIO_NUM, VISIT_IDLE_SETTLE_MS, VISIT_SETTLE_CHARS, merge_app_entry,
-    normalized_icon_uri,
+    BrowserHostDisconnect, BrowserSiteEvent, EARLY_SWITCH_WINDOW_MS, HABIT_CHANGE_MIN_SAMPLES,
+    HABIT_CHANGE_RATIO_DEN, HABIT_CHANGE_RATIO_NUM, HABIT_OVERRIDE_STREAK_MIN, IMPLICIT_MIN_CHARS,
+    InputPreferenceStats, InputSource, KeyEventInfo, PRE_LEAVE_SWITCH_GUARD_MS, PermissionStatus,
+    PersistedConfig, RuleRevision, SITE_KEY_PREFIX, SyncBackendKind, SyncDocument,
+    SyncRuntimeState, SyncSecretsPresence, SyncSettings, SyncStatusSnapshot, TargetKind,
+    UNCONFIGURED_MIN_SAMPLES, UNCONFIGURED_RATIO_DEN, UNCONFIGURED_RATIO_NUM,
+    VISIT_IDLE_SETTLE_MS, VISIT_SETTLE_CHARS, canonicalize_site_host, is_site_key,
+    merge_app_entry, normalized_icon_uri, site_host_from_key, site_parent_hosts,
 };
 
 const TOMBSTONE_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 const SYNC_SCHEMA_VERSION: u32 = 1;
+const SYNC_SITES_SCHEMA_VERSION: u32 = 1;
+const RESUME_STABLE_MS: u64 = 150;
+const BROWSER_RESOLVING_TIMEOUT_MS: u64 = 50;
+const BROWSER_BLUR_DEGRADE_MS: u64 = 120;
+const UNKNOWN_PAGE_FOCUS_TIMEOUT_MS: u64 = 300;
+const LINK_OPEN_GRACE_MS: u64 = 300;
+const HOST_DISCONNECT_GRACE_MS: u64 = 2_000;
 static DEVICE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -31,9 +39,48 @@ pub struct AppActivationOutcome {
 }
 
 #[derive(Debug, Clone)]
-struct AutoSwitchSuppression {
+struct ProgrammaticSwitchEntry {
+    seq: u64,
     target_input_id: String,
-    expires_at_ms: u64,
+    expires_wall_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserFocusSnapshot {
+    window_id: i64,
+    tab_id: Option<i64>,
+    window_count: u32,
+    window_focused: bool,
+    page_focused: Option<bool>,
+    host: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BrowserInstanceState {
+    live: BrowserFocusSnapshot,
+    live_changed_at_ms: u64,
+    resume: BrowserFocusSnapshot,
+    unknown_focus_since_ms: Option<u64>,
+    last_ts: u64,
+    last_seq: u64,
+    stale_until_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParkedSiteContext {
+    browser_app_id: String,
+    instance_id: String,
+    tab_id: i64,
+    host: String,
+    last_input_id: String,
+    parked_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct BrowserResolvingState {
+    browser_app_id: String,
+    activated_at_ms: u64,
+    deadline_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -55,13 +102,15 @@ impl PendingPreference {
 
 #[derive(Debug, Clone)]
 struct AppVisit {
-    app: AppEntry,
+    physical_app: AppEntry,
+    target_key: String,
+    tab_id: Option<i64>,
+    provisional: bool,
     entered_at_ms: u64,
     paused_ms: u64,
     entry_input_id: Option<String>,
     settled: bool,
     pending: Option<PendingPreference>,
-    auto_switch: Option<AutoSwitchSuppression>,
 }
 
 impl AppVisit {
@@ -94,6 +143,14 @@ pub struct SwitchEngine {
     input_sources: Vec<InputSource>,
     current_input_id: Option<String>,
     current_visit: Option<AppVisit>,
+    recent_auto_switches: Vec<ProgrammaticSwitchEntry>,
+    next_auto_switch_seq: u64,
+    last_emitted_auto_switch_seq: Option<u64>,
+    browser_states: BTreeMap<String, BTreeMap<String, BrowserInstanceState>>,
+    parked_site_context: Option<ParkedSiteContext>,
+    browser_resolving: Option<BrowserResolvingState>,
+    browser_blur_degrade_deadline: Option<u64>,
+    self_app_modified_rule_keys: BTreeSet<String>,
     self_app_id: Option<String>,
     self_app_entered_at_ms: Option<u64>,
     undo_state: Option<UndoState>,
@@ -147,6 +204,14 @@ impl SwitchEngine {
             input_sources: Vec::new(),
             current_input_id: None,
             current_visit: None,
+            recent_auto_switches: Vec::new(),
+            next_auto_switch_seq: 1,
+            last_emitted_auto_switch_seq: None,
+            browser_states: BTreeMap::new(),
+            parked_site_context: None,
+            browser_resolving: None,
+            browser_blur_degrade_deadline: None,
+            self_app_modified_rule_keys: BTreeSet::new(),
             self_app_id,
             self_app_entered_at_ms: None,
             undo_state: None,
@@ -210,11 +275,97 @@ impl SwitchEngine {
         self.config.sync.clone()
     }
 
+    fn canonical_target_name(&self, target_id: &str) -> String {
+        if let Some(host) = site_host_from_key(target_id) {
+            return host;
+        }
+        self.config
+            .apps
+            .get(target_id)
+            .map(|entry| entry.name.clone())
+            .or_else(|| {
+                self.discovered_apps
+                    .get(target_id)
+                    .map(|entry| entry.name.clone())
+            })
+            .unwrap_or_else(|| target_id.to_owned())
+    }
+
+    fn prune_orphan_site_apps(&mut self) {
+        self.config.apps.retain(|id, _| {
+            !is_site_key(id) || self.config.rules.contains_key(id) || self.config.stats.contains_key(id)
+        });
+    }
+
+    fn invalidate_parked_site_context_for_key(&mut self, key: &str) {
+        let should_clear = self.parked_site_context.as_ref().is_some_and(|parked| {
+            let parked_target_key = format!("{SITE_KEY_PREFIX}{}", parked.host);
+            Self::rule_key_affects_target(key, &parked_target_key, &parked.browser_app_id)
+        });
+        if should_clear {
+            self.parked_site_context = None;
+        }
+    }
+
+    fn rule_key_affects_target(rule_key: &str, target_key: &str, physical_app_id: &str) -> bool {
+        if rule_key == target_key || rule_key == physical_app_id {
+            return true;
+        }
+        if let (Some(changed_host), Some(target_host)) =
+            (site_host_from_key(rule_key), site_host_from_key(target_key))
+        {
+            return target_host == changed_host
+                || site_parent_hosts(&target_host)
+                    .iter()
+                    .any(|parent| parent == &changed_host);
+        }
+        false
+    }
+
+    fn normalize_rule_key(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if is_site_key(trimmed) {
+            site_host_from_key(trimmed).map(|host| format!("{SITE_KEY_PREFIX}{host}"))
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
     pub fn export_sync_document(&self, platform: &str) -> SyncDocument {
+        let rules = self
+            .config
+            .rule_revisions
+            .iter()
+            .filter(|(id, _)| !is_site_key(id))
+            .map(|(id, rev)| (id.clone(), rev.clone()))
+            .collect();
         SyncDocument {
             schema_version: SYNC_SCHEMA_VERSION,
             platform: platform.to_owned(),
-            rules: self.config.rule_revisions.clone(),
+            rules,
+        }
+    }
+
+    pub fn export_sites_sync_document(&self, platform: &str) -> SyncDocument {
+        let rules = self
+            .config
+            .rule_revisions
+            .iter()
+            .filter_map(|(id, rev)| {
+                let host = site_host_from_key(id)?;
+                let key = format!("{SITE_KEY_PREFIX}{host}");
+                let mut normalized = rev.clone();
+                normalized.app_name = host;
+                Some((key, normalized))
+            })
+            .collect();
+        SyncDocument {
+            schema_version: SYNC_SITES_SCHEMA_VERSION,
+            platform: platform.to_owned(),
+            rules,
         }
     }
 
@@ -224,6 +375,38 @@ impl SwitchEngine {
         expected_platform: &str,
         now_ms: u64,
     ) -> Result<(bool, bool), String> {
+        self.merge_sync_document_inner(remote, expected_platform, now_ms, false)
+    }
+
+    pub fn merge_sites_sync_document(
+        &mut self,
+        remote: &SyncDocument,
+        expected_platform: &str,
+        now_ms: u64,
+    ) -> Result<(bool, bool), String> {
+        self.merge_sync_document_inner(remote, expected_platform, now_ms, true)
+    }
+
+    fn merge_sync_document_inner(
+        &mut self,
+        remote: &SyncDocument,
+        expected_platform: &str,
+        now_ms: u64,
+        sites_only: bool,
+    ) -> Result<(bool, bool), String> {
+        let supported_version = if sites_only {
+            SYNC_SITES_SCHEMA_VERSION
+        } else {
+            SYNC_SCHEMA_VERSION
+        };
+        if remote.schema_version == 0 || remote.schema_version > supported_version {
+            return Err(format!(
+                "Unsupported {} sync schema version {} (max supported: {}); please upgrade SwitchInput",
+                if sites_only { "sites" } else { "app" },
+                remote.schema_version,
+                supported_version
+            ));
+        }
         if remote.platform != expected_platform {
             return Err(format!(
                 "Sync platform mismatch: expected {expected_platform}, got {}",
@@ -231,23 +414,51 @@ impl SwitchEngine {
             ));
         }
 
-        let mut remote_rules = remote.rules.clone();
-        let remote_had_stale = remote.rules.values().any(|revision| {
-            revision.input_id.is_none()
-                && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS
-        });
+        let mut remote_rules = BTreeMap::new();
+        let mut remote_had_stale = false;
+        for (id, revision) in &remote.rules {
+            if sites_only {
+                let Some(host) = site_host_from_key(id) else {
+                    continue;
+                };
+                if revision.input_id.is_none()
+                    && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS
+                {
+                    remote_had_stale = true;
+                    continue;
+                }
+                let key = format!("{SITE_KEY_PREFIX}{host}");
+                let mut normalized = revision.clone();
+                normalized.app_name = host;
+                remote_rules.insert(key, normalized);
+            } else {
+                if is_site_key(id) {
+                    continue;
+                }
+                if revision.input_id.is_none()
+                    && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS
+                {
+                    remote_had_stale = true;
+                    continue;
+                }
+                remote_rules.insert(id.clone(), revision.clone());
+            }
+        }
+
         remote_rules.retain(|_, revision| {
             !(revision.input_id.is_none()
                 && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS)
         });
 
-        let cleanup_local = self.config.rule_revisions.iter().any(|(_, revision)| {
-            revision.input_id.is_none()
+        let cleanup_local = self.config.rule_revisions.iter().any(|(id, revision)| {
+            is_site_key(id) == sites_only
+                && revision.input_id.is_none()
                 && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS
         });
         if cleanup_local {
-            self.config.rule_revisions.retain(|_, revision| {
-                !(revision.input_id.is_none()
+            self.config.rule_revisions.retain(|id, revision| {
+                !(is_site_key(id) == sites_only
+                    && revision.input_id.is_none()
                     && now_ms.saturating_sub(revision.updated_at_ms) > TOMBSTONE_TTL_MS)
             });
         }
@@ -256,6 +467,7 @@ impl SwitchEngine {
             .config
             .rule_revisions
             .keys()
+            .filter(|id| is_site_key(id) == sites_only)
             .chain(remote_rules.keys())
             .cloned()
             .collect();
@@ -289,11 +501,33 @@ impl SwitchEngine {
             }
         }
 
+        if sites_only {
+            let apps_before = self.config.apps.len();
+            self.prune_orphan_site_apps();
+            if self.config.apps.len() != apps_before {
+                local_changed = true;
+            }
+        }
+
         if local_changed {
             self.bump_revision();
         }
-        let remote_needs_push =
-            self.config.rule_revisions != remote_rules || remote_had_stale;
+        let local_channel: BTreeMap<String, RuleRevision> = self
+            .config
+            .rule_revisions
+            .iter()
+            .filter(|(id, _)| is_site_key(id) == sites_only)
+            .map(|(id, rev)| {
+                let mut rev = rev.clone();
+                if sites_only
+                    && let Some(host) = site_host_from_key(id)
+                {
+                    rev.app_name = host;
+                }
+                (id.clone(), rev)
+            })
+            .collect();
+        let remote_needs_push = local_channel != remote_rules || remote_had_stale;
         Ok((local_changed, remote_needs_push))
     }
 
@@ -309,17 +543,7 @@ impl SwitchEngine {
     }
 
     fn record_rule_revision(&mut self, app_id: &str, input_id: Option<String>) {
-        let app_name = self
-            .config
-            .apps
-            .get(app_id)
-            .map(|entry| entry.name.clone())
-            .or_else(|| {
-                self.discovered_apps
-                    .get(app_id)
-                    .map(|entry| entry.name.clone())
-            })
-            .unwrap_or_else(|| app_id.to_owned());
+        let app_name = self.canonical_target_name(app_id);
         let updated_at_ms = self.next_revision_timestamp(app_id);
         let updated_by = self.config.device_id.clone();
         self.config.rule_revisions.insert(
@@ -334,9 +558,14 @@ impl SwitchEngine {
     }
 
     fn apply_remote_revision(&mut self, app_id: &str, revision: &RuleRevision) -> bool {
+        let mut revision = revision.clone();
+        if let Some(host) = site_host_from_key(app_id) {
+            revision.app_name = host;
+        }
         let local_rule = self.config.rules.get(app_id).cloned();
         let local_revision = self.config.rule_revisions.get(app_id).cloned();
-        let mut changed = local_rule != revision.input_id || local_revision.as_ref() != Some(revision);
+        let mut changed =
+            local_rule != revision.input_id || local_revision.as_ref() != Some(&revision);
 
         self.config
             .rule_revisions
@@ -368,6 +597,18 @@ impl SwitchEngine {
                 if self.config.rules.remove(app_id).is_some() {
                     changed = true;
                 }
+                if is_site_key(app_id)
+                    && !self.config.stats.contains_key(app_id)
+                    && self.config.apps.remove(app_id).is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+        if local_rule != revision.input_id {
+            self.invalidate_parked_site_context_for_key(app_id);
+            if self.is_self_app_active() {
+                self.self_app_modified_rule_keys.insert(app_id.to_owned());
             }
         }
         changed
@@ -404,15 +645,72 @@ impl SwitchEngine {
         }
     }
 
+    fn prune_expired_auto_switches(&mut self, now_ms: u64) {
+        self.recent_auto_switches
+            .retain(|entry| now_ms <= entry.expires_wall_ms);
+        if let Some(last_seq) = self.last_emitted_auto_switch_seq
+            && !self
+                .recent_auto_switches
+                .iter()
+                .any(|entry| entry.seq == last_seq)
+        {
+            self.last_emitted_auto_switch_seq = None;
+        }
+    }
+
+    fn record_emitted_auto_switch(&mut self, target_input_id: &str, now_ms: u64) {
+        self.prune_expired_auto_switches(now_ms);
+        let effective_current = self
+            .active_auto_switch_target(now_ms)
+            .or(self.current_input_id.as_deref());
+        if effective_current == Some(target_input_id) {
+            self.last_emitted_auto_switch_seq = None;
+            return;
+        }
+        let seq = self.next_auto_switch_seq;
+        self.next_auto_switch_seq = self.next_auto_switch_seq.saturating_add(1);
+        self.recent_auto_switches.push(ProgrammaticSwitchEntry {
+            seq,
+            target_input_id: target_input_id.to_owned(),
+            expires_wall_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
+        });
+        self.last_emitted_auto_switch_seq = Some(seq);
+    }
+
+    fn active_auto_switch_target(&self, now_ms: u64) -> Option<&str> {
+        self.recent_auto_switches
+            .iter()
+            .rev()
+            .find(|entry| now_ms <= entry.expires_wall_ms)
+            .map(|entry| entry.target_input_id.as_str())
+    }
+
     pub fn on_programmatic_input_source_sync(
         &mut self,
         input_id: Option<String>,
         now_ms: u64,
         switch_succeeded: bool,
     ) -> bool {
+        self.on_programmatic_input_source_sync_with_options(
+            input_id,
+            now_ms,
+            switch_succeeded,
+            false,
+        )
+    }
+
+    pub fn on_programmatic_input_source_sync_with_options(
+        &mut self,
+        input_id: Option<String>,
+        now_ms: u64,
+        switch_succeeded: bool,
+        clear_older: bool,
+    ) -> bool {
+        self.prune_expired_auto_switches(now_ms);
         let normalized = input_id
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        let previous_current = self.current_input_id.clone();
         if switch_succeeded || normalized.is_some() {
             self.update_current_input_id(normalized.clone());
         }
@@ -420,28 +718,50 @@ impl SwitchEngine {
             return false;
         }
         if switch_succeeded {
+            let mut suppressed_target = None;
+            let mut matched_seq = None;
+            if let Some(last_seq) = self.last_emitted_auto_switch_seq
+                && let Some(entry) = self
+                    .recent_auto_switches
+                    .iter_mut()
+                    .find(|entry| entry.seq == last_seq)
+            {
+                entry.expires_wall_ms = now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS);
+                suppressed_target = Some(entry.target_input_id.clone());
+                matched_seq = Some(last_seq);
+            }
+            if clear_older
+                && let Some(current_seq) = matched_seq
+            {
+                self.recent_auto_switches
+                    .retain(|entry| entry.seq >= current_seq);
+            }
+            if suppressed_target.is_none()
+                && let Some(target_id) = normalized.as_deref()
+                && previous_current.as_deref() != Some(target_id)
+            {
+                let seq = self.next_auto_switch_seq;
+                self.next_auto_switch_seq = self.next_auto_switch_seq.saturating_add(1);
+                self.recent_auto_switches.push(ProgrammaticSwitchEntry {
+                    seq,
+                    target_input_id: target_id.to_owned(),
+                    expires_wall_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
+                });
+                self.last_emitted_auto_switch_seq = Some(seq);
+                suppressed_target = Some(target_id.to_owned());
+            }
             let Some(visit) = self.current_visit.as_mut() else {
                 return false;
             };
-            let suppressed_target = visit
-                .auto_switch
-                .as_ref()
-                .map(|suppression| suppression.target_input_id.clone())
-                .or_else(|| normalized.clone());
-            if visit.pending.is_none() && !visit.settled && suppressed_target.is_some() {
-                visit.entry_input_id = suppressed_target.clone();
-            }
-            if let Some(target_id) = suppressed_target {
-                let active_now_ms = visit.active_now_ms(now_ms);
-                visit.auto_switch = Some(AutoSwitchSuppression {
-                    target_input_id: target_id,
-                    expires_at_ms: active_now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
-                });
+            let entry_target = suppressed_target.or(normalized);
+            if visit.pending.is_none() && !visit.settled && entry_target.is_some() {
+                visit.entry_input_id = entry_target;
             }
             return false;
         }
-        if let Some(visit) = self.current_visit.as_mut() {
-            visit.auto_switch = None;
+        if let Some(failed_seq) = self.last_emitted_auto_switch_seq.take() {
+            self.recent_auto_switches
+                .retain(|entry| entry.seq != failed_seq);
         }
         self.reconcile_visit_external_input(normalized.as_deref(), now_ms)
     }
@@ -488,6 +808,818 @@ impl SwitchEngine {
                 .current_visit
                 .as_ref()
                 .is_some_and(|visit| !visit.settled)
+    }
+
+    fn current_physical_app_id(&self) -> Option<&str> {
+        self.current_visit
+            .as_ref()
+            .map(|visit| visit.physical_app.id.as_str())
+    }
+
+    fn resolve_fallback_rule_for_site(
+        &self,
+        canonical_host: &str,
+        browser_app_id: Option<&str>,
+    ) -> Option<String> {
+        for parent in site_parent_hosts(canonical_host) {
+            let key = format!("{SITE_KEY_PREFIX}{parent}");
+            if let Some(input_id) = self.config.rules.get(&key) {
+                return Some(input_id.clone());
+            }
+        }
+        browser_app_id.and_then(|id| self.config.rules.get(id).cloned())
+    }
+
+    fn resolve_effective_rule(&self, target_key: &str, browser_app_id: &str) -> Option<String> {
+        if !self.config.enabled {
+            return None;
+        }
+        if let Some(host) = site_host_from_key(target_key) {
+            let exact_key = format!("{SITE_KEY_PREFIX}{host}");
+            if let Some(input_id) = self.config.rules.get(&exact_key) {
+                return Some(input_id.clone());
+            }
+            return self.resolve_fallback_rule_for_site(&host, Some(browser_app_id));
+        }
+        self.config.rules.get(target_key).cloned()
+    }
+
+    fn active_instance_for_browser(
+        &self,
+        browser_app_id: &str,
+        use_resume: bool,
+    ) -> Option<(&str, &BrowserFocusSnapshot)> {
+        let instances = self.browser_states.get(browser_app_id)?;
+        instances
+            .iter()
+            .filter_map(|(instance_id, state)| {
+                let snap = if use_resume {
+                    &state.resume
+                } else {
+                    &state.live
+                };
+                snap.window_focused
+                    .then_some((state.last_ts, state.last_seq, instance_id.as_str(), snap))
+            })
+            .max_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.cmp(&right.1))
+                    .then_with(|| left.2.cmp(&right.2))
+            })
+            .map(|(_, _, instance_id, snap)| (instance_id, snap))
+    }
+
+    fn total_browser_windows(&self, browser_app_id: &str) -> (usize, u32) {
+        let Some(instances) = self.browser_states.get(browser_app_id) else {
+            return (0, 0);
+        };
+        let count = instances.len();
+        let windows = instances
+            .values()
+            .map(|state| state.live.window_count)
+            .sum();
+        (count, windows)
+    }
+
+    fn target_from_snapshot(
+        browser_app_id: &str,
+        snapshot: &BrowserFocusSnapshot,
+    ) -> (String, Option<String>, Option<i64>) {
+        if snapshot.window_focused
+            && snapshot.page_focused == Some(true)
+            && let Some(host) = snapshot.host.as_deref().and_then(canonicalize_site_host)
+        {
+            return (
+                format!("{SITE_KEY_PREFIX}{host}"),
+                Some(host),
+                snapshot.tab_id,
+            );
+        }
+        (browser_app_id.to_owned(), None, snapshot.tab_id)
+    }
+
+    fn promote_browser_resumes(&mut self, now_ms: u64) {
+        if self.is_self_app_active() {
+            return;
+        }
+        let Some((active_browser, visit_entered_at_ms)) = self
+            .current_visit
+            .as_ref()
+            .map(|visit| (visit.physical_app.id.clone(), visit.entered_at_ms))
+        else {
+            return;
+        };
+        let Some(instances) = self.browser_states.get_mut(&active_browser) else {
+            return;
+        };
+        for state in instances.values_mut() {
+            if state.live != state.resume
+                && state.live_changed_at_ms >= visit_entered_at_ms
+                && now_ms.saturating_sub(state.live_changed_at_ms) >= RESUME_STABLE_MS
+            {
+                state.resume = state.live.clone();
+            }
+        }
+    }
+
+    fn apply_browser_target_transition(
+        &mut self,
+        browser_app_id: &str,
+        instance_id: &str,
+        next_target_key: String,
+        snapshot_host: Option<String>,
+        next_tab_id: Option<i64>,
+        page_focused: Option<bool>,
+        now_ms: u64,
+        force_resolve_from_provisional: bool,
+    ) -> AppActivationOutcome {
+        let Some((physical_app, prev_target_key, prev_tab_id, prev_provisional, prev_entered_at_ms, prev_settled, prev_has_pending, prev_entry_input_id, prev_active_now)) =
+            self.current_visit.as_ref().map(|visit| {
+                (
+                    visit.physical_app.clone(),
+                    visit.target_key.clone(),
+                    visit.tab_id,
+                    visit.provisional,
+                    visit.entered_at_ms,
+                    visit.settled,
+                    visit.pending.is_some(),
+                    visit.entry_input_id.clone(),
+                    visit.active_now_ms(now_ms),
+                )
+            })
+        else {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        };
+        if physical_app.id != browser_app_id {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+
+        if self.parked_site_context.as_ref().is_some_and(|parked| {
+            parked.browser_app_id != browser_app_id
+                || parked.instance_id != instance_id
+                || Some(parked.tab_id) != next_tab_id
+                || snapshot_host.as_deref() != Some(parked.host.as_str())
+        }) {
+            self.parked_site_context = None;
+        }
+
+        if prev_target_key == next_target_key
+            && prev_tab_id == next_tab_id
+            && !force_resolve_from_provisional
+            && !prev_provisional
+        {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+
+        if page_focused == Some(false)
+            && let Some(prev_host) = site_host_from_key(&prev_target_key)
+            && let Some(tab_id) = prev_tab_id
+            && next_target_key == browser_app_id
+            && next_tab_id == Some(tab_id)
+            && snapshot_host.as_deref() == Some(prev_host.as_str())
+            && !force_resolve_from_provisional
+        {
+            if let Some(last_input_id) = self.current_input_id.clone().or(prev_entry_input_id) {
+                self.parked_site_context = Some(ParkedSiteContext {
+                    browser_app_id: browser_app_id.to_owned(),
+                    instance_id: instance_id.to_owned(),
+                    tab_id,
+                    host: prev_host,
+                    last_input_id,
+                    parked_at_ms: now_ms,
+                });
+            }
+            let stats_recorded = self.settle_current_visit(now_ms, true);
+            let target_input = self.resolve_effective_rule(&next_target_key, browser_app_id);
+            if let Some(target_id) = target_input.as_deref() {
+                self.record_emitted_auto_switch(target_id, now_ms);
+            }
+            let entry_input_id = target_input
+                .clone()
+                .or_else(|| self.current_input_id.clone());
+            self.current_visit = Some(AppVisit {
+                physical_app,
+                target_key: next_target_key,
+                tab_id: next_tab_id,
+                provisional: false,
+                entered_at_ms: now_ms,
+                paused_ms: 0,
+                entry_input_id,
+                settled: false,
+                pending: None,
+            });
+            self.bump_revision();
+            return AppActivationOutcome {
+                target_input,
+                stats_recorded,
+            };
+        }
+
+        if !force_resolve_from_provisional
+            && page_focused == Some(true)
+            && let Some(ref host) = snapshot_host
+            && let Some(tab_id) = next_tab_id
+            && self.parked_site_context.as_ref().is_some_and(|parked| {
+                parked.browser_app_id == browser_app_id
+                    && parked.instance_id == instance_id
+                    && parked.tab_id == tab_id
+                    && &parked.host == host
+            })
+        {
+            let parked = self.parked_site_context.take().expect("checked Some");
+            let stats_recorded = self.settle_current_visit(now_ms, true);
+            let target_input = if self.config.enabled
+                && self.current_input_id.as_deref() != Some(parked.last_input_id.as_str())
+            {
+                Some(parked.last_input_id.clone())
+            } else {
+                None
+            };
+            if let Some(target_id) = target_input.as_deref() {
+                self.record_emitted_auto_switch(target_id, now_ms);
+            }
+            let entry_input_id = Some(parked.last_input_id);
+            self.current_visit = Some(AppVisit {
+                physical_app,
+                target_key: next_target_key,
+                tab_id: next_tab_id,
+                provisional: false,
+                entered_at_ms: now_ms,
+                paused_ms: 0,
+                entry_input_id,
+                settled: false,
+                pending: None,
+            });
+            self.bump_revision();
+            return AppActivationOutcome {
+                target_input,
+                stats_recorded,
+            };
+        }
+
+        self.parked_site_context = None;
+
+        if !force_resolve_from_provisional
+            && !prev_provisional
+            && !prev_settled
+            && !prev_has_pending
+            && prev_active_now.saturating_sub(prev_entered_at_ms) <= LINK_OPEN_GRACE_MS
+            && is_site_key(&next_target_key)
+        {
+            let target_input = self.resolve_effective_rule(&next_target_key, browser_app_id);
+            if let Some(target_id) = target_input.as_deref() {
+                self.record_emitted_auto_switch(target_id, now_ms);
+            }
+            let entry_input_id = target_input
+                .clone()
+                .or_else(|| self.current_input_id.clone());
+            if let Some(visit) = self.current_visit.as_mut() {
+                visit.target_key = next_target_key;
+                visit.tab_id = next_tab_id;
+                visit.provisional = false;
+                visit.entered_at_ms = now_ms;
+                visit.paused_ms = 0;
+                visit.entry_input_id = entry_input_id;
+                visit.pending = None;
+            }
+            self.bump_revision();
+            return AppActivationOutcome {
+                target_input,
+                stats_recorded: false,
+            };
+        }
+
+        let stats_recorded = if prev_provisional || force_resolve_from_provisional {
+            false
+        } else {
+            self.settle_current_visit(now_ms, true)
+        };
+        let target_input = self.resolve_effective_rule(&next_target_key, browser_app_id);
+        if let Some(target_id) = target_input.as_deref() {
+            self.record_emitted_auto_switch(target_id, now_ms);
+        }
+        let entry_input_id = target_input
+            .clone()
+            .or_else(|| self.current_input_id.clone());
+        self.current_visit = Some(AppVisit {
+            physical_app,
+            target_key: next_target_key,
+            tab_id: next_tab_id,
+            provisional: false,
+            entered_at_ms: now_ms,
+            paused_ms: 0,
+            entry_input_id,
+            settled: false,
+            pending: None,
+        });
+        self.bump_revision();
+        AppActivationOutcome {
+            target_input,
+            stats_recorded,
+        }
+    }
+
+    pub fn on_browser_site_changed(
+        &mut self,
+        event: BrowserSiteEvent,
+        observed_input_id: Option<String>,
+        now_ms: u64,
+    ) -> AppActivationOutcome {
+        let browser_app_id = event.browser_app_id.trim();
+        let instance_id = event.instance_id.trim();
+        if browser_app_id.is_empty() || instance_id.is_empty() {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+        self.promote_browser_resumes(now_ms);
+        let observed_input = observed_input_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let canonical_host = event.host.as_deref().and_then(canonicalize_site_host);
+        let next_snapshot = BrowserFocusSnapshot {
+            window_id: event.window_id,
+            tab_id: event.tab_id,
+            window_count: event.window_count,
+            window_focused: event.window_focused,
+            page_focused: event.page_focused,
+            host: canonical_host.clone(),
+        };
+
+        {
+            let browser_map = self
+                .browser_states
+                .entry(browser_app_id.to_owned())
+                .or_default();
+            if let Some(existing) = browser_map.get_mut(instance_id) {
+                let was_stale = existing.stale_until_ms.is_some();
+                if event.ts < existing.last_ts {
+                    return AppActivationOutcome {
+                        target_input: None,
+                        stats_recorded: false,
+                    };
+                }
+                if !was_stale && event.seq <= existing.last_seq {
+                    return AppActivationOutcome {
+                        target_input: None,
+                        stats_recorded: false,
+                    };
+                }
+                let live_changed = existing.live != next_snapshot;
+                existing.last_ts = event.ts;
+                existing.last_seq = event.seq;
+                existing.stale_until_ms = None;
+                existing.live = next_snapshot.clone();
+                if live_changed {
+                    existing.live_changed_at_ms = now_ms;
+                }
+                if next_snapshot.window_focused && next_snapshot.page_focused.is_none() {
+                    if existing.unknown_focus_since_ms.is_none() {
+                        existing.unknown_focus_since_ms = Some(now_ms);
+                    }
+                } else {
+                    existing.unknown_focus_since_ms = None;
+                }
+            } else {
+                let unknown_focus_since_ms =
+                    (next_snapshot.window_focused && next_snapshot.page_focused.is_none())
+                        .then_some(now_ms);
+                browser_map.insert(
+                    instance_id.to_owned(),
+                    BrowserInstanceState {
+                        live: next_snapshot.clone(),
+                        live_changed_at_ms: now_ms,
+                        resume: next_snapshot.clone(),
+                        unknown_focus_since_ms,
+                        last_ts: event.ts,
+                        last_seq: event.seq,
+                        stale_until_ms: None,
+                    },
+                );
+            }
+        }
+
+        if self.is_self_app_active()
+            || self.current_physical_app_id() != Some(browser_app_id)
+        {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+
+        if let Some(observed) = observed_input {
+            self.update_current_input_id(Some(observed));
+        }
+
+        let resolving_match = self.browser_resolving.as_ref().is_some_and(|resolving| {
+            resolving.browser_app_id == browser_app_id
+                && event.ts >= resolving.activated_at_ms
+                && next_snapshot.window_focused
+        });
+        if resolving_match {
+            self.browser_resolving = None;
+            self.browser_blur_degrade_deadline = None;
+            if next_snapshot.page_focused.is_none() {
+                if let Some(visit) = self.current_visit.as_mut() {
+                    visit.provisional = false;
+                }
+                return AppActivationOutcome {
+                    target_input: None,
+                    stats_recorded: false,
+                };
+            }
+            let (target_key, _, tab_id) =
+                Self::target_from_snapshot(browser_app_id, &next_snapshot);
+            return self.apply_browser_target_transition(
+                browser_app_id,
+                instance_id,
+                target_key,
+                next_snapshot.host.clone(),
+                tab_id,
+                next_snapshot.page_focused,
+                now_ms,
+                true,
+            );
+        }
+
+        if self.browser_resolving.is_some() {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+
+        if let Some((active_instance_id, active_snap)) =
+            self.active_instance_for_browser(browser_app_id, false)
+        {
+            let active_instance_id = active_instance_id.to_owned();
+            let active_snap = active_snap.clone();
+            self.browser_blur_degrade_deadline = None;
+            if active_snap.page_focused.is_none() {
+                return AppActivationOutcome {
+                    target_input: None,
+                    stats_recorded: false,
+                };
+            }
+            if active_instance_id != instance_id && next_snapshot.window_focused {
+                return AppActivationOutcome {
+                    target_input: None,
+                    stats_recorded: false,
+                };
+            }
+            let (target_key, _, tab_id) =
+                Self::target_from_snapshot(browser_app_id, &active_snap);
+            return self.apply_browser_target_transition(
+                browser_app_id,
+                &active_instance_id,
+                target_key,
+                active_snap.host.clone(),
+                tab_id,
+                active_snap.page_focused,
+                now_ms,
+                false,
+            );
+        }
+
+        let on_site = self
+            .current_visit
+            .as_ref()
+            .is_some_and(|visit| is_site_key(&visit.target_key));
+        if on_site && self.browser_blur_degrade_deadline.is_none() {
+            self.browser_blur_degrade_deadline =
+                Some(now_ms.saturating_add(BROWSER_BLUR_DEGRADE_MS));
+        }
+        AppActivationOutcome {
+            target_input: None,
+            stats_recorded: false,
+        }
+    }
+
+    pub fn on_browser_host_disconnected(
+        &mut self,
+        disconnect: BrowserHostDisconnect,
+        now_ms: u64,
+    ) -> AppActivationOutcome {
+        let browser_app_id = disconnect.browser_app_id.trim();
+        let instance_id = disconnect.instance_id.trim();
+        if browser_app_id.is_empty() || instance_id.is_empty() {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        }
+        if disconnect.browser_exited {
+            if let Some(instances) = self.browser_states.get_mut(browser_app_id) {
+                instances.remove(instance_id);
+                if instances.is_empty() {
+                    self.browser_states.remove(browser_app_id);
+                }
+            }
+            if self.parked_site_context.as_ref().is_some_and(|parked| {
+                parked.browser_app_id == browser_app_id && parked.instance_id == instance_id
+            }) {
+                self.parked_site_context = None;
+            }
+            if !self.is_self_app_active()
+                && self.current_physical_app_id() == Some(browser_app_id)
+            {
+                if let Some((active_instance_id, active_snap)) =
+                    self.active_instance_for_browser(browser_app_id, false)
+                {
+                    let active_instance_id = active_instance_id.to_owned();
+                    let active_snap = active_snap.clone();
+                    if active_snap.page_focused.is_none() {
+                        return AppActivationOutcome {
+                            target_input: None,
+                            stats_recorded: false,
+                        };
+                    }
+                    let (target_key, _, tab_id) =
+                        Self::target_from_snapshot(browser_app_id, &active_snap);
+                    return self.apply_browser_target_transition(
+                        browser_app_id,
+                        &active_instance_id,
+                        target_key,
+                        active_snap.host.clone(),
+                        tab_id,
+                        active_snap.page_focused,
+                        now_ms,
+                        false,
+                    );
+                }
+                self.browser_blur_degrade_deadline = None;
+                return self.apply_browser_target_transition(
+                    browser_app_id,
+                    instance_id,
+                    browser_app_id.to_owned(),
+                    None,
+                    None,
+                    None,
+                    now_ms,
+                    false,
+                );
+            }
+        } else if let Some(state) = self
+            .browser_states
+            .get_mut(browser_app_id)
+            .and_then(|instances| instances.get_mut(instance_id))
+        {
+            state.stale_until_ms = Some(now_ms.saturating_add(HOST_DISCONNECT_GRACE_MS));
+        }
+        AppActivationOutcome {
+            target_input: None,
+            stats_recorded: false,
+        }
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut consider = |deadline: u64| {
+            earliest = Some(match earliest {
+                Some(current) => current.min(deadline),
+                None => deadline,
+            });
+        };
+
+        if let Some(resolving) = self.browser_resolving.as_ref() {
+            consider(resolving.deadline_ms);
+        }
+        if let Some(blur_deadline) = self.browser_blur_degrade_deadline {
+            consider(blur_deadline);
+        }
+
+        let active_browser = (!self.is_self_app_active())
+            .then(|| {
+                self.current_visit
+                    .as_ref()
+                    .map(|visit| (visit.physical_app.id.as_str(), visit.entered_at_ms))
+            })
+            .flatten();
+        for (browser_id, instances) in &self.browser_states {
+            for state in instances.values() {
+                if let Some(stale_deadline) = state.stale_until_ms {
+                    consider(stale_deadline);
+                }
+                if let Some(since) = state.unknown_focus_since_ms {
+                    consider(since.saturating_add(UNKNOWN_PAGE_FOCUS_TIMEOUT_MS));
+                }
+                if active_browser
+                    .is_some_and(|(id, entered_at)| {
+                        id == browser_id.as_str() && state.live_changed_at_ms >= entered_at
+                    })
+                    && state.live != state.resume
+                {
+                    consider(state.live_changed_at_ms.saturating_add(RESUME_STABLE_MS));
+                }
+            }
+        }
+
+        if !self.is_self_app_active()
+            && let Some(visit) = self.current_visit.as_ref()
+            && let Some(pending) = visit.pending.as_ref()
+            && pending.is_idle_settleable()
+        {
+            consider(
+                pending
+                    .last_activity_ms
+                    .saturating_add(VISIT_IDLE_SETTLE_MS)
+                    .saturating_add(visit.paused_ms),
+            );
+        }
+
+        earliest
+    }
+
+    pub fn poll_deadlines(&mut self, now_ms: u64) -> Option<AppActivationOutcome> {
+        let mut outcome: Option<AppActivationOutcome> = None;
+        let mut stats_recorded = false;
+
+        let mut removed_for_active_browser = false;
+        let active_browser = (!self.is_self_app_active())
+            .then(|| self.current_physical_app_id().map(str::to_owned))
+            .flatten();
+
+        let browser_ids: Vec<String> = self.browser_states.keys().cloned().collect();
+        for browser_id in browser_ids {
+            let mut removed_instances = Vec::new();
+            if let Some(instances) = self.browser_states.get_mut(&browser_id) {
+                instances.retain(|instance_id, state| {
+                    let expired = state
+                        .stale_until_ms
+                        .is_some_and(|deadline| now_ms >= deadline);
+                    if expired {
+                        removed_instances.push(instance_id.clone());
+                    }
+                    !expired
+                });
+                if instances.is_empty() {
+                    self.browser_states.remove(&browser_id);
+                }
+            }
+            for instance_id in removed_instances {
+                if self.parked_site_context.as_ref().is_some_and(|parked| {
+                    parked.browser_app_id == browser_id && parked.instance_id == instance_id
+                }) {
+                    self.parked_site_context = None;
+                }
+                if active_browser.as_deref() == Some(browser_id.as_str()) {
+                    removed_for_active_browser = true;
+                }
+            }
+        }
+
+        let mut degraded_unknown_for_active = false;
+        for (browser_id, instances) in &mut self.browser_states {
+            for state in instances.values_mut() {
+                if let Some(since) = state.unknown_focus_since_ms
+                    && now_ms.saturating_sub(since) >= UNKNOWN_PAGE_FOCUS_TIMEOUT_MS
+                {
+                    state.unknown_focus_since_ms = None;
+                    state.live.page_focused = Some(false);
+                    state.live_changed_at_ms = now_ms;
+                    if active_browser.as_deref() == Some(browser_id.as_str()) {
+                        degraded_unknown_for_active = true;
+                    }
+                }
+            }
+        }
+
+        self.promote_browser_resumes(now_ms);
+
+        if let Some(resolving) = self.browser_resolving.as_ref()
+            && now_ms >= resolving.deadline_ms
+        {
+            let resolving = self.browser_resolving.take().expect("checked Some");
+            if !self.is_self_app_active()
+                && self.current_physical_app_id() == Some(resolving.browser_app_id.as_str())
+            {
+                if let Some(visit) = self.current_visit.as_mut() {
+                    visit.provisional = false;
+                }
+                let target_input = self
+                    .resolve_effective_rule(&resolving.browser_app_id, &resolving.browser_app_id);
+                if let Some(target_id) = target_input.as_deref() {
+                    self.record_emitted_auto_switch(target_id, now_ms);
+                }
+                if let Some(visit) = self.current_visit.as_mut()
+                    && visit.pending.is_none()
+                    && !visit.settled
+                {
+                    visit.entry_input_id = target_input
+                        .clone()
+                        .or_else(|| self.current_input_id.clone());
+                }
+                outcome = Some(AppActivationOutcome {
+                    target_input,
+                    stats_recorded: false,
+                });
+            }
+        }
+
+        if outcome.is_none()
+            && let Some(blur_deadline) = self.browser_blur_degrade_deadline
+            && now_ms >= blur_deadline
+        {
+            self.browser_blur_degrade_deadline = None;
+            if let Some(ref browser_id) = active_browser
+                && self.active_instance_for_browser(browser_id, false).is_none()
+                && self
+                    .current_visit
+                    .as_ref()
+                    .is_some_and(|visit| is_site_key(&visit.target_key))
+            {
+                self.parked_site_context = None;
+                let next = self.apply_browser_target_transition(
+                    browser_id,
+                    "",
+                    browser_id.clone(),
+                    None,
+                    None,
+                    None,
+                    now_ms,
+                    false,
+                );
+                stats_recorded |= next.stats_recorded;
+                outcome = Some(next);
+            }
+        }
+
+        if outcome.is_none()
+            && (removed_for_active_browser || degraded_unknown_for_active)
+            && let Some(ref browser_id) = active_browser
+            && self.browser_resolving.is_none()
+        {
+            if let Some((active_instance_id, active_snap)) =
+                self.active_instance_for_browser(browser_id, false)
+            {
+                let active_instance_id = active_instance_id.to_owned();
+                let active_snap = active_snap.clone();
+                if active_snap.page_focused.is_some() {
+                    let (target_key, _, tab_id) =
+                        Self::target_from_snapshot(browser_id, &active_snap);
+                    let next = self.apply_browser_target_transition(
+                        browser_id,
+                        &active_instance_id,
+                        target_key,
+                        active_snap.host.clone(),
+                        tab_id,
+                        active_snap.page_focused,
+                        now_ms,
+                        false,
+                    );
+                    if next.target_input.is_some() || next.stats_recorded {
+                        stats_recorded |= next.stats_recorded;
+                        outcome = Some(next);
+                    }
+                }
+            } else if self
+                .current_visit
+                .as_ref()
+                .is_some_and(|visit| is_site_key(&visit.target_key))
+            {
+                self.parked_site_context = None;
+                let next = self.apply_browser_target_transition(
+                    browser_id,
+                    "",
+                    browser_id.clone(),
+                    None,
+                    None,
+                    None,
+                    now_ms,
+                    false,
+                );
+                stats_recorded |= next.stats_recorded;
+                outcome = Some(next);
+            }
+        }
+
+        if self.on_idle_tick(now_ms) {
+            stats_recorded = true;
+        }
+
+        match outcome {
+            Some(mut out) => {
+                out.stats_recorded |= stats_recorded;
+                Some(out)
+            }
+            None if stats_recorded => Some(AppActivationOutcome {
+                target_input: None,
+                stats_recorded: true,
+            }),
+            None => None,
+        }
     }
 
     pub fn on_idle_tick(&mut self, now_ms: u64) -> bool {
@@ -546,9 +1678,13 @@ impl SwitchEngine {
                 stats_recorded: false,
             };
         }
+        self.promote_browser_resumes(now_ms);
         if self.self_app_id.as_deref() == Some(app.id.as_str()) {
             if self.self_app_entered_at_ms.is_none() {
                 self.self_app_entered_at_ms = Some(now_ms);
+                self.self_app_modified_rule_keys.clear();
+                self.browser_resolving = None;
+                self.browser_blur_degrade_deadline = None;
                 if self.current_visit.is_some() {
                     self.bump_revision();
                 }
@@ -565,17 +1701,99 @@ impl SwitchEngine {
         let same_as_current = self
             .current_visit
             .as_ref()
-            .is_some_and(|visit| visit.app.id == app.id);
+            .is_some_and(|visit| visit.physical_app.id == app.id);
 
         if same_as_current
             && let Some(self_entered_at) = self.self_app_entered_at_ms.take()
         {
             self.refresh_app_metadata(&app);
-            let target_input = if self.config.enabled {
-                self.config.rules.get(&app.id).cloned()
-            } else {
-                None
-            };
+            let modified_keys = std::mem::take(&mut self.self_app_modified_rule_keys);
+            let pause_ms = now_ms.saturating_sub(self_entered_at);
+
+            if self.browser_states.contains_key(&app.id) {
+                let (resolved_target, resolved_tab_id) = self
+                    .active_instance_for_browser(&app.id, true)
+                    .map(|(_, snap)| {
+                        let (target_key, _, tab_id) = Self::target_from_snapshot(&app.id, snap);
+                        (target_key, tab_id)
+                    })
+                    .unwrap_or_else(|| (app.id.clone(), None));
+                let current_target_key = self
+                    .current_visit
+                    .as_ref()
+                    .map(|visit| visit.target_key.clone())
+                    .unwrap_or_else(|| app.id.clone());
+                if resolved_target != current_target_key {
+                    let stats_recorded = self.settle_current_visit(self_entered_at, true);
+                    let target_input = self.resolve_effective_rule(&resolved_target, &app.id);
+                    if let Some(target_id) = target_input.as_deref() {
+                        self.record_emitted_auto_switch(target_id, now_ms);
+                    }
+                    if target_input.is_none() && observed_input.is_some() {
+                        self.update_current_input_id(observed_input.clone());
+                    }
+                    let entry_input_id = target_input
+                        .clone()
+                        .or(observed_input)
+                        .or_else(|| self.current_input_id.clone());
+                    self.current_visit = Some(AppVisit {
+                        physical_app: app,
+                        target_key: resolved_target,
+                        tab_id: resolved_tab_id,
+                        provisional: false,
+                        entered_at_ms: now_ms,
+                        paused_ms: 0,
+                        entry_input_id,
+                        settled: false,
+                        pending: None,
+                    });
+                    self.bump_revision();
+                    return AppActivationOutcome {
+                        target_input,
+                        stats_recorded,
+                    };
+                }
+                let target_rule_modified = modified_keys.iter().any(|key| {
+                    Self::rule_key_affects_target(key, &current_target_key, &app.id)
+                });
+                let target_input = if target_rule_modified {
+                    self.resolve_effective_rule(&current_target_key, &app.id)
+                } else {
+                    None
+                };
+                if target_input.is_none() && observed_input.is_some() {
+                    self.update_current_input_id(observed_input.clone());
+                }
+                let effective_return_input = target_input
+                    .clone()
+                    .or(observed_input)
+                    .or_else(|| self.current_input_id.clone());
+                let stats_recorded = self.reconcile_visit_external_input(
+                    effective_return_input.as_deref(),
+                    self_entered_at,
+                );
+                if let Some(visit) = self.current_visit.as_mut() {
+                    if !app.name.trim().is_empty() && visit.physical_app.name != app.name {
+                        visit.physical_app.name = app.name;
+                    }
+                    if normalized_icon_uri(visit.physical_app.icon_uri.as_deref()).is_none()
+                        && let Some(icon_uri) = normalized_icon_uri(app.icon_uri.as_deref())
+                    {
+                        visit.physical_app.icon_uri = Some(icon_uri);
+                    }
+                    visit.paused_ms = visit.paused_ms.saturating_add(pause_ms);
+                }
+                if let Some(target_id) = target_input.as_deref() {
+                    self.record_emitted_auto_switch(target_id, now_ms);
+                }
+                self.bump_revision();
+                return AppActivationOutcome {
+                    target_input,
+                    stats_recorded,
+                };
+            }
+
+            let target_input = self.resolve_effective_rule(&app.id, &app.id);
             if target_input.is_none() && observed_input.is_some() {
                 self.update_current_input_id(observed_input.clone());
             }
@@ -587,24 +1805,19 @@ impl SwitchEngine {
                 effective_return_input.as_deref(),
                 self_entered_at,
             );
-            let pause_ms = now_ms.saturating_sub(self_entered_at);
             if let Some(visit) = self.current_visit.as_mut() {
-                if !app.name.trim().is_empty() && visit.app.name != app.name {
-                    visit.app.name = app.name;
+                if !app.name.trim().is_empty() && visit.physical_app.name != app.name {
+                    visit.physical_app.name = app.name;
                 }
-                if normalized_icon_uri(visit.app.icon_uri.as_deref()).is_none()
+                if normalized_icon_uri(visit.physical_app.icon_uri.as_deref()).is_none()
                     && let Some(icon_uri) = normalized_icon_uri(app.icon_uri.as_deref())
                 {
-                    visit.app.icon_uri = Some(icon_uri);
+                    visit.physical_app.icon_uri = Some(icon_uri);
                 }
                 visit.paused_ms = visit.paused_ms.saturating_add(pause_ms);
-                if let Some(target_id) = target_input.as_ref() {
-                    let active_now_ms = visit.active_now_ms(now_ms);
-                    visit.auto_switch = Some(AutoSwitchSuppression {
-                        target_input_id: target_id.clone(),
-                        expires_at_ms: active_now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
-                    });
-                }
+            }
+            if let Some(target_id) = target_input.as_deref() {
+                self.record_emitted_auto_switch(target_id, now_ms);
             }
             self.bump_revision();
             return AppActivationOutcome {
@@ -614,6 +1827,7 @@ impl SwitchEngine {
         }
 
         let leave_ms = self.self_app_entered_at_ms.take().unwrap_or(now_ms);
+        self.self_app_modified_rule_keys.clear();
         if same_as_current {
             return AppActivationOutcome {
                 target_input: None,
@@ -621,14 +1835,82 @@ impl SwitchEngine {
             };
         }
 
+        self.browser_resolving = None;
+        self.browser_blur_degrade_deadline = None;
+        self.parked_site_context = None;
+
         let stats_recorded = self.settle_current_visit(leave_ms, true);
         self.refresh_app_metadata(&app);
 
-        let target_input = if self.config.enabled {
-            self.config.rules.get(&app.id).cloned()
-        } else {
-            None
-        };
+        if self.browser_states.contains_key(&app.id) {
+            let (instance_count, window_count) = self.total_browser_windows(&app.id);
+            if instance_count > 1 || window_count > 1 {
+                if observed_input.is_some() {
+                    self.update_current_input_id(observed_input.clone());
+                }
+                self.browser_resolving = Some(BrowserResolvingState {
+                    browser_app_id: app.id.clone(),
+                    activated_at_ms: now_ms,
+                    deadline_ms: now_ms.saturating_add(BROWSER_RESOLVING_TIMEOUT_MS),
+                });
+                let target_key = app.id.clone();
+                self.current_visit = Some(AppVisit {
+                    physical_app: app,
+                    target_key,
+                    tab_id: None,
+                    provisional: true,
+                    entered_at_ms: now_ms,
+                    paused_ms: 0,
+                    entry_input_id: observed_input.or_else(|| self.current_input_id.clone()),
+                    settled: false,
+                    pending: None,
+                });
+                self.bump_revision();
+                return AppActivationOutcome {
+                    target_input: None,
+                    stats_recorded,
+                };
+            }
+            let (target_key, tab_id) = self
+                .active_instance_for_browser(&app.id, true)
+                .map(|(_, snap)| {
+                    let (key, _, tab_id) = Self::target_from_snapshot(&app.id, snap);
+                    (key, tab_id)
+                })
+                .unwrap_or_else(|| (app.id.clone(), None));
+            let target_input = self.resolve_effective_rule(&target_key, &app.id);
+            if let Some(target_id) = target_input.as_deref() {
+                self.record_emitted_auto_switch(target_id, now_ms);
+            }
+            if target_input.is_none() && observed_input.is_some() {
+                self.update_current_input_id(observed_input.clone());
+            }
+            let entry_input_id = target_input
+                .clone()
+                .or(observed_input)
+                .or_else(|| self.current_input_id.clone());
+            self.current_visit = Some(AppVisit {
+                physical_app: app,
+                target_key,
+                tab_id,
+                provisional: false,
+                entered_at_ms: now_ms,
+                paused_ms: 0,
+                entry_input_id,
+                settled: false,
+                pending: None,
+            });
+            self.bump_revision();
+            return AppActivationOutcome {
+                target_input,
+                stats_recorded,
+            };
+        }
+
+        let target_input = self.resolve_effective_rule(&app.id, &app.id);
+        if let Some(target_id) = target_input.as_deref() {
+            self.record_emitted_auto_switch(target_id, now_ms);
+        }
         if target_input.is_none() && observed_input.is_some() {
             self.update_current_input_id(observed_input.clone());
         }
@@ -636,19 +1918,18 @@ impl SwitchEngine {
             .clone()
             .or(observed_input)
             .or_else(|| self.current_input_id.clone());
-        let auto_switch = target_input.as_ref().map(|target_id| AutoSwitchSuppression {
-            target_input_id: target_id.clone(),
-            expires_at_ms: now_ms.saturating_add(AUTO_SWITCH_SUPPRESS_MS),
-        });
 
+        let target_key = app.id.clone();
         self.current_visit = Some(AppVisit {
-            app,
+            physical_app: app,
+            target_key,
+            tab_id: None,
+            provisional: false,
             entered_at_ms: now_ms,
             paused_ms: 0,
             entry_input_id,
             settled: false,
             pending: None,
-            auto_switch,
         });
         self.bump_revision();
         AppActivationOutcome {
@@ -658,43 +1939,71 @@ impl SwitchEngine {
     }
 
     pub fn on_input_source_changed(&mut self, input_id: Option<String>, now_ms: u64) -> bool {
+        self.prune_expired_auto_switches(now_ms);
         let new_id = input_id
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
-        let previous_input_id = self.current_input_id.clone();
-        self.update_current_input_id(new_id.clone());
 
         if self.is_self_app_active() {
+            self.update_current_input_id(new_id);
             return false;
         }
         let Some(new_id) = new_id else {
+            self.update_current_input_id(None);
             return false;
         };
+
+        if let Some(match_index) = self
+            .recent_auto_switches
+            .iter()
+            .position(|entry| entry.target_input_id == new_id)
+        {
+            let matched_seq = self.recent_auto_switches[match_index].seq;
+            let is_latest = self
+                .recent_auto_switches
+                .iter()
+                .all(|entry| entry.seq <= matched_seq);
+            self.recent_auto_switches
+                .retain(|entry| entry.seq > matched_seq);
+            if self
+                .last_emitted_auto_switch_seq
+                .is_some_and(|seq| seq <= matched_seq)
+            {
+                self.last_emitted_auto_switch_seq = None;
+            }
+            if is_latest {
+                self.update_current_input_id(Some(new_id.clone()));
+                if let Some(visit) = self.current_visit.as_mut()
+                    && !visit.settled
+                {
+                    if visit.pending.is_none() {
+                        visit.entry_input_id = Some(new_id);
+                    } else if let Some(pending) = visit.pending.as_mut()
+                        && !pending.explicit
+                        && pending.input_id != new_id
+                    {
+                        pending.input_id = new_id;
+                    }
+                }
+            }
+            return false;
+        }
+
+        let previous_input_id = self.current_input_id.clone();
+        self.update_current_input_id(Some(new_id.clone()));
+
+        if self.browser_resolving.is_some() {
+            self.browser_resolving = None;
+            if let Some(visit) = self.current_visit.as_mut() {
+                visit.provisional = false;
+            }
+        }
         if self
             .current_visit
             .as_ref()
             .is_none_or(|visit| visit.settled)
         {
             return false;
-        }
-
-        if let Some(visit) = self.current_visit.as_mut()
-            && let Some(suppression) = visit.auto_switch.clone()
-        {
-            let active_now_ms = visit.active_now_ms(now_ms);
-            if active_now_ms <= suppression.expires_at_ms && suppression.target_input_id == new_id {
-                visit.auto_switch = None;
-                if visit.pending.is_none() {
-                    visit.entry_input_id = Some(new_id);
-                } else if let Some(pending) = visit.pending.as_mut()
-                    && !pending.explicit
-                    && pending.input_id != new_id
-                {
-                    pending.input_id = new_id;
-                }
-                return false;
-            }
-            visit.auto_switch = None;
         }
 
         if previous_input_id.is_none()
@@ -795,6 +2104,13 @@ impl SwitchEngine {
         if !key.is_real_char_input() || self.is_self_app_active() {
             return false;
         }
+        self.prune_expired_auto_switches(now_ms);
+        if self.browser_resolving.is_some() {
+            self.browser_resolving = None;
+            if let Some(visit) = self.current_visit.as_mut() {
+                visit.provisional = false;
+            }
+        }
         let trimmed_observed = observed_input_id
             .map(str::trim)
             .filter(|value| !value.is_empty());
@@ -822,19 +2138,8 @@ impl SwitchEngine {
             }
         }
 
-        let active_auto_switch_target = self
-            .current_visit
-            .as_ref()
-            .and_then(|visit| {
-                let active_now_ms = visit.active_now_ms(now_ms);
-                visit
-                    .auto_switch
-                    .as_ref()
-                    .filter(|suppression| active_now_ms <= suppression.expires_at_ms)
-                    .map(|suppression| suppression.target_input_id.as_str())
-            });
         let input_id = trimmed_observed
-            .or(active_auto_switch_target)
+            .or_else(|| self.active_auto_switch_target(now_ms))
             .or(self.current_input_id.as_deref())
             .map(str::to_owned);
         let Some(input_id) = input_id else {
@@ -868,6 +2173,7 @@ impl SwitchEngine {
                 return false;
             };
             let active_now_ms = visit.active_now_ms(now_ms);
+            let is_site = is_site_key(&visit.target_key);
             match visit.pending.as_mut() {
                 Some(pending) if pending.input_id == input_id => {
                     pending.char_count = pending.char_count.saturating_add(1);
@@ -875,6 +2181,9 @@ impl SwitchEngine {
                     pending.last_activity_ms = active_now_ms;
                 }
                 Some(_) | None => {
+                    if is_site {
+                        return false;
+                    }
                     visit.pending = Some(PendingPreference {
                         input_id,
                         explicit: false,
@@ -899,16 +2208,28 @@ impl SwitchEngine {
     }
 
     fn settle_current_visit(&mut self, now_ms: u64, is_leaving: bool) -> bool {
-        let Some((visit_app, pending, active_now_ms)) = self.current_visit.as_mut().and_then(|visit| {
-            if visit.settled {
-                return None;
-            }
-            let active_now_ms = visit.active_now_ms(now_ms);
-            let pending = visit.pending.take()?;
-            Some((visit.app.clone(), pending, active_now_ms))
-        }) else {
+        let Some((target_key, physical_app, pending, active_now_ms)) =
+            self.current_visit.as_mut().and_then(|visit| {
+                if visit.settled || visit.provisional {
+                    return None;
+                }
+                let active_now_ms = visit.active_now_ms(now_ms);
+                let pending = visit.pending.take()?;
+                Some((
+                    visit.target_key.clone(),
+                    visit.physical_app.clone(),
+                    pending,
+                    active_now_ms,
+                ))
+            })
+        else {
             return false;
         };
+
+        let is_site = is_site_key(&target_key);
+        if is_site && !pending.explicit {
+            return false;
+        }
 
         let qualifies = if pending.explicit {
             if pending.typed_any_char {
@@ -936,31 +2257,49 @@ impl SwitchEngine {
             visit.settled = true;
         }
 
-        let app_id = visit_app.id.clone();
         let previous_recommended = self
-            .recommended_input_for(&app_id)
+            .recommended_input_for(&target_key)
             .map(|(input_id, _)| input_id);
-        let was_unseen = !self.config.apps.contains_key(&app_id);
+        let was_unseen = !self.config.apps.contains_key(&target_key);
         let had_no_samples = self
             .config
             .stats
-            .get(&app_id)
+            .get(&target_key)
             .is_none_or(|stats| stats.total == 0);
 
-        let mut config_app = visit_app;
-        config_app.is_running = false;
+        let config_app = if is_site {
+            let host = site_host_from_key(&target_key).unwrap_or_else(|| {
+                target_key
+                    .strip_prefix(SITE_KEY_PREFIX)
+                    .unwrap_or(&target_key)
+                    .to_owned()
+            });
+            AppEntry {
+                id: target_key.clone(),
+                name: host,
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri: None,
+                is_running: false,
+            }
+        } else {
+            let mut app = physical_app.clone();
+            app.is_running = false;
+            app
+        };
         self.config
             .apps
-            .entry(app_id.clone())
+            .entry(target_key.clone())
             .or_insert(config_app);
-        self.config
-            .stats
-            .entry(app_id.clone())
-            .or_default()
-            .record_preference(&pending.input_id, pending.explicit, now_ms);
+        let stats = self.config.stats.entry(target_key.clone()).or_default();
+        stats.record_preference(&pending.input_id, pending.explicit, now_ms);
+        if is_site {
+            stats.last_browser_app_id = Some(physical_app.id);
+            self.config.normalize_at(now_ms);
+        }
 
         let next_recommended = self
-            .recommended_input_for(&app_id)
+            .recommended_input_for(&target_key)
             .map(|(input_id, _)| input_id);
         if previous_recommended != next_recommended || was_unseen || had_no_samples {
             self.bump_revision();
@@ -1030,13 +2369,22 @@ impl SwitchEngine {
 
     fn clear_pending_for_app(&mut self, app_id: &str) {
         if let Some(visit) = self.current_visit.as_mut()
-            && visit.app.id == app_id
+            && visit.target_key == app_id
         {
             visit.pending = None;
         }
     }
 
     pub fn recommended_input_for(&self, app_id: &str) -> Option<(String, u32)> {
+        let site_fallback = site_host_from_key(app_id).and_then(|host| {
+            let browser_id = self
+                .config
+                .stats
+                .get(app_id)
+                .and_then(|stats| stats.last_browser_app_id.as_deref());
+            self.resolve_fallback_rule_for_site(&host, browser_id)
+        });
+
         if let Some(configured_id) = self.config.rules.get(app_id) {
             if let Some(stats) = self.config.stats.get(app_id)
                 && let Some((streak_id, streak_len)) = stats.trailing_explicit_streak()
@@ -1067,6 +2415,39 @@ impl SwitchEngine {
             return Some((best_id, best_count));
         }
 
+        if let Some(fallback_id) = site_fallback.as_deref() {
+            if let Some(stats) = self.config.stats.get(app_id)
+                && let Some((streak_id, streak_len)) = stats.trailing_explicit_streak()
+                && streak_id != fallback_id
+                && streak_len >= HABIT_OVERRIDE_STREAK_MIN
+                && (self.input_sources.is_empty()
+                    || self
+                        .input_sources
+                        .iter()
+                        .any(|source| source.id == streak_id))
+            {
+                let count = stats
+                    .counts()
+                    .get(&streak_id)
+                    .copied()
+                    .unwrap_or(streak_len);
+                return Some((streak_id, count));
+            }
+            let (best_id, best_count, considered_total) = self.leading_input_for(app_id)?;
+            if best_id == fallback_id {
+                return None;
+            }
+            return if considered_total >= UNCONFIGURED_MIN_SAMPLES
+                && best_count > 0
+                && best_count.saturating_mul(UNCONFIGURED_RATIO_DEN)
+                    >= considered_total.saturating_mul(UNCONFIGURED_RATIO_NUM)
+            {
+                Some((best_id, best_count))
+            } else {
+                None
+            };
+        }
+
         let (best_id, best_count, considered_total) = self.leading_input_for(app_id)?;
         if considered_total >= UNCONFIGURED_MIN_SAMPLES
             && best_count > 0
@@ -1085,6 +2466,9 @@ impl SwitchEngine {
 
         let app_ids: Vec<String> = self.config.stats.keys().cloned().collect();
         for app_id in app_ids {
+            if is_site_key(&app_id) {
+                continue;
+            }
             if self.config.rules.contains_key(&app_id) {
                 skipped_existing += 1;
                 continue;
@@ -1133,6 +2517,15 @@ impl SwitchEngine {
     }
 
     pub fn set_rule(&mut self, app_id: &str, input_id: Option<String>) -> ActionResult {
+        let Some(canonical_id) = Self::normalize_rule_key(app_id) else {
+            return ActionResult {
+                updated: 0,
+                skipped_existing: 0,
+                message: String::new(),
+                can_undo: self.undo_state.is_some(),
+            };
+        };
+        let app_id = canonical_id.as_str();
         let normalized = input_id
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
@@ -1148,16 +2541,7 @@ impl SwitchEngine {
         }
 
         let app_name = self
-            .config
-            .apps
-            .get(app_id)
-            .map(|entry| entry.name.clone())
-            .or_else(|| {
-                self.discovered_apps
-                    .get(app_id)
-                    .map(|entry| entry.name.clone())
-            })
-            .unwrap_or_else(|| app_id.to_owned());
+            .canonical_target_name(app_id);
 
         let description = match &normalized {
             Some(_) => format!("Updated default input for {app_name}"),
@@ -1177,8 +2561,15 @@ impl SwitchEngine {
             }
             None => {
                 self.config.rules.remove(app_id);
+                if is_site_key(app_id) && !self.config.stats.contains_key(app_id) {
+                    self.config.apps.remove(app_id);
+                }
                 self.record_rule_revision(app_id, None);
             }
+        }
+        self.invalidate_parked_site_context_for_key(app_id);
+        if self.is_self_app_active() {
+            self.self_app_modified_rule_keys.insert(app_id.to_owned());
         }
         self.clear_pending_for_app(app_id);
         self.bump_revision();
@@ -1196,10 +2587,12 @@ impl SwitchEngine {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
 
+        let mut seen = BTreeSet::new();
         let changed_ids: Vec<String> = app_ids
             .iter()
-            .filter(|app_id| self.config.rules.get(*app_id) != normalized.as_ref())
-            .cloned()
+            .filter_map(|raw| Self::normalize_rule_key(raw))
+            .filter(|app_id| seen.insert(app_id.clone()))
+            .filter(|app_id| self.config.rules.get(app_id) != normalized.as_ref())
             .collect();
 
         if changed_ids.is_empty() {
@@ -1221,17 +2614,7 @@ impl SwitchEngine {
         for app_id in &changed_ids {
             match &normalized {
                 Some(value) => {
-                    let app_name = self
-                        .config
-                        .apps
-                        .get(app_id)
-                        .map(|entry| entry.name.clone())
-                        .or_else(|| {
-                            self.discovered_apps
-                                .get(app_id)
-                                .map(|entry| entry.name.clone())
-                        })
-                        .unwrap_or_else(|| app_id.clone());
+                    let app_name = self.canonical_target_name(app_id);
                     let entry = self.resolve_config_entry(app_id, &app_name);
                     self.config
                         .apps
@@ -1242,8 +2625,15 @@ impl SwitchEngine {
                 }
                 None => {
                     self.config.rules.remove(app_id);
+                    if is_site_key(app_id) && !self.config.stats.contains_key(app_id) {
+                        self.config.apps.remove(app_id);
+                    }
                     self.record_rule_revision(app_id, None);
                 }
+            }
+            self.invalidate_parked_site_context_for_key(app_id);
+            if self.is_self_app_active() {
+                self.self_app_modified_rule_keys.insert(app_id.clone());
             }
             self.clear_pending_for_app(app_id);
         }
@@ -1258,7 +2648,22 @@ impl SwitchEngine {
     }
 
     pub fn add_app(&mut self, app: AppEntry, initial_input_id: Option<String>) -> ActionResult {
-        let app_id = app.id.trim().to_owned();
+        let raw_id = app.id.trim();
+        let app_id = if is_site_key(raw_id) {
+            match site_host_from_key(raw_id) {
+                Some(host) => format!("{SITE_KEY_PREFIX}{host}"),
+                None => {
+                    return ActionResult {
+                        updated: 0,
+                        skipped_existing: 0,
+                        message: "Invalid site domain".to_owned(),
+                        can_undo: self.undo_state.is_some(),
+                    };
+                }
+            }
+        } else {
+            raw_id.to_owned()
+        };
         if app_id.is_empty() {
             return ActionResult {
                 updated: 0,
@@ -1267,7 +2672,9 @@ impl SwitchEngine {
                 can_undo: self.undo_state.is_some(),
             };
         }
-        let app_name = if app.name.trim().is_empty() {
+        let app_name = if let Some(host) = site_host_from_key(&app_id) {
+            host
+        } else if app.name.trim().is_empty() {
             app_id.clone()
         } else {
             app.name.trim().to_owned()
@@ -1304,6 +2711,10 @@ impl SwitchEngine {
         self.config.apps.insert(app_id.clone(), entry);
         if let Some(input_id) = normalized_input {
             self.apply_rule_and_reset_if_conflicting(&app_id, input_id.clone());
+            self.invalidate_parked_site_context_for_key(&app_id);
+            if self.is_self_app_active() {
+                self.self_app_modified_rule_keys.insert(app_id.clone());
+            }
             self.clear_pending_for_app(&app_id);
             self.record_rule_revision(&app_id, Some(input_id));
         }
@@ -1353,9 +2764,14 @@ impl SwitchEngine {
                 }
             }
             if rule_changed {
+                self.invalidate_parked_site_context_for_key(&app_id);
+                if self.is_self_app_active() {
+                    self.self_app_modified_rule_keys.insert(app_id.clone());
+                }
                 self.record_rule_revision(&app_id, snapshot.previous_rule);
             }
         }
+        self.prune_orphan_site_apps();
         self.bump_revision();
         ActionResult {
             updated: 1,
@@ -1380,7 +2796,7 @@ impl SwitchEngine {
         } else {
             self.current_visit
                 .as_ref()
-                .map(|visit| visit.app.id.as_str())
+                .map(|visit| visit.target_key.as_str())
         };
 
         let mut merged_apps = self.discovered_apps.clone();
@@ -1408,7 +2824,7 @@ impl SwitchEngine {
                     app_id.clone(),
                     AppEntry {
                         id: app_id.clone(),
-                        name: app_id.clone(),
+                        name: site_host_from_key(app_id).unwrap_or_else(|| app_id.clone()),
                         use_count: 0,
                         last_used_ms: 0,
                         icon_uri: None,
@@ -1427,9 +2843,19 @@ impl SwitchEngine {
                 let total_samples = stats.map(|value| value.total).unwrap_or(0);
                 let last_seen_ms = stats.map(|value| value.last_seen_ms).unwrap_or(0);
                 let effective_last_used_ms = entry.last_used_ms.max(last_seen_ms);
+                let is_site = is_site_key(&entry.id);
                 let row = AppRowSnapshot {
                     id: entry.id.clone(),
-                    name: entry.name.clone(),
+                    name: if is_site {
+                        site_host_from_key(&entry.id).unwrap_or_else(|| entry.name.clone())
+                    } else {
+                        entry.name.clone()
+                    },
+                    kind: if is_site {
+                        TargetKind::Site
+                    } else {
+                        TargetKind::App
+                    },
                     icon_uri: normalized_icon_uri(entry.icon_uri.as_deref()),
                     configured_input_id,
                     recommended_input_id: recommended.as_ref().map(|(id, _)| id.clone()),
@@ -1438,7 +2864,7 @@ impl SwitchEngine {
                     total_samples,
                     last_seen_ms,
                     is_active: active_app_id == Some(entry.id.as_str()),
-                    is_running: entry.is_running,
+                    is_running: if is_site { false } else { entry.is_running },
                 };
                 (row, effective_last_used_ms, entry.last_used_ms)
             })
@@ -1507,7 +2933,16 @@ impl SwitchEngine {
             active_app: if self.is_self_app_active() {
                 None
             } else {
-                self.current_visit.as_ref().map(|visit| visit.app.clone())
+                self.current_visit
+                    .as_ref()
+                    .map(|visit| visit.physical_app.clone())
+            },
+            active_target_id: if self.is_self_app_active() {
+                None
+            } else {
+                self.current_visit
+                    .as_ref()
+                    .map(|visit| visit.target_key.clone())
             },
             input_sources: self.input_sources.clone(),
             rows,
@@ -1566,6 +3001,16 @@ impl SwitchEngine {
     }
 
     fn resolve_config_entry(&self, app_id: &str, fallback_name: &str) -> AppEntry {
+        if let Some(host) = site_host_from_key(app_id) {
+            return AppEntry {
+                id: app_id.to_owned(),
+                name: host,
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri: None,
+                is_running: false,
+            };
+        }
         if let Some(existing) = self.config.apps.get(app_id) {
             let mut entry = existing.clone();
             entry.is_running = false;
@@ -3821,22 +5266,22 @@ mod tests {
             assert_eq!(enter.target_input.as_deref(), Some(zh));
             assert!(!engine.on_programmatic_input_source_sync(Some(zh.into()), 1_001, true));
             if explicit_prior {
-                assert!(!engine.on_input_source_changed(Some(en.into()), 1_040));
-                assert!(!engine.on_key_event(char_key(), None, 1_055));
-                assert!(!engine.on_input_source_changed(Some(zh.into()), 1_070));
+                assert!(!engine.on_input_source_changed(Some(en.into()), 2_040));
+                assert!(!engine.on_key_event(char_key(), None, 2_055));
+                assert!(!engine.on_input_source_changed(Some(zh.into()), 2_070));
             }
-            assert!(!engine.on_key_event(char_key(), None, 1_100));
-            assert!(!engine.on_key_event(char_key(), None, 1_150));
+            assert!(!engine.on_key_event(char_key(), None, 2_100));
+            assert!(!engine.on_key_event(char_key(), None, 2_150));
 
-            engine.on_app_activated(app(self_id, "SwitchInput"), 1_500);
-            let returned = engine.on_app_activated(app(wechat, "WeChat"), 2_000);
+            engine.on_app_activated(app(self_id, "SwitchInput"), 2_500);
+            let returned = engine.on_app_activated(app(wechat, "WeChat"), 3_000);
             assert!(!returned.stats_recorded);
             assert_eq!(returned.target_input.as_deref(), Some(zh));
 
-            assert!(engine.on_programmatic_input_source_sync(Some(en.into()), 2_001, false));
+            assert!(engine.on_programmatic_input_source_sync(Some(en.into()), 3_001, false));
             assert_eq!(engine.current_input_id(), Some(en));
-            assert!(!engine.on_input_source_changed(Some(en.into()), 2_300));
-            assert!(!engine.on_idle_tick(5_400));
+            assert!(!engine.on_input_source_changed(Some(en.into()), 3_300));
+            assert!(!engine.on_idle_tick(6_400));
             assert_eq!(
                 engine.config().stats[wechat]
                     .samples
@@ -3889,5 +5334,702 @@ mod tests {
                 explicit: true,
             }]
         );
+    }
+
+    fn site_event(
+        browser_app_id: &str,
+        instance_id: &str,
+        seq: u64,
+        ts: u64,
+        window_id: i64,
+        tab_id: Option<i64>,
+        window_count: u32,
+        window_focused: bool,
+        page_focused: Option<bool>,
+        host: Option<&str>,
+    ) -> BrowserSiteEvent {
+        BrowserSiteEvent {
+            browser_app_id: browser_app_id.into(),
+            instance_id: instance_id.into(),
+            seq,
+            ts,
+            window_id,
+            tab_id,
+            window_count,
+            window_focused,
+            page_focused,
+            host: host.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn site_rule_hierarchy_and_unknown_focus_degradation() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+        engine.set_rule("site:docs.feishu.cn", Some(en.into()));
+
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+
+        let parent_hit = engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 1_010, 1, Some(10), 1, true, Some(true), Some("www.chat.feishu.cn")),
+            None,
+            1_010,
+        );
+        assert_eq!(parent_hit.target_input.as_deref(), Some(zh));
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 1_020));
+
+        let exact_hit = engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 2, 1_100, 1, Some(10), 1, true, Some(true), Some("docs.feishu.cn")),
+            None,
+            1_100,
+        );
+        assert_eq!(exact_hit.target_input.as_deref(), Some(en));
+        assert!(!engine.on_input_source_changed(Some(en.into()), 1_110));
+
+        let ip_fallback = engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 3, 1_500, 1, Some(11), 1, true, Some(true), Some("127.0.0.1")),
+            None,
+            1_500,
+        );
+        assert_eq!(ip_fallback.target_input.as_deref(), Some(en));
+
+        let back_to_parent = engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 4, 2_000, 1, Some(12), 1, true, Some(true), Some("mail.feishu.cn")),
+            None,
+            2_000,
+        );
+        assert_eq!(back_to_parent.target_input.as_deref(), Some(zh));
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 2_010));
+
+        let hold_unknown = engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 5, 2_100, 1, Some(12), 1, true, None, Some("mail.feishu.cn")),
+            None,
+            2_100,
+        );
+        assert_eq!(hold_unknown.target_input, None);
+        assert_eq!(engine.next_deadline_ms(), Some(2_250));
+
+        assert!(engine.poll_deadlines(2_399).is_none());
+        let degraded = engine.poll_deadlines(2_400).expect("unknown focus should degrade at 300ms");
+        assert_eq!(degraded.target_input.as_deref(), Some(en));
+    }
+
+    #[test]
+    fn stale_and_multi_instance_browser_events_respect_ts_and_seq() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "p1", 2, 1_100, 1, Some(1), 1, true, Some(true), Some("feishu.cn")),
+                    None,
+                    1_100,
+                )
+                .target_input
+                .as_deref(),
+            Some(zh)
+        );
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "p1", 2, 1_200, 1, Some(2), 1, true, Some(true), Some("github.com")),
+                    None,
+                    1_200,
+                )
+                .target_input,
+            None
+        );
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "p1", 5, 1_050, 1, Some(2), 1, true, Some(true), Some("github.com")),
+                    None,
+                    1_250,
+                )
+                .target_input,
+            None
+        );
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "p2", 1, 1_300, 2, Some(20), 1, true, Some(true), Some("github.com")),
+                    None,
+                    1_300,
+                )
+                .target_input
+                .as_deref(),
+            Some(en)
+        );
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "p1", 3, 1_350, 1, Some(1), 1, false, Some(true), Some("feishu.cn")),
+                    None,
+                    1_350,
+                )
+                .target_input,
+            None
+        );
+    }
+
+    #[test]
+    fn same_tab_blur_parks_and_restores_manual_override_and_invalidates_on_rule_change() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 1, 1_010, 1, Some(10), 1, true, Some(true), Some("feishu.cn")),
+                    None,
+                    1_010,
+                )
+                .target_input
+                .as_deref(),
+            Some(zh)
+        );
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 1_020));
+
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 2, 1_500, 1, Some(10), 1, true, Some(false), Some("feishu.cn")),
+                    None,
+                    1_500,
+                )
+                .target_input
+                .as_deref(),
+            Some(en)
+        );
+        assert!(!engine.on_input_source_changed(Some(en.into()), 1_510));
+
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 3, 1_700, 1, Some(10), 1, true, Some(true), Some("feishu.cn")),
+                    None,
+                    1_700,
+                )
+                .target_input
+                .as_deref(),
+            Some(zh)
+        );
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 1_710));
+
+        assert!(!engine.on_input_source_changed(Some(en.into()), 2_200));
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 4, 2_500, 1, Some(10), 1, true, Some(false), Some("feishu.cn")),
+                    None,
+                    2_500,
+                )
+                .target_input
+                .as_deref(),
+            Some(en)
+        );
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 5, 2_700, 1, Some(10), 1, true, Some(true), Some("feishu.cn")),
+                    None,
+                    2_700,
+                )
+                .target_input,
+            None
+        );
+
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 6, 3_200, 1, Some(10), 1, true, Some(false), Some("feishu.cn")),
+                    None,
+                    3_200,
+                )
+                .target_input
+                .as_deref(),
+            Some(en)
+        );
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+        engine.set_rule("site:feishu.cn", Some(en.into()));
+        engine.undo();
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 7, 3_500, 1, Some(10), 1, true, Some(true), Some("feishu.cn")),
+                    None,
+                    3_500,
+                )
+                .target_input
+                .as_deref(),
+            Some(zh)
+        );
+    }
+
+    #[test]
+    fn live_resume_promotion_and_self_app_pause_resume_for_browser() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let self_id = "com.switchinput.app";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), Some(self_id.into()));
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 1_010, 1, Some(1), 1, true, Some(true), Some("feishu.cn")),
+            None,
+            1_010,
+        );
+        engine.on_input_source_changed(Some(zh.into()), 1_020);
+        engine.poll_deadlines(1_200);
+
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 2, 1_300, 1, Some(1), 1, false, Some(false), Some("feishu.cn")),
+            None,
+            1_300,
+        );
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 1_340);
+        let back = engine.on_app_activated(app(chrome, "Chrome"), 2_000);
+        assert_eq!(back.target_input.as_deref(), Some(zh));
+        engine.on_input_source_changed(Some(zh.into()), 2_010);
+
+        engine.on_input_source_changed(Some(en.into()), 2_500);
+        engine.on_app_activated(app(self_id, "SwitchInput"), 3_000);
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 3, 3_050, 1, Some(1), 1, false, Some(false), Some("feishu.cn")),
+            None,
+            3_050,
+        );
+        let resume_unchanged = engine.on_app_activated(app(chrome, "Chrome"), 3_500);
+        assert_eq!(resume_unchanged.target_input, None);
+
+        engine.on_app_activated(app(self_id, "SwitchInput"), 4_000);
+        engine.set_rule("site:feishu.cn", Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+        let resume_modified = engine.on_app_activated(app(chrome, "Chrome"), 4_500);
+        assert_eq!(resume_modified.target_input.as_deref(), Some(zh));
+    }
+
+    #[test]
+    fn browser_resolving_50ms_window_resolve_timeout_and_cancel() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 900, 1, Some(1), 2, true, Some(true), Some("feishu.cn")),
+            None,
+            900,
+        );
+        let enter = engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        assert_eq!(enter.target_input, None);
+        assert_eq!(engine.next_deadline_ms(), Some(1_050));
+        let resolved = engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 2, 1_020, 2, Some(2), 2, true, Some(true), Some("feishu.cn")),
+            None,
+            1_020,
+        );
+        assert_eq!(resolved.target_input.as_deref(), Some(zh));
+
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 1_500);
+        assert_eq!(engine.on_app_activated(app(chrome, "Chrome"), 2_000).target_input, None);
+        assert!(engine.poll_deadlines(2_049).is_none());
+        let timed_out = engine.poll_deadlines(2_050).expect("resolving timeout should fallback");
+        assert_eq!(timed_out.target_input.as_deref(), Some(en));
+
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 2_500);
+        engine.on_app_activated(app(chrome, "Chrome"), 3_000);
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 3_010));
+        assert!(engine.poll_deadlines(3_100).is_none());
+        assert_eq!(engine.current_input_id(), Some(zh));
+
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 3_500);
+        engine.on_app_activated(app(chrome, "Chrome"), 4_000);
+        assert!(!engine.on_key_event(char_key(), None, 4_010));
+        assert!(engine.poll_deadlines(4_100).is_none());
+    }
+
+    #[test]
+    fn link_open_grace_blur_degrade_and_host_disconnect() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:a.example.com", Some(zh.into()));
+        engine.set_rule("site:b.example.com", Some(en.into()));
+
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 1_050, 1, Some(1), 1, true, Some(true), Some("a.example.com")),
+            None,
+            1_050,
+        );
+        let link_open = engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 2, 1_200, 1, Some(2), 1, true, Some(true), Some("b.example.com")),
+            None,
+            1_200,
+        );
+        assert!(!link_open.stats_recorded);
+        assert_eq!(link_open.target_input.as_deref(), Some(en));
+        assert!(!engine.config().stats.contains_key("site:a.example.com"));
+
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 3, 2_000, 1, Some(3), 1, true, Some(true), Some("a.example.com")),
+            None,
+            2_000,
+        );
+        engine.on_input_source_changed(Some(zh.into()), 2_010);
+        assert_eq!(
+            engine
+                .on_browser_site_changed(
+                    site_event(chrome, "inst1", 4, 2_100, 1, Some(3), 1, false, Some(true), Some("a.example.com")),
+                    None,
+                    2_100,
+                )
+                .target_input,
+            None
+        );
+        assert!(engine.poll_deadlines(2_219).is_none());
+        let degraded = engine.poll_deadlines(2_220).expect("unextended blur should degrade at 120ms");
+        assert_eq!(degraded.target_input.as_deref(), Some(en));
+
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 5, 3_000, 1, Some(3), 1, true, Some(true), Some("a.example.com")),
+            None,
+            3_000,
+        );
+        engine.on_browser_host_disconnected(
+            BrowserHostDisconnect {
+                browser_app_id: chrome.into(),
+                instance_id: "inst1".into(),
+                browser_exited: false,
+            },
+            3_100,
+        );
+        assert!(engine.poll_deadlines(5_099).is_none());
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 5_000, 1, Some(3), 1, true, Some(true), Some("a.example.com")),
+            None,
+            5_000,
+        );
+        assert!(engine.poll_deadlines(5_200).is_none());
+
+        let exit_out = engine.on_browser_host_disconnected(
+            BrowserHostDisconnect {
+                browser_app_id: chrome.into(),
+                instance_id: "inst1".into(),
+                browser_exited: true,
+            },
+            5_500,
+        );
+        assert_eq!(exit_out.target_input.as_deref(), Some(en));
+    }
+
+    #[test]
+    fn causal_global_auto_switches_prune_and_block_late_callbacks() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule("app.a", Some(zh.into()));
+        engine.set_rule("app.b", Some(en.into()));
+
+        assert_eq!(engine.on_app_activated(app("app.a", "A"), 1_000).target_input.as_deref(), Some(zh));
+        assert_eq!(engine.recent_auto_switches.len(), 1);
+        assert_eq!(engine.on_app_activated(app("app.b", "B"), 1_050).target_input.as_deref(), Some(en));
+        assert_eq!(engine.recent_auto_switches.len(), 2);
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 1_060));
+        assert_eq!(engine.current_input_id(), Some(en));
+        assert_eq!(engine.recent_auto_switches.len(), 1);
+        assert!(!engine.on_input_source_changed(Some(en.into()), 1_070));
+        assert!(engine.recent_auto_switches.is_empty());
+
+        engine.set_rule("app.c", Some(zh.into()));
+        engine.on_app_activated(app("app.a", "A"), 2_000);
+        engine.on_app_activated(app("app.b", "B"), 2_010);
+        engine.on_app_activated(app("app.c", "C"), 2_020);
+        assert_eq!(engine.recent_auto_switches.len(), 3);
+
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 2_030));
+        assert_eq!(engine.current_input_id(), Some(en));
+        assert_eq!(engine.recent_auto_switches.len(), 2);
+
+        assert!(!engine.on_input_source_changed(Some(en.into()), 2_040));
+        assert_eq!(engine.recent_auto_switches.len(), 1);
+
+        assert!(!engine.on_input_source_changed(Some(zh.into()), 2_050));
+        assert_eq!(engine.current_input_id(), Some(zh));
+        assert!(engine.recent_auto_switches.is_empty());
+
+        engine.on_app_activated(app("app.a", "A"), 3_000);
+        assert!(engine.recent_auto_switches.is_empty());
+        engine.sync_input_sources(sample_sources(), Some(zh.into()));
+        engine.on_app_activated(app("app.b", "B"), 3_100);
+        engine.on_programmatic_input_source_sync_with_options(Some(en.into()), 3_105, true, false);
+        engine.on_app_activated(app("app.a", "A"), 3_110);
+        engine.on_programmatic_input_source_sync_with_options(Some(zh.into()), 3_115, true, true);
+        assert_eq!(engine.recent_auto_switches.len(), 1);
+        assert_eq!(engine.recent_auto_switches[0].target_input_id, zh);
+    }
+
+    #[test]
+    fn site_explicit_only_privacy_recommendation_and_snapshot_contract() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:parent.example.com", Some(en.into()));
+
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 1_010, 1, Some(1), 1, true, Some(true), Some("sub.parent.example.com")),
+            None,
+            1_010,
+        );
+        for offset in 0..8 {
+            assert!(!engine.on_key_event(char_key(), None, 1_100 + offset * 20));
+        }
+        assert!(!engine.on_idle_tick(5_000));
+        assert!(!engine.config().apps.contains_key("site:sub.parent.example.com"));
+        assert!(!engine.config().stats.contains_key("site:sub.parent.example.com"));
+
+        for i in 0..3 {
+            let base = 10_000 + i * 10_000;
+            let enter = engine.on_browser_site_changed(
+                site_event(chrome, "inst1", 10 + i * 2, base, 1, Some(10 + i as i64), 1, true, Some(true), Some("sub.parent.example.com")),
+                None,
+                base,
+            );
+            if let Some(target) = enter.target_input {
+                engine.on_programmatic_input_source_sync(Some(target.clone()), base + 5, true);
+                assert!(!engine.on_input_source_changed(Some(target), base + 10));
+            }
+            assert!(!engine.on_input_source_changed(Some(zh.into()), base + 100));
+            assert!(!engine.on_key_event(char_key(), None, base + 200));
+            assert!(engine.on_idle_tick(base + 3_500));
+        }
+        assert_eq!(
+            engine.config().stats["site:sub.parent.example.com"]
+                .last_browser_app_id
+                .as_deref(),
+            Some(chrome)
+        );
+        assert_eq!(
+            engine.recommended_input_for("site:sub.parent.example.com"),
+            Some((zh.into(), 3))
+        );
+
+        let apply_result = engine.apply_recommended_all();
+        assert_eq!(apply_result.updated, 0);
+        assert!(!engine.config().rules.contains_key("site:sub.parent.example.com"));
+
+        let mut fallback_same = InputPreferenceStats::default();
+        for _ in 0..4 {
+            fallback_same.record_preference(en, true, 1);
+        }
+        fallback_same.last_browser_app_id = Some(chrome.into());
+        engine.config.stats.insert("site:same.parent.example.com".into(), fallback_same);
+        assert_eq!(engine.recommended_input_for("site:same.parent.example.com"), None);
+
+        engine.add_app(
+            AppEntry {
+                id: "site:WWW.Added.COM.".into(),
+                name: "Page Title Should Be Ignored".into(),
+                use_count: 0,
+                last_used_ms: 0,
+                icon_uri: None,
+                is_running: true,
+            },
+            Some(zh.into()),
+        );
+        assert_eq!(engine.config().apps["site:added.com"].name, "added.com");
+        assert!(!engine.config().apps["site:added.com"].is_running);
+
+        let snap = engine.snapshot(
+            permission(),
+            true,
+            SyncRuntimeState::Idle,
+            None,
+            None,
+            SyncSecretsPresence::default(),
+        );
+        assert_eq!(snap.active_app.as_ref().map(|a| a.id.as_str()), Some(chrome));
+        assert_eq!(snap.active_target_id.as_deref(), Some("site:sub.parent.example.com"));
+        let site_row = snap.rows.iter().find(|r| r.id == "site:sub.parent.example.com").unwrap();
+        assert_eq!(site_row.kind, TargetKind::Site);
+        assert!(site_row.is_active);
+        assert!(!site_row.is_running);
+        let chrome_row = snap.rows.iter().find(|r| r.id == chrome).unwrap();
+        assert_eq!(chrome_row.kind, TargetKind::App);
+        assert!(!chrome_row.is_active);
+
+        engine.set_rule("site:added.com", None);
+        assert!(!engine.config().apps.contains_key("site:added.com"));
+    }
+
+    #[test]
+    fn dual_file_sync_filters_keys_gates_schema_and_prunes_tombstone_orphans() {
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.set_rule("com.google.Chrome", Some("ime.en".into()));
+        engine.set_rule("site:feishu.cn", Some("ime.zh".into()));
+        engine.set_rule("site:remove.example.com", Some("ime.zh".into()));
+
+        let apps_export = engine.export_sync_document("macos");
+        assert!(apps_export.rules.contains_key("com.google.Chrome"));
+        assert!(!apps_export.rules.contains_key("site:feishu.cn"));
+
+        let sites_export = engine.export_sites_sync_document("macos");
+        assert_eq!(sites_export.schema_version, 1);
+        assert!(!sites_export.rules.contains_key("com.google.Chrome"));
+        assert_eq!(sites_export.rules["site:feishu.cn"].app_name, "feishu.cn");
+
+        let future_doc = SyncDocument {
+            schema_version: 2,
+            platform: "macos".into(),
+            rules: BTreeMap::new(),
+        };
+        assert!(engine.merge_sync_document(&future_doc, "macos", 10_000).is_err());
+        assert!(engine.merge_sites_sync_document(&future_doc, "macos", 10_000).is_err());
+
+        let zero_doc = SyncDocument {
+            schema_version: 0,
+            platform: "macos".into(),
+            rules: BTreeMap::new(),
+        };
+        assert!(engine.merge_sync_document(&zero_doc, "macos", 10_000).is_err());
+        assert!(engine.merge_sites_sync_document(&zero_doc, "macos", 10_000).is_err());
+
+        let remote_sites = SyncDocument {
+            schema_version: 1,
+            platform: "macos".into(),
+            rules: BTreeMap::from([
+                (
+                    "site:remove.example.com".into(),
+                    RuleRevision {
+                        input_id: None,
+                        app_name: "Evil Page Title".into(),
+                        updated_at_ms: u64::MAX - 5,
+                        updated_by: "other".into(),
+                    },
+                ),
+                (
+                    "site:WWW.Notion.so".into(),
+                    RuleRevision {
+                        input_id: Some("ime.en".into()),
+                        app_name: "Bad Title".into(),
+                        updated_at_ms: u64::MAX - 5,
+                        updated_by: "other".into(),
+                    },
+                ),
+                (
+                    "com.ignored.App".into(),
+                    RuleRevision {
+                        input_id: Some("ime.zh".into()),
+                        app_name: "Ignored".into(),
+                        updated_at_ms: u64::MAX - 5,
+                        updated_by: "other".into(),
+                    },
+                ),
+            ]),
+        };
+        let (changed, _) = engine
+            .merge_sites_sync_document(&remote_sites, "macos", 10_000)
+            .unwrap();
+        assert!(changed);
+        assert!(!engine.config().rules.contains_key("site:remove.example.com"));
+        assert!(!engine.config().apps.contains_key("site:remove.example.com"));
+        assert_eq!(engine.config().rules["site:notion.so"], "ime.en");
+        assert_eq!(engine.config().apps["site:notion.so"].name, "notion.so");
+        assert!(!engine.config().rules.contains_key("com.ignored.App"));
+    }
+
+    #[test]
+    fn review_edge_cases_resume_promotion_self_app_scope_and_parked_invalidation() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let self_id = "com.switchinput.app";
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), Some(self_id.into()));
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:WWW.FeiShu.CN.", Some(zh.into()));
+        assert_eq!(engine.config().rules.get("site:feishu.cn").map(String::as_str), Some(zh));
+        assert!(!engine.config().rules.contains_key("site:WWW.FeiShu.CN."));
+
+        engine.on_app_activated(app(chrome, "Chrome"), 1_000);
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 1_010, 1, Some(1), 1, true, Some(true), Some("feishu.cn")),
+            None,
+            1_010,
+        );
+        engine.on_input_source_changed(Some(zh.into()), 1_020);
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 2, 1_050, 1, Some(1), 1, true, Some(true), Some("github.com")),
+            None,
+            1_050,
+        );
+        engine.on_input_source_changed(Some(en.into()), 1_060);
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 3, 1_300, 1, Some(1), 1, false, Some(false), Some("github.com")),
+            None,
+            1_300,
+        );
+        engine.on_app_activated(app("com.microsoft.VSCode", "VS Code"), 1_310);
+        let back = engine.on_app_activated(app(chrome, "Chrome"), 2_000);
+        assert_eq!(back.target_input.as_deref(), Some(en));
+
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 4, 2_100, 1, Some(10), 1, true, Some(true), Some("feishu.cn")),
+            None,
+            2_100,
+        );
+        engine.on_input_source_changed(Some(zh.into()), 2_110);
+        engine.on_input_source_changed(Some(en.into()), 2_200);
+        engine.on_app_activated(app(self_id, "SwitchInput"), 2_500);
+        engine.set_rule("com.microsoft.VSCode", Some(en.into()));
+        let resumed = engine.on_app_activated(app(chrome, "Chrome"), 2_800);
+        assert_eq!(resumed.target_input, None);
+
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 5, 3_000, 1, Some(10), 1, true, Some(false), Some("feishu.cn")),
+            None,
+            3_000,
+        );
+        assert!(engine.parked_site_context.is_some());
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 6, 3_100, 1, Some(10), 1, true, Some(false), Some("github.com")),
+            None,
+            3_100,
+        );
+        assert!(engine.parked_site_context.is_none());
     }
 }
