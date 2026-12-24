@@ -8,61 +8,18 @@
   </head>
   <body>
     <div class="popup-shell">
-      <header class="popup-header">
-        <div class="search-group" id="search-group">
-          <svg
-            class="search-icon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <circle cx="11" cy="11" r="8"></circle>
-            <path d="m21 21-4.3-4.3"></path>
-          </svg>
-          <input
-            id="search-input"
-            class="search-input"
-            type="text"
-            placeholder="Search sites"
-            autocomplete="off"
-            spellcheck="false"
-            aria-label="Search sites"
-          />
-          <button
-            id="clear-search-btn"
-            class="clear-search-btn"
-            type="button"
-            aria-label="Clear search"
-            hidden
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M18 6 6 18"></path>
-              <path d="m6 6 12 12"></path>
-            </svg>
-          </button>
-        </div>
+      <div id="apply-bar" class="apply-bar" hidden>
         <button id="apply-btn" class="apply-btn" type="button" hidden></button>
-      </header>
-
-      <main class="popup-body">
-        <div id="inline-error" class="inline-error" role="alert" hidden></div>
-        <section class="card" aria-label="Website input source rules">
-          <div id="site-list" class="site-list" role="list" hidden></div>
-          <div id="state-panel" class="state-panel" hidden></div>
-        </section>
-      </main>
+      </div>
+      <div id="inline-error" class="inline-error" role="alert" hidden></div>
+      <div
+        id="site-list"
+        class="site-list"
+        role="list"
+        aria-label="Website input source rules"
+        hidden
+      ></div>
+      <div id="state-panel" class="state-panel" hidden></div>
     </div>
     <script type="module" src="popup.js"></script>
   </body>

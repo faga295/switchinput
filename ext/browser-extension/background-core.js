@@ -109,6 +109,8 @@ export function createBackgroundController(api, options = {}) {
   const reconnectBackoffMs = options.reconnectBackoffMs || RECONNECT_BACKOFF_MS;
   const healthyResetMs = options.healthyResetMs ?? HEALTHY_RESET_MS;
   const windowIdNone = api?.windows?.WINDOW_ID_NONE ?? -1;
+  const extractFaviconBase64 =
+    typeof options.extractFaviconBase64 === "function" ? options.extractFaviconBase64 : null;
 
   let disposed = false;
   let started = false;
@@ -138,6 +140,8 @@ export function createBackgroundController(api, options = {}) {
 
   const activeTabByWindow = new Map();
   const tabStates = new Map();
+  const uploadedIconByHost = new Map();
+  const inFlightIconHosts = new Set();
   const cleanups = [];
 
   let lastState = null;
@@ -363,7 +367,8 @@ export function createBackgroundController(api, options = {}) {
         return { ok: false, error: "Disconnected from SwitchInput" };
       }
     }
-    if (!activePort && !permanentlyDisconnected) {
+    if (!activePort) {
+      permanentlyDisconnected = false;
       connectPort(true);
     }
     if (!activePort) {
@@ -605,6 +610,52 @@ export function createBackgroundController(api, options = {}) {
     }
   }
 
+  async function maybeCacheActiveTabIcon(tab) {
+    if (
+      disposed ||
+      !activePort ||
+      permanentlyDisconnected ||
+      !extractFaviconBase64 ||
+      !tab ||
+      tab.incognito
+    ) {
+      return;
+    }
+    const host = extractHostFromTab(tab);
+    const tabUrl = getTabRawUrl(tab);
+    const favIconUrl = typeof tab.favIconUrl === "string" ? tab.favIconUrl.trim() : "";
+    if (!host || !favIconUrl) {
+      return;
+    }
+    if (uploadedIconByHost.get(host) === favIconUrl || inFlightIconHosts.has(host)) {
+      return;
+    }
+    inFlightIconHosts.add(host);
+    try {
+      const base64 = await extractFaviconBase64(host, tabUrl, favIconUrl);
+      if (
+        typeof base64 !== "string" ||
+        base64.length === 0 ||
+        disposed ||
+        !activePort ||
+        permanentlyDisconnected
+      ) {
+        return;
+      }
+      const res = await sendRpc("cache_site_icon", {
+        host,
+        png_base64: base64,
+      });
+      if (res?.ok) {
+        uploadedIconByHost.set(host, favIconUrl);
+      }
+    } catch {
+      // Never let favicon caching block tab tracking or throw unhandled rejections.
+    } finally {
+      inFlightIconHosts.delete(host);
+    }
+  }
+
   function queryAndEmitForTab(windowId, tab, win) {
     const tabId = tab.id;
     const host = win.incognito ? null : getActiveHost(tab);
@@ -627,6 +678,9 @@ export function createBackgroundController(api, options = {}) {
         host: null,
       });
       return;
+    }
+    if (!tab.incognito) {
+      void maybeCacheActiveTabIcon(tab);
     }
 
     const currentActivation = ++activationSeq;
@@ -866,10 +920,7 @@ export function createBackgroundController(api, options = {}) {
           host: tabState.host,
         });
       }
-      return;
-    }
-
-    if (changeInfo.url !== undefined || nextHost !== prevHost) {
+    } else if (changeInfo.url !== undefined || nextHost !== prevHost) {
       tabState.lastUrl = nextUrl;
       tabState.host = nextHost;
       if (isIncognito || nextHost === null) {
@@ -886,6 +937,20 @@ export function createBackgroundController(api, options = {}) {
           host: tabState.host,
         });
       }
+    }
+
+    if (
+      tab &&
+      !isIncognito &&
+      tab.windowId != null &&
+      isCurrentActiveTab(tab.windowId, tabId) &&
+      (changeInfo.favIconUrl || changeInfo.status === "complete")
+    ) {
+      const effectiveTab =
+        typeof changeInfo.favIconUrl === "string" && changeInfo.favIconUrl !== tab.favIconUrl
+          ? { ...tab, favIconUrl: changeInfo.favIconUrl }
+          : tab;
+      void maybeCacheActiveTabIcon(effectiveTab);
     }
   }
 

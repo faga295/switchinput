@@ -179,17 +179,53 @@ function createMockApi({
 test("manifests configure popup action and Chromium-only favicon permission", () => {
   const chromium = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
   const firefox = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.firefox.json"), "utf8"));
+  const expectedIcons = {
+    16: "icons/icon-16.png",
+    32: "icons/icon-32.png",
+    48: "icons/icon-48.png",
+    128: "icons/icon-128.png",
+  };
+  const expectedDefaultIcon = {
+    16: "icons/icon-16.png",
+    32: "icons/icon-32.png",
+  };
 
+  assert.deepEqual(chromium.icons, expectedIcons);
+  assert.deepEqual(firefox.icons, expectedIcons);
   assert.deepEqual(chromium.action, {
     default_popup: "popup.html",
     default_title: "SwitchInput",
+    default_icon: expectedDefaultIcon,
   });
   assert.deepEqual(firefox.action, {
     default_popup: "popup.html",
     default_title: "SwitchInput",
+    default_icon: expectedDefaultIcon,
   });
   assert.equal(chromium.permissions.includes("favicon"), true);
   assert.equal(firefox.permissions.includes("favicon"), false);
+
+  const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  for (const relPath of Object.values(expectedIcons)) {
+    const filePath = path.join(EXT_DIR, relPath);
+    assert.equal(fs.existsSync(filePath), true, `missing icon file: ${relPath}`);
+    const header = fs.readFileSync(filePath).subarray(0, 4);
+    assert.deepEqual(header, pngSignature, `invalid PNG signature: ${relPath}`);
+  }
+});
+
+test("popup.html uses minimal edge-to-edge list without search or card wrappers", () => {
+  const html = fs.readFileSync(path.join(EXT_DIR, "popup.html"), "utf8");
+
+  assert.equal(html.includes("search-input"), false);
+  assert.equal(html.includes("popup-header"), false);
+  assert.equal(html.includes('class="card"'), false);
+
+  assert.equal(html.includes('id="site-list"'), true);
+  assert.equal(html.includes('id="state-panel"'), true);
+  assert.equal(html.includes('id="apply-bar"'), true);
+  assert.equal(html.includes('id="apply-btn"'), true);
+  assert.equal(html.includes('id="inline-error"'), true);
 });
 
 test("badgeGlyph matches SwitchInput Desktop rules", () => {
@@ -585,4 +621,263 @@ test("popup_rpc waits for storage config before connecting native host", async (
   assert.equal((await rpcPromise).ok, true);
 
   controller.dispose();
+});
+
+test("explicit popup sendRpc clears permanentlyDisconnected and reconnects", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi();
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    randomId: () => "retry-inst",
+  });
+  await controller.start();
+  assert.equal(mock.ports.length, 1);
+
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(controller.getState().permanentlyDisconnected, true);
+
+  const rpcPromise = controller.sendRpc("get_sites_snapshot", { active_host: "example.com" });
+  await flushMicrotasks();
+  assert.equal(mock.ports.length, 2);
+  assert.equal(controller.getState().permanentlyDisconnected, false);
+  mock.ports[1].triggerMessage({
+    req_id: "r1",
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+  assert.equal((await rpcPromise).ok, true);
+
+  controller.dispose();
+});
+
+test("background-core caches active non-incognito favicons on load and onUpdated with deduping", async () => {
+  const clock = createFakeClock();
+  const extracted = [];
+  const mock = createMockApi({
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://new-site.example/page" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    randomId: () => "icon-inst",
+    extractFaviconBase64: async (host, tabUrl, favIconUrl) => {
+      extracted.push({ host, tabUrl, favIconUrl });
+      return `png-${extracted.length}`;
+    },
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  // Active tab without favIconUrl does not cache yet
+  assert.equal(extracted.length, 0);
+  assert.equal(mock.sentFrames.filter((msg) => msg.rpc === "cache_site_icon").length, 0);
+
+  // favIconUrl update without url change triggers caching
+  mock.api.tabs.onUpdated.emit(
+    10,
+    { favIconUrl: "https://new-site.example/favicon-1.ico" },
+    { id: 10, windowId: 1, active: true, url: "https://new-site.example/page" }
+  );
+  await flushMicrotasks();
+  assert.deepEqual(extracted, [
+    {
+      host: "new-site.example",
+      tabUrl: "https://new-site.example/page",
+      favIconUrl: "https://new-site.example/favicon-1.ico",
+    },
+  ]);
+  const firstCacheRpc = mock.sentFrames.find((msg) => msg.rpc === "cache_site_icon");
+  assert.ok(firstCacheRpc);
+  assert.deepEqual(firstCacheRpc.params, { host: "new-site.example", png_base64: "png-1" });
+  mock.ports[0].triggerMessage({ req_id: firstCacheRpc.req_id, ok: true, data: {} });
+  await flushMicrotasks();
+
+  // Identical (host, favIconUrl) is deduplicated even on status complete
+  mock.api.tabs.onUpdated.emit(
+    10,
+    { status: "complete", favIconUrl: "https://new-site.example/favicon-1.ico" },
+    {
+      id: 10,
+      windowId: 1,
+      active: true,
+      url: "https://new-site.example/page",
+      favIconUrl: "https://new-site.example/favicon-1.ico",
+    }
+  );
+  await flushMicrotasks();
+  assert.equal(extracted.length, 1);
+  assert.equal(mock.sentFrames.filter((msg) => msg.rpc === "cache_site_icon").length, 1);
+
+  // Changed favIconUrl re-uploads
+  mock.api.tabs.onUpdated.emit(
+    10,
+    { favIconUrl: "https://new-site.example/favicon-2.png" },
+    {
+      id: 10,
+      windowId: 1,
+      active: true,
+      url: "https://new-site.example/page",
+      favIconUrl: "https://new-site.example/favicon-2.png",
+    }
+  );
+  await flushMicrotasks();
+  assert.equal(extracted.length, 2);
+  const secondCacheRpc = mock.sentFrames.filter((msg) => msg.rpc === "cache_site_icon")[1];
+  assert.deepEqual(secondCacheRpc.params, { host: "new-site.example", png_base64: "png-2" });
+  mock.ports[0].triggerMessage({ req_id: secondCacheRpc.req_id, ok: true, data: {} });
+  await flushMicrotasks();
+
+  // Incognito tab update never extracts or uploads
+  mock.api.tabs.onUpdated.emit(
+    10,
+    { favIconUrl: "https://secret.example/favicon.ico" },
+    {
+      id: 10,
+      windowId: 1,
+      active: true,
+      incognito: true,
+      url: "https://secret.example/",
+      favIconUrl: "https://secret.example/favicon.ico",
+    }
+  );
+  await flushMicrotasks();
+  assert.equal(extracted.length, 2);
+  assert.equal(mock.sentFrames.filter((msg) => msg.rpc === "cache_site_icon").length, 2);
+
+  controller.dispose();
+});
+
+test("background-core caches favicon immediately on initial active tab and skips incognito window", async () => {
+  const clock = createFakeClock();
+  const extracted = [];
+  const mock = createMockApi({
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [
+      {
+        id: 11,
+        windowId: 1,
+        active: true,
+        url: "https://ready.example/",
+        favIconUrl: "https://ready.example/icon.png",
+      },
+    ],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    randomId: () => "icon-init",
+    extractFaviconBase64: async (host, tabUrl, favIconUrl) => {
+      extracted.push({ host, tabUrl, favIconUrl });
+      return "init-png";
+    },
+  });
+  await controller.start();
+  await flushMicrotasks();
+  assert.deepEqual(extracted, [
+    {
+      host: "ready.example",
+      tabUrl: "https://ready.example/",
+      favIconUrl: "https://ready.example/icon.png",
+    },
+  ]);
+  assert.equal(mock.sentFrames.filter((msg) => msg.rpc === "cache_site_icon").length, 1);
+  controller.dispose();
+
+  const incExtracted = [];
+  const incMock = createMockApi({
+    windows: [{ id: 2, type: "normal", focused: true, incognito: true }],
+    tabs: [
+      {
+        id: 22,
+        windowId: 2,
+        active: true,
+        incognito: true,
+        url: "https://private.example/",
+        favIconUrl: "https://private.example/icon.png",
+      },
+    ],
+  });
+  const incController = createBackgroundController(incMock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    randomId: () => "icon-inc",
+    extractFaviconBase64: async (host) => {
+      incExtracted.push(host);
+      return "should-not-upload";
+    },
+  });
+  await incController.start();
+  await flushMicrotasks();
+  assert.equal(incExtracted.length, 0);
+  assert.equal(incMock.sentFrames.filter((msg) => msg.rpc === "cache_site_icon").length, 0);
+  incController.dispose();
+});
+
+test("createPopupController uploads icon on load for unconfigured active site absent from site_rows", async () => {
+  const calls = [];
+  const extracted = [];
+  const controller = createPopupController({
+    getActiveTab: async () => ({
+      host: "www.unconfigured.example",
+      url: "https://www.unconfigured.example/docs",
+      favIconUrl: "https://www.unconfigured.example/favicon.ico",
+    }),
+    extractLocalIconBase64: async (host, favIconUrl, tabUrl) => {
+      extracted.push({ host, favIconUrl, tabUrl });
+      return "unconfigured-png";
+    },
+    rpc: async (method, params) => {
+      calls.push({ method, params });
+      if (method === "get_sites_snapshot") {
+        return {
+          ok: true,
+          data: {
+            input_sources: [{ id: "abc", name: "ABC", short_label: "ABC", icon_uri: null }],
+            site_rows: [
+              {
+                id: "site:cached.example",
+                name: "cached.example",
+                kind: "site",
+                icon_uri: "data:image/png;base64,AAAA",
+                configured_input_id: "abc",
+                recommended_input_id: null,
+              },
+            ],
+            pending_site_recommend_count: 0,
+            active_site_host: "unconfigured.example",
+          },
+        };
+      }
+      if (method === "cache_site_icon") {
+        return { ok: true, data: {} };
+      }
+      return { ok: false, error: "Unknown RPC" };
+    },
+  });
+
+  await controller.load();
+  await flushMicrotasks();
+
+  assert.deepEqual(extracted, [
+    {
+      host: "unconfigured.example",
+      favIconUrl: "https://www.unconfigured.example/favicon.ico",
+      tabUrl: "https://www.unconfigured.example/docs",
+    },
+  ]);
+  assert.deepEqual(
+    calls.filter((call) => call.method === "cache_site_icon"),
+    [
+      {
+        method: "cache_site_icon",
+        params: { host: "unconfigured.example", png_base64: "unconfigured-png" },
+      },
+    ]
+  );
 });

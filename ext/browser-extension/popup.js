@@ -235,9 +235,6 @@ function createSvgIcon(kind) {
     append("path", { d: "M3.6 15h16.8" });
     append("path", { d: "M12 3a14 14 0 0 1 0 18" });
     append("path", { d: "M12 3a14 14 0 0 0 0 18" });
-  } else if (kind === "search") {
-    append("circle", { cx: "11", cy: "11", r: "8" });
-    append("path", { d: "m21 21-4.3-4.3" });
   } else {
     append("circle", { cx: "12", cy: "12", r: "9" });
     append("path", { d: "M12 8v4" });
@@ -280,8 +277,7 @@ function createSiteIconElement(row, state) {
   return wrapper;
 }
 
-const searchInput = document.getElementById("search-input");
-const clearSearchBtn = document.getElementById("clear-search-btn");
+const applyBar = document.getElementById("apply-bar");
 const applyBtn = document.getElementById("apply-btn");
 const inlineError = document.getElementById("inline-error");
 const siteList = document.getElementById("site-list");
@@ -410,14 +406,13 @@ function renderRow(row, sources, state) {
 }
 
 function render(state) {
-  clearSearchBtn.hidden = state.query.length === 0;
   const recommendCount = state.snapshot?.pending_site_recommend_count ?? 0;
-  if (state.status === "ready" && recommendCount > 0) {
-    applyBtn.hidden = false;
+  const showApply = state.status === "ready" && recommendCount > 0;
+  applyBar.hidden = !showApply;
+  applyBtn.hidden = !showApply;
+  if (showApply) {
     applyBtn.disabled = state.busy;
     applyBtn.textContent = `Apply (${recommendCount})`;
-  } else {
-    applyBtn.hidden = true;
   }
 
   if (state.status === "ready" && state.error) {
@@ -451,13 +446,10 @@ function render(state) {
 
   const rows = state.rows;
   if (rows.length === 0) {
-    const hasQuery = state.query.trim().length > 0;
     renderStatePanel({
-      iconKind: hasQuery ? "search" : "globe",
-      title: hasQuery ? "No matching sites" : "No sites yet",
-      description: hasQuery
-        ? "Try a different keyword or clear the search."
-        : "Visit a website to configure its input source.",
+      iconKind: "globe",
+      title: "No sites yet",
+      description: "Visit a website to configure its input source.",
     });
     return;
   }
@@ -477,16 +469,6 @@ const controller = createPopupController({
   getActiveTab,
   extractLocalIconBase64,
   onChange: render,
-});
-
-searchInput.addEventListener("input", () => {
-  controller.setQuery(searchInput.value);
-});
-
-clearSearchBtn.addEventListener("click", () => {
-  searchInput.value = "";
-  controller.setQuery("");
-  searchInput.focus();
 });
 
 applyBtn.addEventListener("click", () => {

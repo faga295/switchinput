@@ -236,7 +236,7 @@ export function createPopupController(deps = {}) {
       return false;
     }
     const row = findSnapshotRow(canonical);
-    if (!row || row.icon_uri) {
+    if (row?.icon_uri) {
       return false;
     }
     attemptedIconHosts.add(canonical);
@@ -312,11 +312,7 @@ export function createPopupController(deps = {}) {
     const res = await refreshSnapshot();
     if (res?.ok && activeHost) {
       const activeRow = findSnapshotRow(activeHost);
-      if (
-        activeRow &&
-        !activeRow.icon_uri &&
-        (activeRow.configured_input_id || activeRow.recommended_input_id)
-      ) {
+      if (!activeRow || !activeRow.icon_uri) {
         void maybeUploadSiteIcon(activeHost);
       }
     }
