@@ -1,4 +1,4 @@
-import { extractHostFromTab, extractHostFromUrl } from "./domain.js";
+import { canonicalizeSiteHost, extractHostFromTab, extractHostFromUrl } from "./domain.js";
 
 export const HOST_NAME_RELEASE = "com.switchinput.host";
 export const HOST_NAME_DEV = "com.switchinput.host.dev";
@@ -10,9 +10,10 @@ export const WINDOW_NONE_COALESCE_MS = 15;
 export const TAB_QUERY_TIMEOUT_MS = 50;
 export const RPC_TIMEOUT_MS = 3000;
 export const RECONNECT_BACKOFF_MS = [250, 500, 1000, 2000, 5000];
+export const MAX_UPLOADED_ICON_CACHE = 16;
 const HEALTHY_RESET_MS = 1000;
 const MAX_STALE_DOC_IDS = 16;
-const PERMANENT_DISCONNECT_PATTERN = /not found/i;
+const MISSING_NATIVE_HOST_PATTERN = /not found|no such native application/i;
 
 export function resolveHostName(manifest, storageOverride) {
   if (storageOverride === HOST_NAME_RELEASE || storageOverride === HOST_NAME_DEV) {
@@ -211,6 +212,64 @@ export function createBackgroundController(api, options = {}) {
     }
   }
 
+  function replayPendingRpcs(port) {
+    for (const [reqId, entry] of Array.from(pendingRpcs.entries())) {
+      try {
+        port.postMessage({
+          req_id: reqId,
+          rpc: entry.rpc,
+          params: entry.params,
+        });
+      } catch {
+        pendingRpcs.delete(reqId);
+        cancelTimeout(entry.timer);
+        entry.resolve({ ok: false, error: "Disconnected from SwitchInput" });
+      }
+    }
+  }
+
+  function rememberUploadedIcon(host, favIconUrl) {
+    const canonicalHost = canonicalizeSiteHost(host);
+    if (!canonicalHost || !favIconUrl) {
+      return;
+    }
+    uploadedIconByHost.delete(canonicalHost);
+    uploadedIconByHost.set(canonicalHost, favIconUrl);
+    while (uploadedIconByHost.size > MAX_UPLOADED_ICON_CACHE) {
+      const oldestKey = uploadedIconByHost.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      uploadedIconByHost.delete(oldestKey);
+    }
+  }
+
+  function reconcileUploadedIconCacheAfterRpc(rpc, params, data) {
+    if (rpc === "set_site_rule" && !params?.input_id) {
+      const canonicalHost = canonicalizeSiteHost(params?.host);
+      if (canonicalHost) {
+        uploadedIconByHost.delete(canonicalHost);
+      }
+      return;
+    }
+    if (rpc === "get_sites_snapshot" && Array.isArray(data?.site_rows)) {
+      for (const row of data.site_rows) {
+        if (!row?.icon_uri) {
+          const rawHost =
+            (typeof row?.name === "string" && row.name.trim()) ||
+            (typeof row?.id === "string" && row.id.startsWith("site:")
+              ? row.id.slice("site:".length)
+              : null) ||
+            (typeof row?.host === "string" ? row.host : null);
+          const canonicalHost = canonicalizeSiteHost(rawHost);
+          if (canonicalHost) {
+            uploadedIconByHost.delete(canonicalHost);
+          }
+        }
+      }
+    }
+  }
+
   function handlePortMessage(message) {
     if (activePort && hostCandidateIndex === 0) {
       preferredHostSeen = true;
@@ -225,6 +284,7 @@ export function createBackgroundController(api, options = {}) {
     pendingRpcs.delete(message.req_id);
     cancelTimeout(entry.timer);
     if (message.ok === true) {
+      reconcileUploadedIconCacheAfterRpc(entry.rpc, entry.params, message.data);
       entry.resolve({ req_id: message.req_id, ok: true, data: message.data });
     } else {
       entry.resolve({
@@ -314,7 +374,11 @@ export function createBackgroundController(api, options = {}) {
       hostName = hostCandidates[hostCandidateIndex];
       clearReconnectTimer();
       connectPort(true);
-      return;
+      if (activePort) {
+        replayPendingRpcs(activePort);
+        return true;
+      }
+      return false;
     }
     permanentlyDisconnected = true;
     clearReconnectTimer();
@@ -322,6 +386,7 @@ export function createBackgroundController(api, options = {}) {
       loggedPermanentDisconnect = true;
       logger.warn("SwitchInput native host not found; halting reconnects:", message);
     }
+    return false;
   }
 
   function connectPort(isReconnect) {
@@ -336,7 +401,7 @@ export function createBackgroundController(api, options = {}) {
       port = api.runtime.connectNative(hostName);
     } catch (error) {
       const message = String(error?.message || error || "");
-      if (PERMANENT_DISCONNECT_PATTERN.test(message)) {
+      if (MISSING_NATIVE_HOST_PATTERN.test(message)) {
         handleHostNotFound(message);
         return;
       }
@@ -344,6 +409,7 @@ export function createBackgroundController(api, options = {}) {
       return;
     }
     activePort = port;
+    uploadedIconByHost.clear();
     clearHealthyTimer();
     healthyTimer = scheduleTimeout(() => {
       healthyTimer = null;
@@ -372,11 +438,14 @@ export function createBackgroundController(api, options = {}) {
         clearHealthyTimer();
         const errorMessage = getDisconnectErrorMessage(api, target);
         activePort = null;
-        settleAllPendingRpcs("Disconnected from SwitchInput");
-        if (PERMANENT_DISCONNECT_PATTERN.test(errorMessage)) {
-          handleHostNotFound(errorMessage);
+        if (MISSING_NATIVE_HOST_PATTERN.test(errorMessage)) {
+          const fellBack = handleHostNotFound(errorMessage);
+          if (!fellBack) {
+            settleAllPendingRpcs("Disconnected from SwitchInput");
+          }
           return;
         }
+        settleAllPendingRpcs("Disconnected from SwitchInput");
         if (hostCandidateIndex === 0) {
           preferredHostSeen = true;
         }
@@ -418,6 +487,7 @@ export function createBackgroundController(api, options = {}) {
     const reqId = `r${rpcSeq}`;
     rpcSeq += 1;
     const port = activePort;
+    const rpcParams = params && typeof params === "object" ? params : {};
     return new Promise((resolve) => {
       const timer = scheduleTimeout(() => {
         if (!pendingRpcs.has(reqId)) {
@@ -426,12 +496,12 @@ export function createBackgroundController(api, options = {}) {
         pendingRpcs.delete(reqId);
         resolve({ ok: false, error: "SwitchInput RPC timed out" });
       }, timeoutMs);
-      pendingRpcs.set(reqId, { resolve, timer });
+      pendingRpcs.set(reqId, { resolve, timer, rpc, params: rpcParams });
       try {
         port.postMessage({
           req_id: reqId,
           rpc,
-          params: params && typeof params === "object" ? params : {},
+          params: rpcParams,
         });
       } catch {
         pendingRpcs.delete(reqId);
@@ -679,7 +749,11 @@ export function createBackgroundController(api, options = {}) {
     if (!host || !favIconUrl) {
       return;
     }
-    if (uploadedIconByHost.get(host) === favIconUrl || inFlightIconHosts.has(host)) {
+    if (uploadedIconByHost.get(host) === favIconUrl) {
+      rememberUploadedIcon(host, favIconUrl);
+      return;
+    }
+    if (inFlightIconHosts.has(host)) {
       return;
     }
     inFlightIconHosts.add(host);
@@ -699,7 +773,7 @@ export function createBackgroundController(api, options = {}) {
         png_base64: base64,
       });
       if (res?.ok) {
-        uploadedIconByHost.set(host, favIconUrl);
+        rememberUploadedIcon(host, favIconUrl);
       }
     } catch {
       // Never let favicon caching block tab tracking or throw unhandled rejections.

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -15,6 +16,137 @@ const MAX_PNG_BYTES: usize = 32 * 1024;
 const MAX_INLINE_PNG_BYTES: usize = 128 * 1024;
 const DATA_URI_PREFIX: &str = "data:image/png;base64,";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+pub struct SiteIconStore {
+    cache_dir: PathBuf,
+    io_lock: Arc<Mutex<()>>,
+}
+
+impl SiteIconStore {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self {
+            cache_dir,
+            io_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn default_location() -> Self {
+        Self::new(default_site_icon_cache_dir())
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn remove_site_icon_file(cache_dir: &Path, canonical_host: &str) {
+        let path = site_icon_path(cache_dir, canonical_host);
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = err;
+        }
+    }
+
+    pub fn preload_and_prune(&self, engine: &mut crate::engine::SwitchEngine) {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        engine.preload_site_icons_from_dir(&self.cache_dir);
+        prune_unreferenced_site_icons(&self.cache_dir, &engine.persisted_site_hosts());
+    }
+
+    pub fn reconcile(
+        &self,
+        engine: &Arc<Mutex<crate::engine::SwitchEngine>>,
+        preserve_removed_in_memory: bool,
+    ) {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        let (promotable, removed_entries) = match engine.lock() {
+            Ok(engine) => {
+                let promotable = engine.promotable_ephemeral_site_icons();
+                let initial_keep = engine.persisted_site_hosts();
+                let removed_entries = if preserve_removed_in_memory {
+                    engine.unreferenced_site_icon_uris(&initial_keep)
+                } else {
+                    Vec::new()
+                };
+                (promotable, removed_entries)
+            }
+            Err(_) => return,
+        };
+
+        let mut promoted = Vec::new();
+        for (host, data_uri) in promotable {
+            if let Ok(file_uri) = save_site_icon_png(&self.cache_dir, &host, &data_uri) {
+                promoted.push((host, file_uri));
+            }
+        }
+        let mut downgraded = Vec::new();
+        for (host, uri) in removed_entries {
+            if let Some(data_uri) = inline_local_png_data_uri(Some(&uri)) {
+                downgraded.push((host, data_uri));
+            }
+        }
+
+        let keep_hosts = match engine.lock() {
+            Ok(mut engine) => {
+                let keep_hosts = engine.persisted_site_hosts();
+                for (host, file_uri) in promoted {
+                    if keep_hosts.contains(&host) {
+                        engine.set_site_icon_uri(&host, file_uri);
+                    }
+                }
+                engine.prune_unreferenced_site_icon_uris(&keep_hosts);
+                for (host, data_uri) in downgraded {
+                    if !keep_hosts.contains(&host) {
+                        engine.set_ephemeral_site_icon_uri(&host, data_uri);
+                    }
+                }
+                keep_hosts
+            }
+            Err(_) => return,
+        };
+
+        prune_unreferenced_site_icons(&self.cache_dir, &keep_hosts);
+    }
+
+    pub fn cache_site_icon(
+        &self,
+        engine: &Arc<Mutex<crate::engine::SwitchEngine>>,
+        host: &str,
+        png_base64: &str,
+    ) -> Result<(), String> {
+        let (canonical_host, png_bytes) = validate_and_decode_site_icon_png(host, png_base64)?;
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        {
+            let mut locked = engine
+                .lock()
+                .map_err(|_| "Engine lock unavailable".to_owned())?;
+            if !locked.is_persisted_site(&canonical_host) {
+                locked.set_ephemeral_site_icon_uri(
+                    &canonical_host,
+                    encode_site_icon_data_uri(&png_bytes),
+                );
+                return Ok(());
+            }
+        }
+        let file_uri = save_site_icon_bytes(&self.cache_dir, &canonical_host, &png_bytes)?;
+        let mut locked = match engine.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                Self::remove_site_icon_file(&self.cache_dir, &canonical_host);
+                return Err("Engine lock unavailable".to_owned());
+            }
+        };
+        if locked.is_persisted_site(&canonical_host) {
+            locked.set_site_icon_uri(&canonical_host, file_uri);
+            return Ok(());
+        }
+        locked.set_ephemeral_site_icon_uri(&canonical_host, encode_site_icon_data_uri(&png_bytes));
+        drop(locked);
+        Self::remove_site_icon_file(&self.cache_dir, &canonical_host);
+        Ok(())
+    }
+}
 
 pub fn default_site_icon_cache_dir() -> PathBuf {
     dirs::cache_dir()

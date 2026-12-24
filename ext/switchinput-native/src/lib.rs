@@ -9,7 +9,6 @@ mod site_icons;
 mod storage;
 mod sync;
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +23,7 @@ use crate::model::{
     TargetKind, canonicalize_site_host, site_key_for_host,
 };
 use crate::platform::{EventCallback, PlatformBackend, PlatformEvent, create_platform_backend};
+use crate::site_icons::SiteIconStore;
 use crate::storage::ConfigStorage;
 use crate::sync::{MemorySecretStore, OsSecretStore, SecretStore, SyncCoordinator};
 
@@ -314,6 +314,7 @@ struct BridgeInner {
     backend: Arc<dyn PlatformBackend>,
     browser_ipc: Option<IpcServer>,
     storage: Option<ConfigStorage>,
+    site_icons: Option<Arc<SiteIconStore>>,
     stats_dirty: Arc<AtomicBool>,
     last_key_at: Arc<Mutex<Option<Instant>>>,
     sync: SyncCoordinator,
@@ -324,12 +325,13 @@ fn apply_activation_outcome(
     engine_ref: &Arc<Mutex<SwitchEngine>>,
     backend_ref: &Arc<dyn PlatformBackend>,
     storage_ref: &Option<ConfigStorage>,
+    site_icons_ref: &Option<Arc<SiteIconStore>>,
     stats_dirty_ref: &Arc<AtomicBool>,
 ) {
     if outcome.stats_recorded {
         stats_dirty_ref.store(true, Ordering::SeqCst);
     }
-    flush_dirty_config_parts(engine_ref, storage_ref, stats_dirty_ref);
+    flush_dirty_config_parts(engine_ref, storage_ref, site_icons_ref, stats_dirty_ref);
     if let Some(input_id) = outcome.target_input {
         let clear_older = !backend_ref.pushes_input_source_changes();
         match backend_ref.select_input_source(&input_id) {
@@ -363,7 +365,12 @@ fn apply_activation_outcome(
                 };
                 if recorded {
                     stats_dirty_ref.store(true, Ordering::SeqCst);
-                    flush_dirty_config_parts(engine_ref, storage_ref, stats_dirty_ref);
+                    flush_dirty_config_parts(
+                        engine_ref,
+                        storage_ref,
+                        site_icons_ref,
+                        stats_dirty_ref,
+                    );
                 }
             }
         }
@@ -374,6 +381,7 @@ fn poll_due_deadlines(
     engine_ref: &Arc<Mutex<SwitchEngine>>,
     backend_ref: &Arc<dyn PlatformBackend>,
     storage_ref: &Option<ConfigStorage>,
+    site_icons_ref: &Option<Arc<SiteIconStore>>,
     stats_dirty_ref: &Arc<AtomicBool>,
 ) {
     let now = now_ms();
@@ -385,35 +393,21 @@ fn poll_due_deadlines(
         }
     });
     if let Some(outcome) = due_outcome {
-        apply_activation_outcome(outcome, engine_ref, backend_ref, storage_ref, stats_dirty_ref);
-    }
-}
-
-fn sync_persisted_site_icons_on_disk(engine: &Arc<Mutex<SwitchEngine>>, cache_dir: &Path) {
-    let (promotable, keep_hosts) = match engine.lock() {
-        Ok(engine) => (
-            engine.promotable_ephemeral_site_icons(),
-            engine.persisted_site_hosts(),
-        ),
-        Err(_) => return,
-    };
-    for (host, data_uri) in promotable {
-        if let Ok(file_uri) = site_icons::save_site_icon_png(cache_dir, &host, &data_uri)
-            && let Ok(mut engine) = engine.lock()
-        {
-            engine.set_site_icon_uri(&host, file_uri);
-        }
-    }
-    site_icons::prune_unreferenced_site_icons(cache_dir, &keep_hosts);
-    if let Ok(mut engine) = engine.lock() {
-        let current_keep_hosts = engine.persisted_site_hosts();
-        engine.prune_unreferenced_site_icon_uris(&current_keep_hosts);
+        apply_activation_outcome(
+            outcome,
+            engine_ref,
+            backend_ref,
+            storage_ref,
+            site_icons_ref,
+            stats_dirty_ref,
+        );
     }
 }
 
 fn persist_config_parts(
     engine: &Arc<Mutex<SwitchEngine>>,
     storage: &Option<ConfigStorage>,
+    site_icons: &Option<Arc<SiteIconStore>>,
     stats_dirty: &Arc<AtomicBool>,
 ) {
     let Some(storage) = storage else {
@@ -429,7 +423,9 @@ fn persist_config_parts(
     });
     match result {
         Ok(()) => {
-            sync_persisted_site_icons_on_disk(engine, &site_icons::default_site_icon_cache_dir());
+            if let Some(store) = site_icons {
+                store.reconcile(engine, true);
+            }
         }
         Err(err) => {
             stats_dirty.store(true, Ordering::SeqCst);
@@ -443,6 +439,7 @@ fn persist_config_parts(
 fn flush_dirty_config_parts(
     engine: &Arc<Mutex<SwitchEngine>>,
     storage: &Option<ConfigStorage>,
+    site_icons: &Option<Arc<SiteIconStore>>,
     stats_dirty: &Arc<AtomicBool>,
 ) {
     if !stats_dirty.load(Ordering::SeqCst) {
@@ -465,11 +462,10 @@ fn flush_dirty_config_parts(
     });
     match result {
         Ok(()) => {
-            if saved {
-                sync_persisted_site_icons_on_disk(
-                    engine,
-                    &site_icons::default_site_icon_cache_dir(),
-                );
+            if saved
+                && let Some(store) = site_icons
+            {
+                store.reconcile(engine, true);
             }
         }
         Err(err) => {
@@ -483,7 +479,12 @@ fn flush_dirty_config_parts(
 
 impl BridgeInner {
     fn persist_config(&self) {
-        persist_config_parts(&self.engine, &self.storage, &self.stats_dirty);
+        persist_config_parts(
+            &self.engine,
+            &self.storage,
+            &self.site_icons,
+            &self.stats_dirty,
+        );
     }
 
     fn snapshot(&self) -> Option<AppSnapshot> {
@@ -526,10 +527,9 @@ impl BridgeInner {
                     if !engine.is_persisted_site(host) {
                         return None;
                     }
-                    site_icons::load_cached_site_icon_uri(
-                        &site_icons::default_site_icon_cache_dir(),
-                        host,
-                    )
+                    self.site_icons.as_ref().and_then(|store| {
+                        site_icons::load_cached_site_icon_uri(store.cache_dir(), host)
+                    })
                 })
             });
             snapshot.browser_extension = BrowserExtensionStatus {
@@ -550,7 +550,12 @@ impl BridgeInner {
     }
 
     fn flush_dirty_config(&self) {
-        flush_dirty_config_parts(&self.engine, &self.storage, &self.stats_dirty);
+        flush_dirty_config_parts(
+            &self.engine,
+            &self.storage,
+            &self.site_icons,
+            &self.stats_dirty,
+        );
     }
 
     fn sync_platform_inputs(&self) {
@@ -639,6 +644,7 @@ impl BridgeInner {
                     &self.engine,
                     &self.backend,
                     &self.storage,
+                    &self.site_icons,
                     &self.stats_dirty,
                 );
             }
@@ -661,6 +667,7 @@ impl BridgeInner {
                         &self.engine,
                         &self.backend,
                         &self.storage,
+                        &self.site_icons,
                         &self.stats_dirty,
                     );
                 }
@@ -670,12 +677,19 @@ impl BridgeInner {
         let engine_ref = Arc::clone(&self.engine);
         let backend_ref = Arc::clone(&self.backend);
         let storage_ref = self.storage.clone();
+        let site_icons_ref = self.site_icons.clone();
         let stats_dirty_ref = Arc::clone(&self.stats_dirty);
         let last_key_at_ref = Arc::clone(&self.last_key_at);
 
         let callback: EventCallback = Arc::new(move |event| {
             if !matches!(event, PlatformEvent::DeadlineTick | PlatformEvent::IdleTick) {
-                poll_due_deadlines(&engine_ref, &backend_ref, &storage_ref, &stats_dirty_ref);
+                poll_due_deadlines(
+                    &engine_ref,
+                    &backend_ref,
+                    &storage_ref,
+                    &site_icons_ref,
+                    &stats_dirty_ref,
+                );
             }
 
             match event {
@@ -696,6 +710,7 @@ impl BridgeInner {
                         &engine_ref,
                         &backend_ref,
                         &storage_ref,
+                        &site_icons_ref,
                         &stats_dirty_ref,
                     );
                 }
@@ -763,6 +778,7 @@ impl BridgeInner {
                                 &engine_ref,
                                 &backend_ref,
                                 &storage_ref,
+                                &site_icons_ref,
                                 &stats_dirty_ref,
                             );
                         }
@@ -779,6 +795,7 @@ impl BridgeInner {
                             &engine_ref,
                             &backend_ref,
                             &storage_ref,
+                            &site_icons_ref,
                             &stats_dirty_ref,
                         );
                     }
@@ -794,6 +811,7 @@ impl BridgeInner {
                             &engine_ref,
                             &backend_ref,
                             &storage_ref,
+                            &site_icons_ref,
                             &stats_dirty_ref,
                         );
                     }
@@ -828,6 +846,7 @@ impl BridgeInner {
                             &engine_ref,
                             &backend_ref,
                             &storage_ref,
+                            &site_icons_ref,
                             &stats_dirty_ref,
                         );
                     } else {
@@ -843,6 +862,7 @@ impl BridgeInner {
                                 flush_dirty_config_parts(
                                     &engine_ref,
                                     &storage_ref,
+                                    &site_icons_ref,
                                     &stats_dirty_ref,
                                 );
                             }
@@ -851,7 +871,13 @@ impl BridgeInner {
                 }
             }
 
-            poll_due_deadlines(&engine_ref, &backend_ref, &storage_ref, &stats_dirty_ref);
+            poll_due_deadlines(
+                &engine_ref,
+                &backend_ref,
+                &storage_ref,
+                &site_icons_ref,
+                &stats_dirty_ref,
+            );
         });
 
         if let Err(err) = self.backend.start_monitoring(callback)
@@ -1029,34 +1055,36 @@ fn handle_cache_site_icon_rpc(
     req_id: serde_json::Value,
     host: &str,
     png_base64: &str,
-    cache_dir: &Path,
+    site_icons: &SiteIconStore,
+) -> Vec<u8> {
+    if let Err(err) = site_icons.cache_site_icon(&inner.engine, host, png_base64) {
+        return rpc_error_bytes(req_id, err);
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "req_id": req_id,
+        "ok": true,
+    }))
+    .unwrap_or_default()
+}
+
+fn handle_cache_site_icon_ephemeral_rpc(
+    inner: &Arc<BridgeInner>,
+    req_id: serde_json::Value,
+    host: &str,
+    png_base64: &str,
 ) -> Vec<u8> {
     let (canonical_host, png_bytes) =
         match site_icons::validate_and_decode_site_icon_png(host, png_base64) {
             Ok(decoded) => decoded,
             Err(err) => return rpc_error_bytes(req_id, err),
         };
-    let is_persisted = {
-        let Ok(engine) = inner.engine.lock() else {
-            return rpc_error_bytes(req_id, "Engine lock unavailable");
-        };
-        engine.is_persisted_site(&canonical_host)
+    let Ok(mut engine) = inner.engine.lock() else {
+        return rpc_error_bytes(req_id, "Engine lock unavailable");
     };
-    if is_persisted {
-        match site_icons::save_site_icon_bytes(cache_dir, &canonical_host, &png_bytes) {
-            Ok(uri) => {
-                if let Ok(mut engine) = inner.engine.lock() {
-                    engine.set_site_icon_uri(&canonical_host, uri);
-                }
-            }
-            Err(err) => return rpc_error_bytes(req_id, err),
-        }
-    } else {
-        let data_uri = site_icons::encode_site_icon_data_uri(&png_bytes);
-        if let Ok(mut engine) = inner.engine.lock() {
-            engine.set_ephemeral_site_icon_uri(&canonical_host, data_uri);
-        }
-    }
+    engine.set_ephemeral_site_icon_uri(
+        &canonical_host,
+        site_icons::encode_site_icon_data_uri(&png_bytes),
+    );
     serde_json::to_vec(&serde_json::json!({
         "req_id": req_id,
         "ok": true,
@@ -1141,8 +1169,12 @@ fn handle_browser_rpc(inner: &Arc<BridgeInner>, peer: &PeerIdentity, raw: &[u8])
             else {
                 return rpc_error_bytes(req_id, "Missing png_base64 parameter");
             };
-            let cache_dir = site_icons::default_site_icon_cache_dir();
-            handle_cache_site_icon_rpc(inner, req_id, host, png_base64, &cache_dir)
+            match inner.site_icons.as_deref() {
+                Some(site_icons) => {
+                    handle_cache_site_icon_rpc(inner, req_id, host, png_base64, site_icons)
+                }
+                None => handle_cache_site_icon_ephemeral_rpc(inner, req_id, host, png_base64),
+            }
         }
         other => rpc_error_bytes(req_id, format!("Unknown RPC method: {other}")),
     }
@@ -1157,9 +1189,8 @@ impl SwitchInputBridge {
         let (config, load_warning) = storage.load();
         let self_id = backend.self_app_id();
         let mut engine = SwitchEngine::new(config, self_id);
-        let cache_dir = site_icons::default_site_icon_cache_dir();
-        engine.preload_site_icons_from_dir(&cache_dir);
-        site_icons::prune_unreferenced_site_icons(&cache_dir, &engine.persisted_site_hosts());
+        let site_icons = Arc::new(SiteIconStore::default_location());
+        site_icons.preload_and_prune(&mut engine);
         match load_warning {
             Some(warning) => engine.set_last_error(Some(warning)),
             None => {
@@ -1174,6 +1205,7 @@ impl SwitchInputBridge {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             Some(storage.clone()),
+            Some(Arc::clone(&site_icons)),
             platform,
             secrets,
             false,
@@ -1183,6 +1215,7 @@ impl SwitchInputBridge {
             backend,
             browser_ipc: Some(IpcServer::new()),
             storage: Some(storage),
+            site_icons: Some(site_icons),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -1207,12 +1240,13 @@ impl SwitchInputBridge {
         let engine = Arc::new(Mutex::new(SwitchEngine::new(demo_config(), self_id)));
         let platform = backend.permission_status().platform;
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-        let sync = SyncCoordinator::new(Arc::clone(&engine), None, platform, secrets, true);
+        let sync = SyncCoordinator::new(Arc::clone(&engine), None, None, platform, secrets, true);
         let inner = Arc::new(BridgeInner {
             engine,
             backend,
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -1983,6 +2017,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -1992,6 +2027,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2037,6 +2073,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             Some(storage.clone()),
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2046,6 +2083,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: Some(storage.clone()),
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2157,6 +2195,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2166,6 +2205,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2235,6 +2275,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             Some(storage.clone()),
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2244,6 +2285,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: Some(storage.clone()),
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2297,6 +2339,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2306,6 +2349,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2338,6 +2382,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2348,6 +2393,7 @@ mod tests {
                 backend: backend.clone(),
                 browser_ipc: None,
                 storage: None,
+                site_icons: None,
                 stats_dirty: Arc::new(AtomicBool::new(false)),
                 last_key_at: Arc::new(Mutex::new(None)),
                 sync,
@@ -2384,6 +2430,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2394,6 +2441,7 @@ mod tests {
                 backend: backend.clone(),
                 browser_ipc: None,
                 storage: None,
+                site_icons: None,
                 stats_dirty: Arc::new(AtomicBool::new(false)),
                 last_key_at: Arc::new(Mutex::new(None)),
                 sync,
@@ -2424,6 +2472,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2434,6 +2483,7 @@ mod tests {
                 backend: backend.clone(),
                 browser_ipc: None,
                 storage: None,
+                site_icons: None,
                 stats_dirty: Arc::new(AtomicBool::new(false)),
                 last_key_at: Arc::new(Mutex::new(None)),
                 sync,
@@ -2458,6 +2508,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2467,6 +2518,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2505,6 +2557,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2514,6 +2567,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2697,6 +2751,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             Some(storage.clone()),
+            None,
             platform,
             secrets_dyn,
             true,
@@ -2706,6 +2761,7 @@ mod tests {
             backend,
             browser_ipc: None,
             storage: Some(storage),
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -2950,6 +3006,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             Some(storage.clone()),
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -2959,6 +3016,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: Some(storage),
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3231,6 +3289,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3240,6 +3299,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3302,6 +3362,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3311,6 +3372,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: Some(ipc),
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3392,6 +3454,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3401,6 +3464,7 @@ mod tests {
             backend: backend.clone(),
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3475,6 +3539,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3484,6 +3549,7 @@ mod tests {
             backend,
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3564,6 +3630,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3573,6 +3640,7 @@ mod tests {
             backend,
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3673,6 +3741,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3682,6 +3751,7 @@ mod tests {
             backend,
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3739,6 +3809,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3748,6 +3819,7 @@ mod tests {
             backend,
             browser_ipc: Some(ipc),
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3867,6 +3939,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -3876,6 +3949,7 @@ mod tests {
             backend,
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -3993,6 +4067,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -4002,6 +4077,7 @@ mod tests {
             backend,
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
@@ -4084,6 +4160,7 @@ mod tests {
         let sync = SyncCoordinator::new(
             Arc::clone(&engine),
             None,
+            None,
             "test".into(),
             Arc::new(MemorySecretStore::new()),
             true,
@@ -4093,17 +4170,19 @@ mod tests {
             backend,
             browser_ipc: None,
             storage: None,
+            site_icons: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
             sync,
         });
 
+        let store = SiteIconStore::new(dir.clone());
         let raw = handle_cache_site_icon_rpc(
             &inner,
             serde_json::json!("r1"),
             "bank.example.com",
             &png_b64,
-            &dir,
+            &store,
         );
         let res: serde_json::Value = serde_json::from_slice(&raw).expect("parse rpc json");
         assert_eq!(res["ok"], true);
@@ -4120,7 +4199,7 @@ mod tests {
             let mut eng = engine.lock().expect("engine lock");
             eng.set_rule("site:bank.example.com", Some(en.into()));
         }
-        sync_persisted_site_icons_on_disk(&engine, &dir);
+        store.reconcile(&engine, true);
         assert_eq!(std::fs::read_dir(&dir).expect("read dir").count(), 1);
         assert!(site_icons::site_icon_path(&dir, "bank.example.com").exists());
         {
@@ -4130,6 +4209,167 @@ mod tests {
                     .is_some_and(|uri| uri.starts_with("file://"))
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_rule_clear_deletes_disk_icon_and_downgrades_to_ephemeral_for_readd() {
+        let dir = std::env::temp_dir().join(format!(
+            "si-lib-downgrade-icon-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create cache dir");
+
+        let png_bytes = [
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..],
+            b"downgrade-icon-body",
+        ]
+        .concat();
+        let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_bytes);
+        let expected_data_uri = format!("data:image/png;base64,{png_b64}");
+
+        let en = "com.apple.keylayout.ABC";
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(PersistedConfig::default(), None)));
+        let store = SiteIconStore::new(dir.clone());
+
+        engine
+            .lock()
+            .expect("engine lock")
+            .set_rule("site:bank.example.com", Some(en.into()));
+        store
+            .cache_site_icon(&engine, "bank.example.com", &png_b64)
+            .expect("cache persisted icon");
+        let icon_path = site_icons::site_icon_path(&dir, "bank.example.com");
+        assert!(icon_path.exists());
+        assert!(
+            engine
+                .lock()
+                .expect("engine lock")
+                .site_icon_uri("bank.example.com")
+                .is_some_and(|uri| uri.starts_with("file://"))
+        );
+
+        engine
+            .lock()
+            .expect("engine lock")
+            .set_rule("site:bank.example.com", None);
+        store.reconcile(&engine, true);
+        assert!(!icon_path.exists());
+        assert_eq!(
+            engine
+                .lock()
+                .expect("engine lock")
+                .site_icon_uri("bank.example.com")
+                .as_deref(),
+            Some(expected_data_uri.as_str())
+        );
+
+        engine
+            .lock()
+            .expect("engine lock")
+            .set_rule("site:bank.example.com", Some(en.into()));
+        store.reconcile(&engine, true);
+        assert!(icon_path.exists());
+        assert!(
+            engine
+                .lock()
+                .expect("engine lock")
+                .site_icon_uri("bank.example.com")
+                .is_some_and(|uri| uri.starts_with("file://"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn site_icon_store_concurrent_cache_and_reconcile_never_leaves_orphans_or_dangling_uris() {
+        let dir = std::env::temp_dir().join(format!(
+            "si-lib-icon-race-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create cache dir");
+
+        let png_bytes = [
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..],
+            b"race-icon-body",
+        ]
+        .concat();
+        let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_bytes);
+        let host = "race.example.com";
+        let site_key = "site:race.example.com";
+        let en = "com.apple.keylayout.ABC";
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(PersistedConfig::default(), None)));
+        let store = Arc::new(SiteIconStore::new(dir.clone()));
+        let icon_path = site_icons::site_icon_path(&dir, host);
+
+        let mut handles = Vec::new();
+        {
+            let engine = Arc::clone(&engine);
+            let store = Arc::clone(&store);
+            let png_b64 = png_b64.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..100 {
+                    store
+                        .cache_site_icon(&engine, host, &png_b64)
+                        .expect("cache icon");
+                }
+            }));
+        }
+        {
+            let engine = Arc::clone(&engine);
+            let store = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for idx in 0..100 {
+                    {
+                        let mut locked = engine.lock().expect("engine lock");
+                        if idx % 2 == 0 {
+                            locked.set_rule(site_key, Some(en.into()));
+                        } else {
+                            locked.set_rule(site_key, None);
+                        }
+                    }
+                    store.reconcile(&engine, idx % 4 == 0);
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        store.reconcile(&engine, false);
+
+        let (is_persisted, uri) = {
+            let locked = engine.lock().expect("engine lock");
+            (locked.is_persisted_site(host), locked.site_icon_uri(host))
+        };
+        if !is_persisted {
+            assert!(!icon_path.exists(), "orphan PNG left on disk for unpersisted site");
+            assert!(
+                uri.as_deref().is_none_or(|value| !value.starts_with("file://")),
+                "dangling file:// URI left for unpersisted site: {uri:?}"
+            );
+        } else if let Some(uri) = uri
+            && uri.starts_with("file://")
+        {
+            assert!(
+                site_icons::file_uri_to_path(&uri).is_some_and(|path| path.exists()),
+                "dangling file:// URI points to missing file: {uri}"
+            );
+        }
+
+        // Also assert final unpersisted teardown deletes everything cleanly
+        engine.lock().expect("engine lock").set_rule(site_key, None);
+        store.reconcile(&engine, false);
+        assert!(!icon_path.exists());
+        assert_eq!(
+            engine.lock().expect("engine lock").site_icon_uri(host),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

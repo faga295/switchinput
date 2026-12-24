@@ -15,6 +15,7 @@ use crate::engine::SwitchEngine;
 use crate::model::{
     SyncBackendKind, SyncDocument, SyncRuntimeState, SyncSecretsPresence, SyncSettings,
 };
+use crate::site_icons::SiteIconStore;
 use crate::storage::ConfigStorage;
 
 pub use backend::{PutCondition, RemoteFetch, SyncBackend, SyncError};
@@ -356,6 +357,7 @@ fn sync_once_with_backend(
     sync_once_for_channel(
         engine,
         storage,
+        &None,
         platform,
         SyncChannel::Apps,
         backend,
@@ -379,6 +381,7 @@ fn export_channel_document(
 fn sync_once_for_channel(
     engine: &Arc<Mutex<SwitchEngine>>,
     storage: &Option<ConfigStorage>,
+    site_icons: &Option<Arc<SiteIconStore>>,
     platform: &str,
     channel: SyncChannel,
     backend: &Arc<dyn SyncBackend>,
@@ -532,6 +535,11 @@ fn sync_once_for_channel(
                 else {
                     return Ok(SyncOutcome::Aborted);
                 };
+                if local_changed
+                    && let Some(site_icons) = site_icons
+                {
+                    site_icons.reconcile(engine, false);
+                }
                 if !remote_needs_push {
                     if !cycle_still_current(guard, engine) {
                         return Ok(SyncOutcome::Aborted);
@@ -741,6 +749,7 @@ fn clear_runtime_idle(shared: &SharedSync, engine: &Arc<Mutex<SwitchEngine>>) {
 fn run_live_cycle(
     engine: &Arc<Mutex<SwitchEngine>>,
     storage: &Option<ConfigStorage>,
+    site_icons: &Option<Arc<SiteIconStore>>,
     secrets: &Arc<dyn SecretStore>,
     platform: &str,
     shared: &SharedSync,
@@ -817,6 +826,7 @@ fn run_live_cycle(
         let result = sync_once_for_channel(
             engine,
             storage,
+            site_icons,
             platform,
             channel,
             backend,
@@ -854,6 +864,7 @@ fn worker_loop(
     rx: mpsc::Receiver<SyncCommand>,
     engine: Arc<Mutex<SwitchEngine>>,
     storage: Option<ConfigStorage>,
+    site_icons: Option<Arc<SiteIconStore>>,
     secrets: Arc<dyn SecretStore>,
     platform: String,
     shared: Arc<SharedSync>,
@@ -876,6 +887,7 @@ fn worker_loop(
                     run_live_cycle(
                         &engine,
                         &storage,
+                        &site_icons,
                         &secrets,
                         &platform,
                         &shared,
@@ -896,6 +908,7 @@ fn worker_loop(
                     run_live_cycle(
                         &engine,
                         &storage,
+                        &site_icons,
                         &secrets,
                         &platform,
                         &shared,
@@ -921,6 +934,7 @@ fn worker_loop(
                 run_live_cycle(
                     &engine,
                     &storage,
+                    &site_icons,
                     &secrets,
                     &platform,
                     &shared,
@@ -936,6 +950,7 @@ fn worker_loop(
                 run_live_cycle(
                     &engine,
                     &storage,
+                    &site_icons,
                     &secrets,
                     &platform,
                     &shared,
@@ -951,6 +966,7 @@ fn worker_loop(
 pub struct SyncCoordinator {
     engine: Arc<Mutex<SwitchEngine>>,
     storage: Option<ConfigStorage>,
+    site_icons: Option<Arc<SiteIconStore>>,
     secrets: Arc<dyn SecretStore>,
     platform: String,
     demo: bool,
@@ -963,6 +979,7 @@ impl SyncCoordinator {
     pub fn new(
         engine: Arc<Mutex<SwitchEngine>>,
         storage: Option<ConfigStorage>,
+        site_icons: Option<Arc<SiteIconStore>>,
         platform: String,
         secrets: Arc<dyn SecretStore>,
         demo: bool,
@@ -971,6 +988,7 @@ impl SyncCoordinator {
         Self {
             engine,
             storage,
+            site_icons,
             secrets,
             platform,
             demo,
@@ -1020,12 +1038,13 @@ impl SyncCoordinator {
         let (tx, rx) = mpsc::channel();
         let engine = Arc::clone(&self.engine);
         let storage = self.storage.clone();
+        let site_icons = self.site_icons.clone();
         let secrets = Arc::clone(&self.secrets);
         let platform = self.platform.clone();
         let shared = Arc::clone(&self.shared);
         let spawned = thread::Builder::new()
             .name("switchinput-sync".to_owned())
-            .spawn(move || worker_loop(rx, engine, storage, secrets, platform, shared));
+            .spawn(move || worker_loop(rx, engine, storage, site_icons, secrets, platform, shared));
         let Ok(handle) = spawned else {
             return;
         };
@@ -1601,6 +1620,7 @@ mod tests {
         run_live_cycle(
             &engine,
             &None,
+            &None,
             &secrets,
             "macos",
             &shared,
@@ -1620,6 +1640,7 @@ mod tests {
         run_live_cycle(
             &engine,
             &None,
+            &None,
             &secrets,
             "macos",
             &shared,
@@ -1632,6 +1653,7 @@ mod tests {
 
         run_live_cycle(
             &engine,
+            &None,
             &None,
             &secrets,
             "macos",
@@ -1739,6 +1761,7 @@ mod tests {
             run_live_cycle(
                 &engine_t,
                 &storage_t,
+                &None,
                 &secrets_t,
                 "macos",
                 &shared_t,
@@ -1807,6 +1830,7 @@ mod tests {
             run_live_cycle(
                 &engine_bt,
                 &None,
+                &None,
                 &secrets_bt,
                 "macos",
                 &shared_bt,
@@ -1859,6 +1883,7 @@ mod tests {
         let outcome = sync_once_for_channel(
             &engine,
             &None,
+            &None,
             "macos",
             SyncChannel::Sites,
             &empty_sites_dyn,
@@ -1897,6 +1922,7 @@ mod tests {
         let err = sync_once_for_channel(
             &engine,
             &None,
+            &None,
             "macos",
             SyncChannel::Sites,
             &future_dyn,
@@ -1922,6 +1948,7 @@ mod tests {
         let create_dyn: Arc<dyn SyncBackend> = create_sites.clone();
         let wrote = sync_once_for_channel(
             &engine,
+            &None,
             &None,
             "macos",
             SyncChannel::Sites,
@@ -2060,7 +2087,7 @@ mod tests {
             },
         ));
 
-        run_live_cycle(&engine, &None, &secrets, "macos", &shared, &mut cache, true, false);
+        run_live_cycle(&engine, &None, &None, &secrets, "macos", &shared, &mut cache, true, false);
 
         assert_eq!(
             engine.lock().unwrap().config().rules.get("com.microsoft.VSCode").map(String::as_str),
@@ -2080,5 +2107,161 @@ mod tests {
             shared.runtime.lock().unwrap().state,
             SyncRuntimeState::Error
         );
+    }
+
+    fn test_png_bytes(label: &[u8]) -> Vec<u8> {
+        [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..], label].concat()
+    }
+
+    fn temp_icon_dir(suffix: &str) -> std::path::PathBuf {
+        static ICON_SEQ: AtomicU64 = AtomicU64::new(0);
+        let unique = now_ms();
+        let seq = ICON_SEQ.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("switchinput-sync-icon-{suffix}-{unique}-{seq}"))
+    }
+
+    #[test]
+    fn remote_sites_tombstone_prunes_disk_and_memory_icon() {
+        let dir = temp_icon_dir("tombstone");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(SiteIconStore::new(dir.clone()));
+        let mut config = PersistedConfig::default();
+        config.device_id = "local-mac".into();
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(config, None)));
+        engine
+            .lock()
+            .unwrap()
+            .set_rule("site:bank.example.com", Some("com.apple.keylayout.ABC".into()));
+        let png_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            test_png_bytes(b"bank-icon"),
+        );
+        store
+            .cache_site_icon(&engine, "bank.example.com", &png_b64)
+            .expect("cache icon");
+        let icon_path = crate::site_icons::site_icon_path(&dir, "bank.example.com");
+        assert!(icon_path.exists());
+
+        let remote = serde_json::to_vec(&SyncDocument {
+            schema_version: 1,
+            platform: "macos".into(),
+            rules: BTreeMap::from([(
+                "site:bank.example.com".into(),
+                RuleRevision {
+                    input_id: None,
+                    app_name: String::new(),
+                    updated_at_ms: now_ms() + 10_000,
+                    updated_by: "other-mac".into(),
+                },
+            )]),
+        })
+        .unwrap();
+        let backend: Arc<dyn SyncBackend> = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::Found {
+                body: remote,
+                version: Some("\"sites-tombstone\"".into()),
+            })])),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
+        let etag = Mutex::new(None);
+        let outcome = sync_once_for_channel(
+            &engine,
+            &None,
+            &Some(Arc::clone(&store)),
+            "macos",
+            SyncChannel::Sites,
+            &backend,
+            &etag,
+            false,
+            None,
+        )
+        .expect("sync tombstone");
+        assert_eq!(
+            outcome,
+            SyncOutcome::Completed {
+                local_changed: true,
+                wrote: false,
+            }
+        );
+        let locked = engine.lock().unwrap();
+        assert!(!locked.is_persisted_site("bank.example.com"));
+        assert_eq!(locked.site_icon_uri("bank.example.com"), None);
+        drop(locked);
+        assert!(!icon_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_sites_rule_addition_promotes_ephemeral_icon_to_disk() {
+        let dir = temp_icon_dir("promote");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(SiteIconStore::new(dir.clone()));
+        let mut config = PersistedConfig::default();
+        config.device_id = "local-mac".into();
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(config, None)));
+        let data_uri = crate::site_icons::encode_site_icon_data_uri(&test_png_bytes(b"new-icon"));
+        engine
+            .lock()
+            .unwrap()
+            .set_ephemeral_site_icon_uri("new.example.com", data_uri);
+        let icon_path = crate::site_icons::site_icon_path(&dir, "new.example.com");
+        assert!(!icon_path.exists());
+
+        let remote = serde_json::to_vec(&SyncDocument {
+            schema_version: 1,
+            platform: "macos".into(),
+            rules: BTreeMap::from([(
+                "site:new.example.com".into(),
+                RuleRevision {
+                    input_id: Some("com.apple.keylayout.ABC".into()),
+                    app_name: String::new(),
+                    updated_at_ms: now_ms() + 10_000,
+                    updated_by: "other-mac".into(),
+                },
+            )]),
+        })
+        .unwrap();
+        let backend: Arc<dyn SyncBackend> = Arc::new(MockBackend {
+            fetches: Mutex::new(VecDeque::from([Ok(RemoteFetch::Found {
+                body: remote,
+                version: Some("\"sites-add\"".into()),
+            })])),
+            puts: Mutex::new(VecDeque::new()),
+            fetched_versions: Mutex::new(Vec::new()),
+            put_conditions: Mutex::new(Vec::new()),
+        });
+        let etag = Mutex::new(None);
+        let outcome = sync_once_for_channel(
+            &engine,
+            &None,
+            &Some(Arc::clone(&store)),
+            "macos",
+            SyncChannel::Sites,
+            &backend,
+            &etag,
+            false,
+            None,
+        )
+        .expect("sync remote site rule");
+        assert_eq!(
+            outcome,
+            SyncOutcome::Completed {
+                local_changed: true,
+                wrote: false,
+            }
+        );
+        assert!(icon_path.exists());
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .site_icon_uri("new.example.com")
+                .is_some_and(|uri| uri.starts_with("file://"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

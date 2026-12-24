@@ -18,7 +18,7 @@ The extension processes only the minimum local browser state required for per-si
 
 ## Data Transmission & Storage
 
-- All extension data stays strictly on your device and is transmitted exclusively over the browser's local Native Messaging channel (`com.switchinput.host`, or `com.switchinput.host.dev` in local development builds) to the SwitchInput desktop application running on the same computer.
+- All extension data stays strictly on your device and is transmitted exclusively over the browser's local Native Messaging channel (`com.switchinput.host`, or `com.switchinput.host.dev` when connecting to local development builds) to the SwitchInput desktop application running on the same computer.
 - The extension does **not** connect to any remote server, does **not** include analytics, tracking, or advertising SDKs, and does **not** sell or share any user data with third parties.
 - If you optionally enable cross-device sync inside the SwitchInput desktop application, your configured application and website input rules (together with conflict-resolution revision metadata such as timestamps and a random local device identifier — never URL paths, page content, or favicons) are synced directly to the storage backend you own and configure (such as your own GitHub repository, WebDAV, S3, or Azure Blob Storage).
 

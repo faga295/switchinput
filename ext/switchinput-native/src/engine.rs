@@ -356,6 +356,17 @@ impl SwitchEngine {
         false
     }
 
+    pub fn unreferenced_site_icon_uris(
+        &self,
+        keep_hosts: &BTreeSet<String>,
+    ) -> Vec<(String, String)> {
+        self.site_icons
+            .iter()
+            .filter(|(host, _)| !keep_hosts.contains(*host))
+            .map(|(host, uri)| (host.clone(), uri.clone()))
+            .collect()
+    }
+
     pub fn site_icon_uri(&self, host: &str) -> Option<String> {
         let canonical_host = canonicalize_site_host(host)?;
         self.site_icons.get(&canonical_host).cloned().or_else(|| {

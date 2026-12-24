@@ -9,6 +9,7 @@ import {
   HOST_NAME_RELEASE,
   HOST_NAME_STORAGE_KEY,
   INSTANCE_ID_STORAGE_KEY,
+  MAX_UPLOADED_ICON_CACHE,
   RECONNECT_BACKOFF_MS,
   TAB_QUERY_TIMEOUT_MS,
   WINDOW_NONE_COALESCE_MS,
@@ -106,9 +107,11 @@ function createMockApi({
       const port = {
         name: hostName,
         error: null,
+        sent: [],
         onDisconnect: createEventEmitter(),
         onMessage: createEventEmitter(),
         postMessage(msg) {
+          this.sent.push(msg);
           sentFrames.push(msg);
         },
         disconnect() {
@@ -119,6 +122,9 @@ function createMockApi({
           this.error = errorMessage ? { message: errorMessage } : null;
           this.onDisconnect.emit(this);
           runtime.lastError = null;
+        },
+        triggerMessage(message) {
+          this.onMessage.emit(message);
         },
       };
       if (connectNativeHandler) {
@@ -994,6 +1000,280 @@ test("explicit storage host override does not fall back when missing", async () 
   assert.equal(controller.getState().permanentlyDisconnected, true);
   assert.equal(mock.warnings.length, 1);
   assert.deepEqual(clock.pendingDelays(), []);
+
+  controller.dispose();
+});
+
+test("cold-start concurrent sendRpc survives missing primary host and replays on fallback", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: {},
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://example.com/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "rpc-fb-cold",
+  });
+  const startPromise = controller.start();
+  const rpcPromise = controller.sendRpc("get_sites_snapshot", { active_host: "example.com" });
+  await startPromise;
+  await flushMicrotasks();
+
+  assert.equal(mock.ports.length, 1);
+  assert.equal(mock.ports[0].name, HOST_NAME_DEV);
+  assert.ok(mock.ports[0].sent.some((msg) => msg.req_id === "r1" && msg.rpc === "get_sites_snapshot"));
+
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 2);
+  assert.equal(mock.ports[1].name, HOST_NAME_RELEASE);
+  assert.ok(mock.ports[1].sent.some((msg) => msg.req_id === "r1" && msg.rpc === "get_sites_snapshot"));
+
+  mock.ports[1].triggerMessage({
+    req_id: "r1",
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+  assert.deepEqual(await rpcPromise, {
+    req_id: "r1",
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+  assert.equal(controller.getState().connected, true);
+  assert.equal(controller.getState().permanentlyDisconnected, false);
+  assert.equal(mock.warnings.length, 0);
+
+  controller.dispose();
+});
+
+test("sendRpc recovering from permanentlyDisconnected falls back and replays on fourth port", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: {},
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://example.com/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "rpc-fb-recover",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  mock.ports[1].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(controller.getState().permanentlyDisconnected, true);
+  assert.equal(mock.ports.length, 2);
+
+  const rpcPromise = controller.sendRpc("get_sites_snapshot", { active_host: "example.com" });
+  await flushMicrotasks();
+  assert.equal(mock.ports.length, 3);
+  assert.equal(mock.ports[2].name, HOST_NAME_DEV);
+  assert.ok(mock.ports[2].sent.some((msg) => msg.req_id === "r1"));
+
+  mock.ports[2].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 4);
+  assert.equal(mock.ports[3].name, HOST_NAME_RELEASE);
+  assert.ok(mock.ports[3].sent.some((msg) => msg.req_id === "r1" && msg.rpc === "get_sites_snapshot"));
+
+  mock.ports[3].triggerMessage({
+    req_id: "r1",
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+  assert.deepEqual(await rpcPromise, {
+    req_id: "r1",
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+  assert.equal(controller.getState().permanentlyDisconnected, false);
+  assert.equal(controller.getState().connected, true);
+
+  controller.dispose();
+});
+
+test("both hosts missing during in-flight sendRpc settles disconnected with no pending timers", async () => {
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: {},
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://example.com/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "rpc-fb-both-miss",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  const rpcPromise = controller.sendRpc("get_sites_snapshot", {});
+  await flushMicrotasks();
+  assert.equal(mock.ports.length, 1);
+  mock.ports[0].triggerDisconnect("Specified native messaging host not found.");
+  assert.equal(mock.ports.length, 2);
+  mock.ports[1].triggerDisconnect("Specified native messaging host not found.");
+
+  assert.deepEqual(await rpcPromise, {
+    ok: false,
+    error: "Disconnected from SwitchInput",
+  });
+  assert.equal(controller.getState().permanentlyDisconnected, true);
+  assert.deepEqual(clock.pendingDelays(), []);
+
+  controller.dispose();
+});
+
+test("Firefox manifest falls back on 'No such native application' and replays in-flight RPC", async () => {
+  const firefoxManifest = JSON.parse(
+    fs.readFileSync(path.join(TEST_DIR, "..", "manifest.firefox.json"), "utf8")
+  );
+  const clock = createFakeClock();
+  const mock = createMockApi({
+    manifest: firefoxManifest,
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://mozilla.org/" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "rpc-fb-firefox",
+  });
+  await controller.start();
+  await flushMicrotasks();
+
+  assert.equal(mock.ports.length, 1);
+  assert.equal(mock.ports[0].name, HOST_NAME_RELEASE);
+
+  const rpcPromise = controller.sendRpc("get_sites_snapshot", { active_host: "mozilla.org" });
+  await flushMicrotasks();
+  mock.ports[0].triggerDisconnect("No such native application com.switchinput.host");
+
+  assert.equal(mock.ports.length, 2);
+  assert.equal(mock.ports[1].name, HOST_NAME_DEV);
+  assert.ok(mock.ports[1].sent.some((msg) => msg.req_id === "r1" && msg.rpc === "get_sites_snapshot"));
+
+  mock.ports[1].triggerMessage({
+    req_id: "r1",
+    ok: true,
+    data: { site_rows: [], input_sources: [] },
+  });
+  assert.equal((await rpcPromise).ok, true);
+  assert.equal(controller.getState().hostName, HOST_NAME_DEV);
+  assert.equal(controller.getState().connected, true);
+  assert.equal(controller.getState().permanentlyDisconnected, false);
+  assert.equal(mock.warnings.length, 0);
+
+  controller.dispose();
+});
+
+test("uploadedIconByHost evicts via bounded LRU and clears on rule clear, missing icon snapshot, and reconnect", async () => {
+  assert.equal(MAX_UPLOADED_ICON_CACHE, 16);
+  const clock = createFakeClock();
+  const uploads = [];
+  const mock = createMockApi({
+    manifest: {},
+    windows: [{ id: 1, type: "normal", focused: true, incognito: false }],
+    tabs: [{ id: 10, windowId: 1, active: true, url: "https://first.example/", favIconUrl: "https://first.example/icon.png" }],
+  });
+  const controller = createBackgroundController(mock.api, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    logger: mock.logger,
+    randomId: () => "lru-icon",
+    extractFaviconBase64: async (host) => {
+      uploads.push(host);
+      return `png-${host}`;
+    },
+  });
+
+  const replyOk = (portIndex = 0) => {
+    const port = mock.ports[portIndex];
+    for (const msg of port.sent) {
+      if (msg.rpc === "cache_site_icon") {
+        port.triggerMessage({ req_id: msg.req_id, ok: true, data: {} });
+      }
+    }
+  };
+
+  const visitHost = async (host, portIndex = 0) => {
+    const url = `https://${host}/`;
+    const favIconUrl = `https://${host}/icon.png`;
+    mock.api.tabs.onUpdated.emit(
+      10,
+      { url, favIconUrl },
+      { id: 10, windowId: 1, active: true, url, favIconUrl }
+    );
+    await flushMicrotasks();
+    replyOk(portIndex);
+    await flushMicrotasks();
+  };
+
+  await controller.start();
+  await flushMicrotasks();
+  replyOk(0);
+  await flushMicrotasks();
+  assert.equal(uploads.filter((h) => h === "first.example").length, 1);
+
+  // Revisiting first.example hits cache
+  await visitHost("first.example");
+  assert.equal(uploads.filter((h) => h === "first.example").length, 1);
+
+  // Visit 33 other unconfigured tabs to evict first.example from LRU
+  for (let i = 1; i <= 33; i += 1) {
+    await visitHost(`other-${i}.example`);
+  }
+  await visitHost("first.example");
+  assert.equal(uploads.filter((h) => h === "first.example").length, 2);
+
+  // Clearing a rule via set_site_rule(host, null) drops first.example so next visit re-uploads
+  const clearPromise = controller.sendRpc("set_site_rule", {
+    host: "WWW.first.example",
+    input_id: null,
+  });
+  await flushMicrotasks();
+  const clearMsg = mock.ports[0].sent.findLast((msg) => msg.rpc === "set_site_rule");
+  mock.ports[0].triggerMessage({ req_id: clearMsg.req_id, ok: true, data: {} });
+  assert.equal((await clearPromise).ok, true);
+
+  await visitHost("first.example");
+  assert.equal(uploads.filter((h) => h === "first.example").length, 3);
+
+  // Snapshot row lacking icon_uri drops host from dedupe cache
+  const snapPromise = controller.sendRpc("get_sites_snapshot", {});
+  await flushMicrotasks();
+  const snapMsg = mock.ports[0].sent.findLast((msg) => msg.rpc === "get_sites_snapshot");
+  mock.ports[0].triggerMessage({
+    req_id: snapMsg.req_id,
+    ok: true,
+    data: {
+      site_rows: [{ id: "site:first.example", name: "first.example", icon_uri: null }],
+      input_sources: [],
+    },
+  });
+  assert.equal((await snapPromise).ok, true);
+
+  await visitHost("first.example");
+  assert.equal(uploads.filter((h) => h === "first.example").length, 4);
+
+  // Reconnecting port clears dedupe cache
+  mock.ports[0].triggerDisconnect("Desktop restarted");
+  await clock.advanceBy(RECONNECT_BACKOFF_MS[0]);
+  await flushMicrotasks();
+  assert.equal(mock.ports.length, 2);
+  await visitHost("first.example", 1);
+  assert.equal(uploads.filter((h) => h === "first.example").length, 5);
 
   controller.dispose();
 });

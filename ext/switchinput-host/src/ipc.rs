@@ -24,11 +24,8 @@ pub fn detect_dev_mode(
     if is_debug_build {
         return true;
     }
-    if env_dev == Some("1") {
-        return true;
-    }
-    if args.iter().any(|arg| arg == "--dev") {
-        return true;
+    if let Some(explicit) = detect_explicit_dev_mode(env_dev, args) {
+        return explicit;
     }
     if exe_path
         .and_then(|path| path.file_name())
@@ -38,6 +35,16 @@ pub fn detect_dev_mode(
         return true;
     }
     false
+}
+
+pub fn detect_explicit_dev_mode(env_dev: Option<&str>, args: &[String]) -> Option<bool> {
+    if env_dev == Some("1") || args.iter().any(|arg| arg == "--dev") {
+        return Some(true);
+    }
+    if env_dev == Some("0") {
+        return Some(false);
+    }
+    None
 }
 
 pub fn current_dev_mode() -> bool {
@@ -53,70 +60,98 @@ pub fn current_dev_mode() -> bool {
 }
 
 #[cfg(any(unix, test))]
-fn resolve_unix_ipc_path(
+fn resolve_unix_ipc_paths(
     override_path: Option<&str>,
     is_dev: bool,
+    allow_fallback: bool,
     is_macos: bool,
     home: Option<&str>,
     xdg_runtime_dir: Option<&str>,
-) -> io::Result<PathBuf> {
+) -> io::Result<Vec<PathBuf>> {
     if let Some(path) = override_path.filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(path));
+        return Ok(vec![PathBuf::from(path)]);
     }
 
     if is_macos {
         let home = home
             .filter(|value| !value.is_empty())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-        let socket_name = if is_dev { "ipc-dev.sock" } else { "ipc.sock" };
-        return Ok(PathBuf::from(home)
+        let base = PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("SwitchInput")
-            .join(socket_name));
+            .join("SwitchInput");
+        let primary = base.join(if is_dev { "ipc-dev.sock" } else { "ipc.sock" });
+        if !allow_fallback {
+            return Ok(vec![primary]);
+        }
+        let alternate = base.join(if is_dev { "ipc.sock" } else { "ipc-dev.sock" });
+        return Ok(vec![primary, alternate]);
     }
 
-    let socket_name = if is_dev {
+    let base = if let Some(runtime_dir) = xdg_runtime_dir.filter(|value| !value.is_empty()) {
+        PathBuf::from(runtime_dir)
+    } else {
+        PathBuf::from("/tmp")
+    };
+    let primary = base.join(if is_dev {
         "switchinput-ipc-dev.sock"
     } else {
         "switchinput-ipc.sock"
-    };
-    if let Some(runtime_dir) = xdg_runtime_dir.filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(runtime_dir).join(socket_name));
+    });
+    if !allow_fallback {
+        return Ok(vec![primary]);
     }
-    Ok(PathBuf::from("/tmp").join(socket_name))
+    let alternate = base.join(if is_dev {
+        "switchinput-ipc.sock"
+    } else {
+        "switchinput-ipc-dev.sock"
+    });
+    Ok(vec![primary, alternate])
 }
 
 #[cfg(any(windows, test))]
-fn resolve_windows_pipe_name(
+fn resolve_windows_pipe_names(
     override_path: Option<&str>,
     user_sid: &str,
     is_dev: bool,
-) -> String {
+    allow_fallback: bool,
+) -> Vec<String> {
     if let Some(path) = override_path.filter(|value| !value.is_empty()) {
-        return path.to_owned();
+        return vec![path.to_owned()];
     }
-    if is_dev {
-        format!(r"\\.\pipe\SwitchInput-{user_sid}-browser-dev-v1")
-    } else {
-        format!(r"\\.\pipe\SwitchInput-{user_sid}-browser-v1")
+    let pipe_for = |dev: bool| {
+        if dev {
+            format!(r"\\.\pipe\SwitchInput-{user_sid}-browser-dev-v1")
+        } else {
+            format!(r"\\.\pipe\SwitchInput-{user_sid}-browser-v1")
+        }
+    };
+    let primary = pipe_for(is_dev);
+    if !allow_fallback {
+        return vec![primary];
     }
+    vec![primary, pipe_for(!is_dev)]
 }
 
 #[cfg(unix)]
-pub fn resolve_endpoint() -> io::Result<IpcEndpoint> {
+pub fn resolve_endpoints() -> io::Result<Vec<IpcEndpoint>> {
     let override_path = env::var("SWITCHINPUT_IPC_PATH").ok();
+    let env_dev = env::var("SWITCHINPUT_IPC_DEV").ok();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let allow_fallback = override_path.as_deref().is_none_or(str::is_empty)
+        && detect_explicit_dev_mode(env_dev.as_deref(), &args).is_none();
     let is_dev = current_dev_mode();
     let home = env::var("HOME").ok();
     let xdg_runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
-    let path = resolve_unix_ipc_path(
+    let paths = resolve_unix_ipc_paths(
         override_path.as_deref(),
         is_dev,
+        allow_fallback,
         cfg!(target_os = "macos"),
         home.as_deref(),
         xdg_runtime_dir.as_deref(),
     )?;
-    Ok(IpcEndpoint::UnixSocket(path))
+    Ok(paths.into_iter().map(IpcEndpoint::UnixSocket).collect())
 }
 
 #[cfg(unix)]
@@ -125,6 +160,18 @@ pub fn connect(endpoint: &IpcEndpoint) -> io::Result<UnixTransport> {
     let stream = std::os::unix::net::UnixStream::connect(path)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     Ok(UnixTransport { stream })
+}
+
+#[cfg(unix)]
+pub fn connect_any(endpoints: &[IpcEndpoint]) -> io::Result<UnixTransport> {
+    let mut last_err = None;
+    for endpoint in endpoints {
+        match connect(endpoint) {
+            Ok(transport) => return Ok(transport),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No IPC endpoints")))
 }
 
 #[cfg(unix)]
@@ -153,17 +200,21 @@ impl IpcTransport for UnixTransport {
 }
 
 #[cfg(windows)]
-pub fn resolve_endpoint() -> io::Result<IpcEndpoint> {
+pub fn resolve_endpoints() -> io::Result<Vec<IpcEndpoint>> {
     let override_path = env::var("SWITCHINPUT_IPC_PATH").ok();
     if let Some(path) = override_path.filter(|value| !value.is_empty()) {
-        return Ok(IpcEndpoint::NamedPipe(path));
+        return Ok(vec![IpcEndpoint::NamedPipe(path)]);
     }
+    let env_dev = env::var("SWITCHINPUT_IPC_DEV").ok();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let allow_fallback = detect_explicit_dev_mode(env_dev.as_deref(), &args).is_none();
     let is_dev = current_dev_mode();
     let sid_buf = win32::current_user_token_user_buf()?;
     let user_sid = win32::token_user_sid_string(&sid_buf)?;
-    Ok(IpcEndpoint::NamedPipe(resolve_windows_pipe_name(
-        None, &user_sid, is_dev,
-    )))
+    Ok(resolve_windows_pipe_names(None, &user_sid, is_dev, allow_fallback)
+        .into_iter()
+        .map(IpcEndpoint::NamedPipe)
+        .collect())
 }
 
 #[cfg(windows)]
@@ -171,6 +222,18 @@ pub fn connect(endpoint: &IpcEndpoint) -> io::Result<NamedPipeTransport> {
     let IpcEndpoint::NamedPipe(pipe_name) = endpoint;
     let file = win32::open_verified_pipe(pipe_name)?;
     Ok(NamedPipeTransport { file })
+}
+
+#[cfg(windows)]
+pub fn connect_any(endpoints: &[IpcEndpoint]) -> io::Result<NamedPipeTransport> {
+    let mut last_err = None;
+    for endpoint in endpoints {
+        match connect(endpoint) {
+            Ok(transport) => return Ok(transport),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No IPC endpoints")))
 }
 
 #[cfg(windows)]
@@ -446,6 +509,13 @@ mod tests {
         assert!(detect_dev_mode(true, None, &[], Some(Path::new("/bin/switchinput-host"))));
         assert!(detect_dev_mode(false, Some("1"), &[], Some(Path::new("/bin/switchinput-host"))));
         assert!(!detect_dev_mode(false, Some("0"), &[], Some(Path::new("/bin/switchinput-host"))));
+        assert_eq!(detect_explicit_dev_mode(None, &[]), None);
+        assert_eq!(detect_explicit_dev_mode(Some("1"), &[]), Some(true));
+        assert_eq!(detect_explicit_dev_mode(Some("0"), &[]), Some(false));
+        assert_eq!(
+            detect_explicit_dev_mode(None, &["--dev".to_owned()]),
+            Some(true)
+        );
         assert!(detect_dev_mode(
             false,
             None,
@@ -468,59 +538,142 @@ mod tests {
 
     #[test]
     fn unix_paths_cover_macos_linux_dev_release_and_override() {
-        let override_path = resolve_unix_ipc_path(
+        let override_path = resolve_unix_ipc_paths(
             Some("/custom/test.sock"),
             false,
+            true,
             true,
             Some("/Users/alice"),
             None,
         )
         .expect("override");
-        assert_eq!(override_path, PathBuf::from("/custom/test.sock"));
+        assert_eq!(override_path, vec![PathBuf::from("/custom/test.sock")]);
 
         let mac_release =
-            resolve_unix_ipc_path(None, false, true, Some("/Users/alice"), None).expect("mac");
+            resolve_unix_ipc_paths(None, false, true, true, Some("/Users/alice"), None)
+                .expect("mac");
         assert_eq!(
             mac_release,
-            PathBuf::from("/Users/alice/Library/Application Support/SwitchInput/ipc.sock")
+            vec![
+                PathBuf::from("/Users/alice/Library/Application Support/SwitchInput/ipc.sock"),
+                PathBuf::from("/Users/alice/Library/Application Support/SwitchInput/ipc-dev.sock"),
+            ]
         );
 
         let mac_dev =
-            resolve_unix_ipc_path(None, true, true, Some("/Users/alice"), None).expect("mac dev");
+            resolve_unix_ipc_paths(None, true, true, true, Some("/Users/alice"), None)
+                .expect("mac dev");
         assert_eq!(
             mac_dev,
-            PathBuf::from("/Users/alice/Library/Application Support/SwitchInput/ipc-dev.sock")
+            vec![
+                PathBuf::from("/Users/alice/Library/Application Support/SwitchInput/ipc-dev.sock"),
+                PathBuf::from("/Users/alice/Library/Application Support/SwitchInput/ipc.sock"),
+            ]
         );
 
-        let linux_xdg = resolve_unix_ipc_path(None, false, false, Some("/home/a"), Some("/run/user/1000"))
-            .expect("linux xdg");
-        assert_eq!(linux_xdg, PathBuf::from("/run/user/1000/switchinput-ipc.sock"));
+        let mac_explicit =
+            resolve_unix_ipc_paths(None, true, false, true, Some("/Users/alice"), None)
+                .expect("mac explicit");
+        assert_eq!(
+            mac_explicit,
+            vec![PathBuf::from(
+                "/Users/alice/Library/Application Support/SwitchInput/ipc-dev.sock"
+            )]
+        );
 
-        let linux_xdg_dev = resolve_unix_ipc_path(None, true, false, Some("/home/a"), Some("/run/user/1000"))
-            .expect("linux xdg dev");
+        let linux_xdg = resolve_unix_ipc_paths(
+            None,
+            false,
+            false,
+            false,
+            Some("/home/a"),
+            Some("/run/user/1000"),
+        )
+        .expect("linux xdg");
+        assert_eq!(
+            linux_xdg,
+            vec![PathBuf::from("/run/user/1000/switchinput-ipc.sock")]
+        );
+
+        let linux_xdg_dev = resolve_unix_ipc_paths(
+            None,
+            true,
+            true,
+            false,
+            Some("/home/a"),
+            Some("/run/user/1000"),
+        )
+        .expect("linux xdg dev");
         assert_eq!(
             linux_xdg_dev,
-            PathBuf::from("/run/user/1000/switchinput-ipc-dev.sock")
+            vec![
+                PathBuf::from("/run/user/1000/switchinput-ipc-dev.sock"),
+                PathBuf::from("/run/user/1000/switchinput-ipc.sock"),
+            ]
         );
 
-        let linux_tmp = resolve_unix_ipc_path(None, false, false, Some("/home/a"), None)
+        let linux_tmp = resolve_unix_ipc_paths(None, false, false, false, Some("/home/a"), None)
             .expect("linux tmp");
-        assert_eq!(linux_tmp, PathBuf::from("/tmp/switchinput-ipc.sock"));
+        assert_eq!(linux_tmp, vec![PathBuf::from("/tmp/switchinput-ipc.sock")]);
     }
 
     #[test]
     fn windows_pipe_names_cover_dev_release_and_override() {
         assert_eq!(
-            resolve_windows_pipe_name(Some(r"\\.\pipe\custom"), "S-1-5-21-1", false),
-            r"\\.\pipe\custom"
+            resolve_windows_pipe_names(Some(r"\\.\pipe\custom"), "S-1-5-21-1", false, true),
+            vec![r"\\.\pipe\custom".to_owned()]
         );
         assert_eq!(
-            resolve_windows_pipe_name(None, "S-1-5-21-1", false),
-            r"\\.\pipe\SwitchInput-S-1-5-21-1-browser-v1"
+            resolve_windows_pipe_names(None, "S-1-5-21-1", false, true),
+            vec![
+                r"\\.\pipe\SwitchInput-S-1-5-21-1-browser-v1".to_owned(),
+                r"\\.\pipe\SwitchInput-S-1-5-21-1-browser-dev-v1".to_owned(),
+            ]
         );
         assert_eq!(
-            resolve_windows_pipe_name(None, "S-1-5-21-1", true),
-            r"\\.\pipe\SwitchInput-S-1-5-21-1-browser-dev-v1"
+            resolve_windows_pipe_names(None, "S-1-5-21-1", true, false),
+            vec![r"\\.\pipe\SwitchInput-S-1-5-21-1-browser-dev-v1".to_owned()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_any_falls_back_to_alternate_and_prefers_primary() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("si-ipc-fb-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let primary_path = dir.join("primary.sock");
+        let alt_path = dir.join("alt.sock");
+
+        let alt_listener = UnixListener::bind(&alt_path).expect("bind alt");
+        let endpoints = vec![
+            IpcEndpoint::UnixSocket(primary_path.clone()),
+            IpcEndpoint::UnixSocket(alt_path.clone()),
+        ];
+
+        let mut transport = connect_any(&endpoints).expect("connect alt fallback");
+        let (mut accepted_alt, _) = alt_listener.accept().expect("accept alt");
+        transport.send_frame(b"alt").expect("send alt");
+        let received = crate::protocol::read_ipc_frame(&mut accepted_alt)
+            .expect("read alt")
+            .expect("alt frame");
+        assert_eq!(received, b"alt");
+
+        let primary_listener = UnixListener::bind(&primary_path).expect("bind primary");
+        let mut transport2 = connect_any(&endpoints).expect("connect primary preferred");
+        let (mut accepted_primary, _) = primary_listener.accept().expect("accept primary");
+        transport2.send_frame(b"pri").expect("send primary");
+        let received_primary = crate::protocol::read_ipc_frame(&mut accepted_primary)
+            .expect("read primary")
+            .expect("primary frame");
+        assert_eq!(received_primary, b"pri");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

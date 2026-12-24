@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::thread;
 
 fn main() -> ExitCode {
-    let endpoint = match ipc::resolve_endpoint() {
-        Ok(endpoint) => endpoint,
+    let endpoints = match ipc::resolve_endpoints() {
+        Ok(endpoints) => endpoints,
         Err(err) => {
             eprintln!("switchinput-host: failed to resolve IPC endpoint: {err}");
             return ExitCode::FAILURE;
@@ -25,7 +25,7 @@ fn main() -> ExitCode {
 
     let stdout = io::stdout();
     forwarder::run_forwarder(&inbox, env!("CARGO_PKG_VERSION"), stdout.lock(), || {
-        ipc::connect(&endpoint)
+        ipc::connect_any(&endpoints)
     });
 
     match reader_handle.join() {
