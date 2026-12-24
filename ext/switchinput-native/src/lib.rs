@@ -1,5 +1,7 @@
 //! Native engine and platform bridge for SwitchInput (`switchinput-native`).
 
+mod browser_install;
+mod browser_ipc;
 mod engine;
 mod model;
 mod platform;
@@ -12,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nsh_core::prelude::*;
 
-use crate::engine::SwitchEngine;
+use crate::browser_ipc::IpcServer;
+use crate::engine::{AppActivationOutcome, SwitchEngine};
 use crate::model::{
     ActionResult, AppEntry, AppSnapshot, InputPreferenceStats, InputSource, PermissionStatus,
     PersistedConfig, SaveSyncConfigRequest, SaveSyncConfigResult,
@@ -306,10 +309,81 @@ fn demo_config() -> PersistedConfig {
 struct BridgeInner {
     engine: Arc<Mutex<SwitchEngine>>,
     backend: Arc<dyn PlatformBackend>,
+    browser_ipc: Option<IpcServer>,
     storage: Option<ConfigStorage>,
     stats_dirty: Arc<AtomicBool>,
     last_key_at: Arc<Mutex<Option<Instant>>>,
     sync: SyncCoordinator,
+}
+
+fn apply_activation_outcome(
+    outcome: AppActivationOutcome,
+    engine_ref: &Arc<Mutex<SwitchEngine>>,
+    backend_ref: &Arc<dyn PlatformBackend>,
+    storage_ref: &Option<ConfigStorage>,
+    stats_dirty_ref: &Arc<AtomicBool>,
+) {
+    if outcome.stats_recorded {
+        stats_dirty_ref.store(true, Ordering::SeqCst);
+    }
+    flush_dirty_config_parts(engine_ref, storage_ref, stats_dirty_ref);
+    if let Some(input_id) = outcome.target_input {
+        let clear_older = !backend_ref.pushes_input_source_changes();
+        match backend_ref.select_input_source(&input_id) {
+            Ok(()) => {
+                let actual = backend_ref
+                    .current_input_source_id()
+                    .or(Some(input_id));
+                if let Ok(mut engine) = engine_ref.lock() {
+                    let _ = engine.on_programmatic_input_source_sync_with_options(
+                        actual,
+                        now_ms(),
+                        true,
+                        clear_older,
+                    );
+                    engine.set_last_error(None);
+                }
+            }
+            Err(err) => {
+                let actual = backend_ref.current_input_source_id();
+                let recorded = if let Ok(mut engine) = engine_ref.lock() {
+                    let recorded = engine.on_programmatic_input_source_sync_with_options(
+                        actual,
+                        now_ms(),
+                        false,
+                        clear_older,
+                    );
+                    engine.set_last_error(Some(err));
+                    recorded
+                } else {
+                    false
+                };
+                if recorded {
+                    stats_dirty_ref.store(true, Ordering::SeqCst);
+                    flush_dirty_config_parts(engine_ref, storage_ref, stats_dirty_ref);
+                }
+            }
+        }
+    }
+}
+
+fn poll_due_deadlines(
+    engine_ref: &Arc<Mutex<SwitchEngine>>,
+    backend_ref: &Arc<dyn PlatformBackend>,
+    storage_ref: &Option<ConfigStorage>,
+    stats_dirty_ref: &Arc<AtomicBool>,
+) {
+    let now = now_ms();
+    let due_outcome = engine_ref.lock().ok().and_then(|mut engine| {
+        if engine.next_deadline_ms().is_some_and(|deadline| now >= deadline) {
+            engine.poll_deadlines(now)
+        } else {
+            None
+        }
+    });
+    if let Some(outcome) = due_outcome {
+        apply_activation_outcome(outcome, engine_ref, backend_ref, storage_ref, stats_dirty_ref);
+    }
 }
 
 fn persist_config_parts(
@@ -427,15 +501,85 @@ impl BridgeInner {
         if self.backend.is_monitoring() {
             return;
         }
+        let deadline_engine = Arc::clone(&self.engine);
+        self.backend.set_deadline_provider(Some(Arc::new(move || {
+            deadline_engine
+                .lock()
+                .ok()
+                .and_then(|engine| engine.next_deadline_ms())
+        })));
+
         let initial_frontmost = self.backend.frontmost_app();
-        if let Some(app) = initial_frontmost {
-            let observed_input = if self.backend.pushes_input_source_changes() {
-                None
-            } else {
-                self.backend.current_input_source_id()
-            };
+        let replay = self
+            .browser_ipc
+            .as_ref()
+            .map(IpcServer::replay_states)
+            .unwrap_or_default();
+        let observed_initial = if initial_frontmost.is_none()
+            || self.backend.pushes_input_source_changes()
+        {
+            None
+        } else {
+            self.backend.current_input_source_id()
+        };
+        let same_browser_already_active = initial_frontmost.as_ref().is_some_and(|app| {
+            self.engine
+                .lock()
+                .ok()
+                .is_some_and(|engine| engine.is_app_actively_current(&app.id))
+        });
+
+        if same_browser_already_active {
+            let active_id = initial_frontmost
+                .as_ref()
+                .map(|app| app.id.as_str())
+                .unwrap_or_default();
+            let now = now_ms();
+            let mut outcomes = Vec::new();
             if let Ok(mut engine) = self.engine.lock() {
-                let _ = engine.on_app_activated_with_observed_input(app, observed_input, now_ms());
+                for event in replay {
+                    if event.browser_app_id == active_id {
+                        outcomes.push(engine.on_browser_site_changed(
+                            event,
+                            observed_initial.clone(),
+                            now,
+                        ));
+                    } else {
+                        engine.update_browser_site_cache(event, now);
+                    }
+                }
+            }
+            for outcome in outcomes {
+                apply_activation_outcome(
+                    outcome,
+                    &self.engine,
+                    &self.backend,
+                    &self.storage,
+                    &self.stats_dirty,
+                );
+            }
+        } else {
+            if !replay.is_empty()
+                && let Ok(mut engine) = self.engine.lock()
+            {
+                let now = now_ms();
+                for event in replay {
+                    engine.update_browser_site_cache(event, now);
+                }
+            }
+            if let Some(app) = initial_frontmost {
+                let outcome = self.engine.lock().ok().map(|mut engine| {
+                    engine.on_app_activated_with_observed_input(app, observed_initial, now_ms())
+                });
+                if let Some(outcome) = outcome {
+                    apply_activation_outcome(
+                        outcome,
+                        &self.engine,
+                        &self.backend,
+                        &self.storage,
+                        &self.stats_dirty,
+                    );
+                }
             }
         }
 
@@ -445,53 +589,173 @@ impl BridgeInner {
         let stats_dirty_ref = Arc::clone(&self.stats_dirty);
         let last_key_at_ref = Arc::clone(&self.last_key_at);
 
-        let callback: EventCallback = Arc::new(move |event| match event {
-            PlatformEvent::AppActivated(app) => {
-                let observed_input = if backend_ref.pushes_input_source_changes() {
-                    None
-                } else {
-                    backend_ref.current_input_source_id()
-                };
-                let outcome = {
-                    let Ok(mut engine) = engine_ref.lock() else {
-                        return;
+        let callback: EventCallback = Arc::new(move |event| {
+            if !matches!(event, PlatformEvent::DeadlineTick | PlatformEvent::IdleTick) {
+                poll_due_deadlines(&engine_ref, &backend_ref, &storage_ref, &stats_dirty_ref);
+            }
+
+            match event {
+                PlatformEvent::AppActivated(app) => {
+                    let observed_input = if backend_ref.pushes_input_source_changes() {
+                        None
+                    } else {
+                        backend_ref.current_input_source_id()
                     };
-                    engine.on_app_activated_with_observed_input(app, observed_input, now_ms())
-                };
-                if outcome.stats_recorded {
-                    stats_dirty_ref.store(true, Ordering::SeqCst);
+                    let outcome = {
+                        let Ok(mut engine) = engine_ref.lock() else {
+                            return;
+                        };
+                        engine.on_app_activated_with_observed_input(app, observed_input, now_ms())
+                    };
+                    apply_activation_outcome(
+                        outcome,
+                        &engine_ref,
+                        &backend_ref,
+                        &storage_ref,
+                        &stats_dirty_ref,
+                    );
                 }
-                flush_dirty_config_parts(&engine_ref, &storage_ref, &stats_dirty_ref);
-                if let Some(input_id) = outcome.target_input {
-                    match backend_ref.select_input_source(&input_id) {
-                        Ok(()) => {
-                            let actual = backend_ref
-                                .current_input_source_id()
-                                .or(Some(input_id));
-                            if let Ok(mut engine) = engine_ref.lock() {
-                                let _ = engine.on_programmatic_input_source_sync(
-                                    actual,
-                                    now_ms(),
-                                    true,
-                                );
-                                engine.set_last_error(None);
+                PlatformEvent::InputSourceChanged(input_id) => {
+                    let recorded = {
+                        let Ok(mut engine) = engine_ref.lock() else {
+                            return;
+                        };
+                        engine.on_input_source_changed(input_id, now_ms())
+                    };
+                    if recorded {
+                        stats_dirty_ref.store(true, Ordering::SeqCst);
+                        if let Ok(mut last_key_at) = last_key_at_ref.lock() {
+                            *last_key_at = Some(Instant::now());
+                        }
+                    }
+                }
+                PlatformEvent::KeyPressed(key_info) => {
+                    let observed_input = if backend_ref.pushes_input_source_changes() {
+                        let current_missing = engine_ref
+                            .lock()
+                            .map(|engine| engine.current_input_id().is_none())
+                            .unwrap_or(true);
+                        if current_missing {
+                            backend_ref.current_input_source_id()
+                        } else {
+                            None
+                        }
+                    } else {
+                        backend_ref.current_input_source_id()
+                    };
+                    let recorded = {
+                        let Ok(mut engine) = engine_ref.lock() else {
+                            return;
+                        };
+                        engine.on_key_event(key_info, observed_input.as_deref(), now_ms())
+                    };
+                    if recorded {
+                        stats_dirty_ref.store(true, Ordering::SeqCst);
+                        if let Ok(mut last_key_at) = last_key_at_ref.lock() {
+                            *last_key_at = Some(Instant::now());
+                        }
+                    }
+                }
+                PlatformEvent::BrowserSiteChanged(event) => {
+                    let is_foreground = backend_ref
+                        .frontmost_app()
+                        .is_some_and(|app| app.id == event.browser_app_id);
+                    if !is_foreground {
+                        if let Ok(mut engine) = engine_ref.lock() {
+                            engine.update_browser_site_cache(event, now_ms());
+                        }
+                    } else {
+                        let observed_input = if backend_ref.pushes_input_source_changes() {
+                            None
+                        } else {
+                            backend_ref.current_input_source_id()
+                        };
+                        let outcome = engine_ref.lock().ok().map(|mut engine| {
+                            engine.on_browser_site_changed(event, observed_input, now_ms())
+                        });
+                        if let Some(outcome) = outcome {
+                            apply_activation_outcome(
+                                outcome,
+                                &engine_ref,
+                                &backend_ref,
+                                &storage_ref,
+                                &stats_dirty_ref,
+                            );
+                        }
+                    }
+                }
+                PlatformEvent::BrowserHostDisconnected(disconnect) => {
+                    let outcome = engine_ref
+                        .lock()
+                        .ok()
+                        .map(|mut engine| engine.on_browser_host_disconnected(disconnect, now_ms()));
+                    if let Some(outcome) = outcome {
+                        apply_activation_outcome(
+                            outcome,
+                            &engine_ref,
+                            &backend_ref,
+                            &storage_ref,
+                            &stats_dirty_ref,
+                        );
+                    }
+                }
+                PlatformEvent::DeadlineTick => {
+                    let outcome = engine_ref
+                        .lock()
+                        .ok()
+                        .and_then(|mut engine| engine.poll_deadlines(now_ms()));
+                    if let Some(outcome) = outcome {
+                        apply_activation_outcome(
+                            outcome,
+                            &engine_ref,
+                            &backend_ref,
+                            &storage_ref,
+                            &stats_dirty_ref,
+                        );
+                    }
+                }
+                PlatformEvent::IdleTick => {
+                    if !backend_ref.pushes_input_source_changes() {
+                        let needs_poll = engine_ref
+                            .lock()
+                            .map(|engine| engine.needs_input_source_poll())
+                            .unwrap_or(false);
+                        if needs_poll {
+                            let polled = backend_ref.current_input_source_id();
+                            let polled_recorded = engine_ref
+                                .lock()
+                                .map(|mut engine| engine.on_input_source_changed(polled, now_ms()))
+                                .unwrap_or(false);
+                            if polled_recorded {
+                                stats_dirty_ref.store(true, Ordering::SeqCst);
+                                if let Ok(mut last_key_at) = last_key_at_ref.lock() {
+                                    *last_key_at = Some(Instant::now());
+                                }
                             }
                         }
-                        Err(err) => {
-                            let actual = backend_ref.current_input_source_id();
-                            let recorded = if let Ok(mut engine) = engine_ref.lock() {
-                                let recorded = engine.on_programmatic_input_source_sync(
-                                    actual,
-                                    now_ms(),
-                                    false,
-                                );
-                                engine.set_last_error(Some(err));
-                                recorded
-                            } else {
-                                false
-                            };
-                            if recorded {
-                                stats_dirty_ref.store(true, Ordering::SeqCst);
+                    }
+                    let deadline_outcome = engine_ref
+                        .lock()
+                        .ok()
+                        .and_then(|mut engine| engine.poll_deadlines(now_ms()));
+                    if let Some(outcome) = deadline_outcome {
+                        apply_activation_outcome(
+                            outcome,
+                            &engine_ref,
+                            &backend_ref,
+                            &storage_ref,
+                            &stats_dirty_ref,
+                        );
+                    } else {
+                        if stats_dirty_ref.load(Ordering::SeqCst) {
+                            let should_flush = last_key_at_ref
+                                .lock()
+                                .ok()
+                                .and_then(|last_key_at| *last_key_at)
+                                .is_some_and(|last_key_at| {
+                                    last_key_at.elapsed() >= Duration::from_secs(3)
+                                });
+                            if should_flush {
                                 flush_dirty_config_parts(
                                     &engine_ref,
                                     &storage_ref,
@@ -502,91 +766,8 @@ impl BridgeInner {
                     }
                 }
             }
-            PlatformEvent::InputSourceChanged(input_id) => {
-                let recorded = {
-                    let Ok(mut engine) = engine_ref.lock() else {
-                        return;
-                    };
-                    engine.on_input_source_changed(input_id, now_ms())
-                };
-                if recorded {
-                    stats_dirty_ref.store(true, Ordering::SeqCst);
-                    if let Ok(mut last_key_at) = last_key_at_ref.lock() {
-                        *last_key_at = Some(Instant::now());
-                    }
-                }
-            }
-            PlatformEvent::KeyPressed(key_info) => {
-                let observed_input = if backend_ref.pushes_input_source_changes() {
-                    let current_missing = engine_ref
-                        .lock()
-                        .map(|engine| engine.current_input_id().is_none())
-                        .unwrap_or(true);
-                    if current_missing {
-                        backend_ref.current_input_source_id()
-                    } else {
-                        None
-                    }
-                } else {
-                    backend_ref.current_input_source_id()
-                };
-                let recorded = {
-                    let Ok(mut engine) = engine_ref.lock() else {
-                        return;
-                    };
-                    engine.on_key_event(key_info, observed_input.as_deref(), now_ms())
-                };
-                if recorded {
-                    stats_dirty_ref.store(true, Ordering::SeqCst);
-                    if let Ok(mut last_key_at) = last_key_at_ref.lock() {
-                        *last_key_at = Some(Instant::now());
-                    }
-                }
-            }
-            PlatformEvent::IdleTick => {
-                if !backend_ref.pushes_input_source_changes() {
-                    let needs_poll = engine_ref
-                        .lock()
-                        .map(|engine| engine.needs_input_source_poll())
-                        .unwrap_or(false);
-                    if needs_poll {
-                        let polled = backend_ref.current_input_source_id();
-                        let polled_recorded = engine_ref
-                            .lock()
-                            .map(|mut engine| engine.on_input_source_changed(polled, now_ms()))
-                            .unwrap_or(false);
-                        if polled_recorded {
-                            stats_dirty_ref.store(true, Ordering::SeqCst);
-                            if let Ok(mut last_key_at) = last_key_at_ref.lock() {
-                                *last_key_at = Some(Instant::now());
-                            }
-                        }
-                    }
-                }
-                let idle_recorded = engine_ref
-                    .lock()
-                    .map(|mut engine| engine.on_idle_tick(now_ms()))
-                    .unwrap_or(false);
-                if idle_recorded {
-                    stats_dirty_ref.store(true, Ordering::SeqCst);
-                    flush_dirty_config_parts(&engine_ref, &storage_ref, &stats_dirty_ref);
-                } else if stats_dirty_ref.load(Ordering::SeqCst) {
-                    let should_flush = last_key_at_ref
-                        .lock()
-                        .ok()
-                        .and_then(|last_key_at| *last_key_at)
-                        .is_some_and(|last_key_at| {
-                            last_key_at.elapsed() >= Duration::from_secs(3)
-                        });
-                    if should_flush {
-                        flush_dirty_config_parts(
-                            &engine_ref,
-                            &storage_ref,
-                            &stats_dirty_ref,
-                        );
-                    }
-                }
-            }
+
+            poll_due_deadlines(&engine_ref, &backend_ref, &storage_ref, &stats_dirty_ref);
         });
 
         if let Err(err) = self.backend.start_monitoring(callback)
@@ -675,6 +856,7 @@ impl SwitchInputBridge {
         let inner = Arc::new(BridgeInner {
             engine,
             backend,
+            browser_ipc: Some(IpcServer::new()),
             storage: Some(storage),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -704,6 +886,7 @@ impl SwitchInputBridge {
         let inner = Arc::new(BridgeInner {
             engine,
             backend,
+            browser_ipc: None,
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -716,6 +899,20 @@ impl SwitchInputBridge {
 
     /// Starts background app-switch and typed-input habit monitoring.
     pub fn start(&self) {
+        if let Err(err) = browser_install::ensure_installed_if_embedded()
+            && let Ok(mut engine) = self.inner.engine.lock()
+        {
+            engine.set_last_error(Some(err));
+        }
+        if let Some(ipc) = self.inner.browser_ipc.as_ref() {
+            let ipc_backend = Arc::clone(&self.inner.backend);
+            if let Err(err) = ipc.start(Arc::new(move |event| {
+                ipc_backend.inject_event(event);
+            })) && let Ok(mut engine) = self.inner.engine.lock()
+            {
+                engine.set_last_error(Some(err));
+            }
+        }
         self.inner.start_monitor();
         self.inner.sync.start();
     }
@@ -724,6 +921,10 @@ impl SwitchInputBridge {
     pub fn stop(&self) {
         self.inner.backend.close_permission_panel();
         self.inner.backend.stop_monitoring();
+        self.inner.backend.set_deadline_provider(None);
+        if let Some(ipc) = self.inner.browser_ipc.as_ref() {
+            ipc.stop();
+        }
         self.inner.flush_dirty_config();
         self.inner.sync.stop();
     }
@@ -968,6 +1169,10 @@ impl SwitchInputBridge {
 impl Drop for BridgeInner {
     fn drop(&mut self) {
         self.backend.stop_monitoring();
+        self.backend.set_deadline_provider(None);
+        if let Some(ipc) = self.browser_ipc.as_ref() {
+            ipc.stop();
+        }
         self.flush_dirty_config();
         self.sync.stop();
     }
@@ -976,6 +1181,10 @@ impl Drop for BridgeInner {
 impl Drop for SwitchInputBridge {
     fn drop(&mut self) {
         self.inner.backend.stop_monitoring();
+        self.inner.backend.set_deadline_provider(None);
+        if let Some(ipc) = self.inner.browser_ipc.as_ref() {
+            ipc.stop();
+        }
         self.inner.flush_dirty_config();
         self.inner.sync.stop();
     }
@@ -1394,6 +1603,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -1447,6 +1657,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: Some(storage.clone()),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -1566,6 +1777,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -1643,6 +1855,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: Some(storage.clone()),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -1704,6 +1917,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -1745,6 +1959,7 @@ mod tests {
             inner: Arc::new(BridgeInner {
                 engine,
                 backend: backend.clone(),
+                browser_ipc: None,
                 storage: None,
                 stats_dirty: Arc::new(AtomicBool::new(false)),
                 last_key_at: Arc::new(Mutex::new(None)),
@@ -1790,6 +2005,7 @@ mod tests {
             inner: Arc::new(BridgeInner {
                 engine,
                 backend: backend.clone(),
+                browser_ipc: None,
                 storage: None,
                 stats_dirty: Arc::new(AtomicBool::new(false)),
                 last_key_at: Arc::new(Mutex::new(None)),
@@ -1829,6 +2045,7 @@ mod tests {
             inner: Arc::new(BridgeInner {
                 engine,
                 backend: backend.clone(),
+                browser_ipc: None,
                 storage: None,
                 stats_dirty: Arc::new(AtomicBool::new(false)),
                 last_key_at: Arc::new(Mutex::new(None)),
@@ -1861,6 +2078,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -1907,6 +2125,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: None,
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -2098,6 +2317,7 @@ mod tests {
         let bridge = BridgeInner {
             engine,
             backend,
+            browser_ipc: None,
             storage: Some(storage),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -2350,6 +2570,7 @@ mod tests {
         let inner = Arc::new(BridgeInner {
             engine,
             backend: backend.clone(),
+            browser_ipc: None,
             storage: Some(storage),
             stats_dirty: Arc::new(AtomicBool::new(false)),
             last_key_at: Arc::new(Mutex::new(None)),
@@ -2577,5 +2798,268 @@ mod tests {
         );
         drop(inner_fail);
         let _ = std::fs::remove_file(path_fail);
+    }
+
+    fn test_site_event(
+        browser_app_id: &str,
+        instance_id: &str,
+        seq: u64,
+        ts: u64,
+        window_count: u32,
+        window_focused: bool,
+        page_focused: Option<bool>,
+        host: Option<&str>,
+    ) -> crate::model::BrowserSiteEvent {
+        crate::model::BrowserSiteEvent {
+            browser_app_id: browser_app_id.to_owned(),
+            instance_id: instance_id.to_owned(),
+            seq,
+            ts,
+            window_id: 1,
+            tab_id: Some(10),
+            window_count,
+            window_focused,
+            page_focused,
+            host: host.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn browser_site_foreground_mismatch_updates_cache_only() {
+        let chrome = "com.google.Chrome";
+        let vscode = "com.microsoft.VSCode";
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+
+        let mut cfg = PersistedConfig::default();
+        cfg.rules.insert(chrome.into(), en.into());
+        cfg.rules.insert("site:feishu.cn".into(), zh.into());
+
+        let backend = Arc::new(EventBackend::new(
+            Some(en.into()),
+            Some(app_entry(vscode, "VS Code", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(cfg, None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend: backend.clone(),
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+        inner.start_monitor();
+        let cb = backend.callback();
+
+        // Physical foreground is VS Code, so Chrome site event MUST update cache without switching.
+        cb(PlatformEvent::BrowserSiteChanged(test_site_event(
+            chrome,
+            "inst-1",
+            1,
+            now_ms(),
+            1,
+            true,
+            Some(true),
+            Some("feishu.cn"),
+        )));
+        assert_eq!(backend.current_input_source_id().as_deref(), Some(en));
+
+        // Switching into Chrome now uses the cached site state and switches directly to Chinese.
+        *backend.frontmost.lock().expect("frontmost lock") = Some(app_entry(chrome, "Chrome", 0));
+        cb(PlatformEvent::AppActivated(app_entry(chrome, "Chrome", 0)));
+        assert_eq!(backend.current_input_source_id().as_deref(), Some(zh));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_ipc_replays_live_states_across_monitor_restart() {
+        use std::os::unix::net::UnixStream;
+
+        let chrome = "com.google.Chrome";
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+
+        let base = std::env::temp_dir().join(format!("si-lib-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sock_path = base.join("ipc.sock");
+
+        let ipc = IpcServer::with_custom_uds(
+            sock_path.clone(),
+            Arc::new(|_stream| {
+                Ok(crate::browser_ipc::PeerIdentity {
+                    browser_app_id: "com.google.Chrome".to_owned(),
+                    browser_pid: Some(std::process::id()),
+                })
+            }),
+        );
+
+        let mut cfg = PersistedConfig::default();
+        cfg.rules.insert(chrome.into(), en.into());
+        cfg.rules.insert("site:feishu.cn".into(), zh.into());
+
+        let backend = Arc::new(EventBackend::new(
+            Some(en.into()),
+            Some(app_entry(chrome, "Chrome", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(cfg, None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend: backend.clone(),
+            browser_ipc: Some(ipc),
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+        inner.start_monitor();
+        inner
+            .browser_ipc
+            .as_ref()
+            .expect("ipc")
+            .start(Arc::new(|_| {}))
+            .expect("start ipc");
+
+        let mut client = UnixStream::connect(&sock_path).expect("connect");
+        crate::browser_ipc::write_ipc_frame(
+            &mut client,
+            br#"{"proto":1,"host_version":"0.1.0"}"#,
+        )
+        .expect("handshake");
+        let payload = serde_json::json!({
+            "v": 1,
+            "seq": 1,
+            "ts": now_ms(),
+            "instance_id": "inst-replay",
+            "window_id": 1,
+            "tab_id": 9,
+            "window_count": 1,
+            "window_focused": true,
+            "page_focused": true,
+            "host": "feishu.cn"
+        })
+        .to_string();
+        crate::browser_ipc::write_ipc_frame(&mut client, payload.as_bytes()).expect("site frame");
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(2) {
+            if !inner
+                .browser_ipc
+                .as_ref()
+                .expect("ipc")
+                .replay_states()
+                .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            inner.browser_ipc.as_ref().expect("ipc").replay_states().len(),
+            1
+        );
+
+        // Restart monitor; replay_states MUST populate engine before initial frontmost activation.
+        backend.stop_monitoring();
+        *backend.current.lock().expect("current lock") = Some(en.into());
+        inner.start_monitor();
+        assert_eq!(backend.current_input_source_id().as_deref(), Some(zh));
+
+        drop(client);
+        inner.browser_ipc.as_ref().expect("ipc").stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn continuous_key_events_still_fire_due_deadlines() {
+        let chrome = "com.google.Chrome";
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+
+        let mut cfg = PersistedConfig::default();
+        cfg.rules.insert(chrome.into(), en.into());
+        cfg.rules.insert("site:feishu.cn".into(), zh.into());
+
+        let backend = Arc::new(EventBackend::new(
+            Some(zh.into()),
+            Some(app_entry(chrome, "Chrome", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(cfg, None)));
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend: backend.clone(),
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        inner.sync_platform_inputs();
+        inner.start_monitor();
+        let cb = backend.callback();
+
+        let base_ts = now_ms();
+        cb(PlatformEvent::BrowserSiteChanged(test_site_event(
+            chrome,
+            "inst-1",
+            1,
+            base_ts,
+            1,
+            true,
+            Some(true),
+            Some("feishu.cn"),
+        )));
+        // Unextended profile / incognito blur starts the 120ms blur degradation deadline.
+        cb(PlatformEvent::BrowserSiteChanged(test_site_event(
+            chrome,
+            "inst-1",
+            2,
+            base_ts + 1,
+            1,
+            false,
+            Some(true),
+            Some("feishu.cn"),
+        )));
+        assert_eq!(backend.current_input_source_id().as_deref(), Some(zh));
+
+        let key = KeyEventInfo {
+            is_char_key: true,
+            has_cmd: false,
+            has_ctrl: false,
+            has_alt: false,
+            is_autorepeat: false,
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(200) {
+            cb(PlatformEvent::KeyPressed(key));
+            if backend.current_input_source_id().as_deref() == Some(en) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(backend.current_input_source_id().as_deref(), Some(en));
     }
 }

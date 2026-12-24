@@ -1438,6 +1438,8 @@ pub struct MacOsBackend {
     monitoring: AtomicBool,
     handles: Mutex<Option<MonitorHandles>>,
     active_stop: Mutex<Option<Arc<AtomicBool>>>,
+    injected_tx: Arc<Mutex<Option<mpsc::Sender<PlatformEvent>>>>,
+    deadline_provider: Arc<Mutex<Option<super::DeadlineProvider>>>,
 }
 
 impl MacOsBackend {
@@ -1446,6 +1448,8 @@ impl MacOsBackend {
             monitoring: AtomicBool::new(false),
             handles: Mutex::new(None),
             active_stop: Mutex::new(None),
+            injected_tx: Arc::new(Mutex::new(None)),
+            deadline_provider: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1775,37 +1779,40 @@ impl PlatformBackend for MacOsBackend {
             *active_stop = Some(Arc::clone(&stop_flag));
         }
         let (tx, rx) = mpsc::channel::<PlatformEvent>();
+        if let Ok(mut injected) = self.injected_tx.lock() {
+            *injected = Some(tx.clone());
+        }
 
         let worker_stop = Arc::clone(&stop_flag);
         let worker_cb = Arc::clone(&callback);
+        let worker_deadline = Arc::clone(&self.deadline_provider);
         let worker_thread = thread::Builder::new()
             .name("switchinput-event-worker".into())
             .spawn(move || {
-                while !worker_stop.load(Ordering::SeqCst) {
-                    match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                        Ok(event) => {
-                            if worker_stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            worker_cb(event);
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if worker_stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            worker_cb(PlatformEvent::IdleTick);
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
+                super::run_event_worker(
+                    rx,
+                    worker_stop,
+                    worker_deadline,
+                    super::current_wall_time_ms,
+                    |event| event,
+                    worker_cb,
+                );
             })
-            .map_err(|err| format!("Failed to start event worker thread: {err}"))?;
+            .map_err(|err| {
+                if let Ok(mut injected) = self.injected_tx.lock() {
+                    *injected = None;
+                }
+                format!("Failed to start event worker thread: {err}")
+            })?;
 
         let cleanup_partial = |observer: Option<ObserverToken>,
                                tx: mpsc::Sender<PlatformEvent>,
                                worker_thread: JoinHandle<()>,
                                stop_flag: &Arc<AtomicBool>| {
             stop_flag.store(true, Ordering::SeqCst);
+            if let Ok(mut injected) = self.injected_tx.lock() {
+                *injected = None;
+            }
             if let Some(observer) = observer {
                 run_on_main_async(move || {
                     let token = observer;
@@ -1932,6 +1939,9 @@ impl PlatformBackend for MacOsBackend {
 
     fn stop_monitoring(&self) {
         self.monitoring.store(false, Ordering::SeqCst);
+        if let Ok(mut injected) = self.injected_tx.lock() {
+            *injected = None;
+        }
         if let Some(flag) = self.active_stop_flag() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -2024,6 +2034,20 @@ impl PlatformBackend for MacOsBackend {
 
     fn pushes_input_source_changes(&self) -> bool {
         true
+    }
+
+    fn inject_event(&self, event: PlatformEvent) {
+        if let Ok(guard) = self.injected_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(event);
+        }
+    }
+
+    fn set_deadline_provider(&self, provider: Option<super::DeadlineProvider>) {
+        if let Ok(mut guard) = self.deadline_provider.lock() {
+            *guard = provider;
+        }
     }
 }
 

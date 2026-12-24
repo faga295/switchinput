@@ -816,6 +816,10 @@ impl SwitchEngine {
             .map(|visit| visit.physical_app.id.as_str())
     }
 
+    pub(crate) fn is_app_actively_current(&self, app_id: &str) -> bool {
+        !self.is_self_app_active() && self.current_physical_app_id() == Some(app_id)
+    }
+
     fn resolve_fallback_rule_for_site(
         &self,
         canonical_host: &str,
@@ -1129,24 +1133,16 @@ impl SwitchEngine {
         }
     }
 
-    pub fn on_browser_site_changed(
+    fn record_browser_site_snapshot(
         &mut self,
-        event: BrowserSiteEvent,
-        observed_input_id: Option<String>,
+        event: &BrowserSiteEvent,
         now_ms: u64,
-    ) -> AppActivationOutcome {
+    ) -> Option<(String, String, BrowserFocusSnapshot)> {
         let browser_app_id = event.browser_app_id.trim();
         let instance_id = event.instance_id.trim();
         if browser_app_id.is_empty() || instance_id.is_empty() {
-            return AppActivationOutcome {
-                target_input: None,
-                stats_recorded: false,
-            };
+            return None;
         }
-        self.promote_browser_resumes(now_ms);
-        let observed_input = observed_input_id
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
         let canonical_host = event.host.as_deref().and_then(canonicalize_site_host);
         let next_snapshot = BrowserFocusSnapshot {
             window_id: event.window_id,
@@ -1154,61 +1150,86 @@ impl SwitchEngine {
             window_count: event.window_count,
             window_focused: event.window_focused,
             page_focused: event.page_focused,
-            host: canonical_host.clone(),
+            host: canonical_host,
         };
 
-        {
-            let browser_map = self
-                .browser_states
-                .entry(browser_app_id.to_owned())
-                .or_default();
-            if let Some(existing) = browser_map.get_mut(instance_id) {
-                let was_stale = existing.stale_until_ms.is_some();
-                if event.ts < existing.last_ts {
-                    return AppActivationOutcome {
-                        target_input: None,
-                        stats_recorded: false,
-                    };
-                }
-                if !was_stale && event.seq <= existing.last_seq {
-                    return AppActivationOutcome {
-                        target_input: None,
-                        stats_recorded: false,
-                    };
-                }
-                let live_changed = existing.live != next_snapshot;
-                existing.last_ts = event.ts;
-                existing.last_seq = event.seq;
-                existing.stale_until_ms = None;
-                existing.live = next_snapshot.clone();
-                if live_changed {
-                    existing.live_changed_at_ms = now_ms;
-                }
-                if next_snapshot.window_focused && next_snapshot.page_focused.is_none() {
-                    if existing.unknown_focus_since_ms.is_none() {
-                        existing.unknown_focus_since_ms = Some(now_ms);
-                    }
-                } else {
-                    existing.unknown_focus_since_ms = None;
+        let browser_map = self
+            .browser_states
+            .entry(browser_app_id.to_owned())
+            .or_default();
+        if let Some(existing) = browser_map.get_mut(instance_id) {
+            let was_stale = existing.stale_until_ms.is_some();
+            if event.ts < existing.last_ts {
+                return None;
+            }
+            if !was_stale && event.seq <= existing.last_seq {
+                return None;
+            }
+            let live_changed = existing.live != next_snapshot;
+            existing.last_ts = event.ts;
+            existing.last_seq = event.seq;
+            existing.stale_until_ms = None;
+            existing.live = next_snapshot.clone();
+            if live_changed {
+                existing.live_changed_at_ms = now_ms;
+            }
+            if next_snapshot.window_focused && next_snapshot.page_focused.is_none() {
+                if existing.unknown_focus_since_ms.is_none() {
+                    existing.unknown_focus_since_ms = Some(now_ms);
                 }
             } else {
-                let unknown_focus_since_ms =
-                    (next_snapshot.window_focused && next_snapshot.page_focused.is_none())
-                        .then_some(now_ms);
-                browser_map.insert(
-                    instance_id.to_owned(),
-                    BrowserInstanceState {
-                        live: next_snapshot.clone(),
-                        live_changed_at_ms: now_ms,
-                        resume: next_snapshot.clone(),
-                        unknown_focus_since_ms,
-                        last_ts: event.ts,
-                        last_seq: event.seq,
-                        stale_until_ms: None,
-                    },
-                );
+                existing.unknown_focus_since_ms = None;
             }
+        } else {
+            let unknown_focus_since_ms =
+                (next_snapshot.window_focused && next_snapshot.page_focused.is_none())
+                    .then_some(now_ms);
+            browser_map.insert(
+                instance_id.to_owned(),
+                BrowserInstanceState {
+                    live: next_snapshot.clone(),
+                    live_changed_at_ms: now_ms,
+                    resume: next_snapshot.clone(),
+                    unknown_focus_since_ms,
+                    last_ts: event.ts,
+                    last_seq: event.seq,
+                    stale_until_ms: None,
+                },
+            );
         }
+        Some((
+            browser_app_id.to_owned(),
+            instance_id.to_owned(),
+            next_snapshot,
+        ))
+    }
+
+    /// Updates cached browser focus state without mutating the active visit or switching inputs.
+    pub fn update_browser_site_cache(&mut self, event: BrowserSiteEvent, now_ms: u64) {
+        self.promote_browser_resumes(now_ms);
+        let _ = self.record_browser_site_snapshot(&event, now_ms);
+    }
+
+    pub fn on_browser_site_changed(
+        &mut self,
+        event: BrowserSiteEvent,
+        observed_input_id: Option<String>,
+        now_ms: u64,
+    ) -> AppActivationOutcome {
+        self.promote_browser_resumes(now_ms);
+        let Some((browser_app_id, instance_id, next_snapshot)) =
+            self.record_browser_site_snapshot(&event, now_ms)
+        else {
+            return AppActivationOutcome {
+                target_input: None,
+                stats_recorded: false,
+            };
+        };
+        let browser_app_id = browser_app_id.as_str();
+        let instance_id = instance_id.as_str();
+        let observed_input = observed_input_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
 
         if self.is_self_app_active()
             || self.current_physical_app_id() != Some(browser_app_id)

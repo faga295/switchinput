@@ -1044,6 +1044,8 @@ pub struct WindowsBackend {
     monitoring: AtomicBool,
     key_listener_active: Arc<AtomicBool>,
     handles: Mutex<Option<MonitorHandles>>,
+    injected_tx: Arc<Mutex<Option<mpsc::Sender<PlatformEvent>>>>,
+    deadline_provider: Arc<Mutex<Option<super::DeadlineProvider>>>,
 }
 
 impl WindowsBackend {
@@ -1052,6 +1054,8 @@ impl WindowsBackend {
             monitoring: AtomicBool::new(false),
             key_listener_active: Arc::new(AtomicBool::new(false)),
             handles: Mutex::new(None),
+            injected_tx: Arc::new(Mutex::new(None)),
+            deadline_provider: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -1246,32 +1250,40 @@ impl PlatformBackend for WindowsBackend {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<PlatformEvent>();
+        if let Ok(mut injected) = self.injected_tx.lock() {
+            *injected = Some(tx.clone());
+        }
         if let Ok(mut slot) = hook_tx_slot().lock() {
             *slot = Some(tx);
         }
 
         let worker_stop = Arc::clone(&stop_flag);
         let worker_cb = Arc::clone(&callback);
+        let worker_deadline = Arc::clone(&self.deadline_provider);
         let worker_thread = thread::Builder::new()
             .name("switchinput-win-worker".into())
             .spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
-                    match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                        Ok(PlatformEvent::AppActivated(mut app)) => {
+                super::run_event_worker(
+                    rx,
+                    worker_stop,
+                    worker_deadline,
+                    super::current_wall_time_ms,
+                    |event| match event {
+                        PlatformEvent::AppActivated(mut app) => {
                             if app.icon_uri.is_none() {
                                 app.icon_uri = cache_app_icon_uri(&app.id, &app.id, 0);
                             }
-                            worker_cb(PlatformEvent::AppActivated(app));
+                            PlatformEvent::AppActivated(app)
                         }
-                        Ok(event) => worker_cb(event),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            worker_cb(PlatformEvent::IdleTick);
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
+                        other => other,
+                    },
+                    worker_cb,
+                );
             })
             .map_err(|err| {
+                if let Ok(mut injected) = self.injected_tx.lock() {
+                    *injected = None;
+                }
                 if let Ok(mut slot) = hook_tx_slot().lock() {
                     *slot = None;
                 }
@@ -1347,6 +1359,9 @@ impl PlatformBackend for WindowsBackend {
             Ok(handle) => handle,
             Err(err) => {
                 stop_flag.store(true, Ordering::SeqCst);
+                if let Ok(mut injected) = self.injected_tx.lock() {
+                    *injected = None;
+                }
                 if let Ok(mut slot) = hook_tx_slot().lock() {
                     *slot = None;
                 }
@@ -1360,6 +1375,9 @@ impl PlatformBackend for WindowsBackend {
             Ok(Err(err)) => {
                 stop_flag.store(true, Ordering::SeqCst);
                 self.key_listener_active.store(false, Ordering::SeqCst);
+                if let Ok(mut injected) = self.injected_tx.lock() {
+                    *injected = None;
+                }
                 if let Ok(mut slot) = hook_tx_slot().lock() {
                     *slot = None;
                 }
@@ -1370,6 +1388,9 @@ impl PlatformBackend for WindowsBackend {
             Err(_) => {
                 stop_flag.store(true, Ordering::SeqCst);
                 self.key_listener_active.store(false, Ordering::SeqCst);
+                if let Ok(mut injected) = self.injected_tx.lock() {
+                    *injected = None;
+                }
                 if let Ok(mut slot) = hook_tx_slot().lock() {
                     *slot = None;
                 }
@@ -1397,6 +1418,9 @@ impl PlatformBackend for WindowsBackend {
         self.monitoring.store(false, Ordering::SeqCst);
         self.key_listener_active.store(false, Ordering::SeqCst);
         clear_pressed_keys();
+        if let Ok(mut injected) = self.injected_tx.lock() {
+            *injected = None;
+        }
         if let Ok(mut slot) = hook_tx_slot().lock() {
             *slot = None;
         }
@@ -1424,6 +1448,20 @@ impl PlatformBackend for WindowsBackend {
     fn has_key_listener(&self) -> bool {
         self.monitoring.load(Ordering::SeqCst)
             && self.key_listener_active.load(Ordering::SeqCst)
+    }
+
+    fn inject_event(&self, event: PlatformEvent) {
+        if let Ok(guard) = self.injected_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(event);
+        }
+    }
+
+    fn set_deadline_provider(&self, provider: Option<super::DeadlineProvider>) {
+        if let Ok(mut guard) = self.deadline_provider.lock() {
+            *guard = provider;
+        }
     }
 }
 
