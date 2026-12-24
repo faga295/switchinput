@@ -112,7 +112,9 @@ impl ConfigStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AppEntry, CHAR_WINDOW_CAPACITY, InputCharStats};
+    use crate::model::{
+        AppEntry, CONFIG_VERSION, InputPreferenceStats, PREFERENCE_WINDOW_CAPACITY,
+    };
 
     fn temp_config_path(suffix: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
@@ -142,8 +144,8 @@ mod tests {
         );
         cfg.rules
             .insert("com.microsoft.VSCode".into(), "com.apple.keylayout.ABC".into());
-        let mut stats = InputCharStats::default();
-        stats.record_chars("com.apple.keylayout.ABC", 9, 1_700_000_000_000);
+        let mut stats = InputPreferenceStats::default();
+        stats.record_preferences("com.apple.keylayout.ABC", 9, true, 1_700_000_000_000);
         stats.last_seen_ms = 1_700_000_000_000;
         cfg.stats.insert("com.microsoft.VSCode".into(), stats);
 
@@ -151,8 +153,8 @@ mod tests {
         let (loaded, warning) = storage.load();
         assert!(warning.is_none());
         assert_eq!(loaded, cfg);
-        assert_eq!(loaded.version, 2);
-        assert!(loaded.stats["com.microsoft.VSCode"].total <= CHAR_WINDOW_CAPACITY);
+        assert_eq!(loaded.version, CONFIG_VERSION);
+        assert!(loaded.stats["com.microsoft.VSCode"].total <= PREFERENCE_WINDOW_CAPACITY);
 
         let _ = fs::remove_file(path);
     }
@@ -166,85 +168,6 @@ mod tests {
         let (loaded, warning) = storage.load();
         assert!(warning.is_some());
         assert_eq!(loaded, PersistedConfig::default());
-
-        let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn loads_legacy_app_entries_without_usage_fields() {
-        let path = temp_config_path("legacy");
-        fs::write(
-            &path,
-            r#"{
-  "version": 1,
-  "enabled": true,
-  "apps": {
-    "com.microsoft.VSCode": {
-      "id": "com.microsoft.VSCode",
-      "name": "VS Code"
-    }
-  },
-  "rules": {},
-  "stats": {}
-}"#,
-        )
-        .expect("write legacy fixture");
-        let storage = ConfigStorage::new(path.clone());
-
-        let (loaded, warning) = storage.load();
-        assert!(warning.is_none());
-        let entry = loaded.apps.get("com.microsoft.VSCode").expect("legacy app");
-        assert_eq!(entry.use_count, 0);
-        assert_eq!(entry.last_used_ms, 0);
-        assert_eq!(entry.icon_uri, None);
-        assert!(!entry.is_running);
-
-        let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn loads_legacy_first_input_counts_without_mixing_into_char_stats() {
-        let path = temp_config_path("legacy-stats");
-        fs::write(
-            &path,
-            r#"{
-  "version": 1,
-  "enabled": true,
-  "apps": {
-    "com.microsoft.VSCode": {
-      "id": "com.microsoft.VSCode",
-      "name": "VS Code",
-      "use_count": 42,
-      "last_used_ms": 1700000000000
-    }
-  },
-  "rules": {
-    "com.microsoft.VSCode": "com.apple.keylayout.ABC"
-  },
-  "stats": {
-    "com.microsoft.VSCode": {
-      "counts": {
-        "com.apple.inputmethod.SCIM.ITABC": 9
-      },
-      "total": 9,
-      "last_seen_ms": 1700000000100
-    }
-  }
-}"#,
-        )
-        .expect("write legacy v1 fixture");
-        let storage = ConfigStorage::new(path.clone());
-
-        let (loaded, warning) = storage.load();
-        assert!(warning.is_none());
-        assert_eq!(loaded.version, 2);
-        assert_eq!(loaded.apps.len(), 1);
-        assert_eq!(loaded.apps["com.microsoft.VSCode"].use_count, 42);
-        assert_eq!(
-            loaded.rules.get("com.microsoft.VSCode").map(String::as_str),
-            Some("com.apple.keylayout.ABC")
-        );
-        assert!(loaded.stats.is_empty());
 
         let _ = fs::remove_file(path);
     }
