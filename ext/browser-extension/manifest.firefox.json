@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "SwitchInput Browser Bridge",
+  "version": "0.1.0",
+  "description": "Reports active site domain and page focus state to SwitchInput via Native Messaging.",
+  "permissions": ["tabs", "nativeMessaging", "storage"],
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["page-focus.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "switchinput@switchinput.dev",
+      "strict_min_version": "109.0"
+    }
+  }
+}
