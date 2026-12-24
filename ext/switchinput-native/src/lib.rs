@@ -914,49 +914,71 @@ fn build_sites_rpc_response(
                 .map(|row| row.name.clone())
         })
         .unwrap_or_else(|| peer.browser_app_id.clone());
-    const MAX_SITE_ROW_INLINE_ICON_BYTES: usize = 300 * 1024;
     let mut site_rows: Vec<_> = snapshot
         .rows
         .into_iter()
         .filter(|row| row.kind == TargetKind::Site)
         .collect();
-    let mut inline_order: Vec<usize> = (0..site_rows.len()).collect();
-    inline_order.sort_by_key(|&idx| (!site_rows[idx].is_active, idx));
-    let mut used_icon_bytes = 0usize;
-    for idx in inline_order {
-        let inlined = site_icons::inline_local_png_data_uri(site_rows[idx].icon_uri.as_deref());
-        site_rows[idx].icon_uri = match inlined {
-            Some(data_uri)
-                if used_icon_bytes.saturating_add(data_uri.len())
-                    <= MAX_SITE_ROW_INLINE_ICON_BYTES =>
-            {
-                used_icon_bytes = used_icon_bytes.saturating_add(data_uri.len());
-                Some(data_uri)
-            }
-            _ => None,
-        };
-    }
-    let input_sources: Vec<InputSource> = snapshot
-        .input_sources
-        .into_iter()
-        .map(|mut source| {
-            source.icon_uri = site_icons::inline_local_png_data_uri(source.icon_uri.as_deref());
-            source
-        })
+    let site_icon_sources: Vec<Option<String>> =
+        site_rows.iter_mut().map(|row| row.icon_uri.take()).collect();
+    let mut input_sources: Vec<InputSource> = snapshot.input_sources;
+    let input_icon_sources: Vec<Option<String>> = input_sources
+        .iter_mut()
+        .map(|source| source.icon_uri.take())
         .collect();
-    serde_json::to_vec(&serde_json::json!({
-        "req_id": req_id,
-        "ok": true,
-        "data": {
-            "input_sources": input_sources,
-            "site_rows": site_rows,
-            "pending_site_recommend_count": snapshot.pending_site_recommend_count,
-            "active_site_host": active_site_host,
-            "browser_app_input_id": browser_app_input_id,
-            "browser_app_name": browser_app_name,
+
+    let make_payload = |input_sources: &[InputSource], site_rows: &[crate::model::AppRowSnapshot]| {
+        serde_json::json!({
+            "req_id": &req_id,
+            "ok": true,
+            "data": {
+                "input_sources": input_sources,
+                "site_rows": site_rows,
+                "pending_site_recommend_count": snapshot.pending_site_recommend_count,
+                "active_site_host": &active_site_host,
+                "browser_app_input_id": &browser_app_input_id,
+                "browser_app_name": &browser_app_name,
+            }
+        })
+    };
+
+    let base_bytes = match serde_json::to_vec(&make_payload(&input_sources, &site_rows)) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return rpc_error_bytes(req_id, format!("Failed to serialize sites snapshot: {err}"));
         }
-    }))
-    .unwrap_or_default()
+    };
+    if base_bytes.len() > crate::browser_ipc::MAX_IPC_FRAME_BYTES {
+        return rpc_error_bytes(req_id, "Sites snapshot exceeds IPC frame limit");
+    }
+
+    let mut remaining_bytes = crate::browser_ipc::MAX_IPC_FRAME_BYTES - base_bytes.len();
+    let mut try_inline_icon = |orig_uri: Option<&str>| -> Option<String> {
+        let data_uri = site_icons::inline_local_png_data_uri(orig_uri)?;
+        let encoded_len = serde_json::to_vec(&data_uri).ok()?.len();
+        let delta = encoded_len.saturating_sub(4);
+        if delta <= remaining_bytes {
+            remaining_bytes -= delta;
+            Some(data_uri)
+        } else {
+            None
+        }
+    };
+
+    for (source, orig_uri) in input_sources.iter_mut().zip(input_icon_sources.iter()) {
+        source.icon_uri = try_inline_icon(orig_uri.as_deref());
+    }
+
+    let mut site_inline_order: Vec<usize> = (0..site_rows.len()).collect();
+    site_inline_order.sort_by_key(|&idx| (!site_rows[idx].is_active, idx));
+    for idx in site_inline_order {
+        site_rows[idx].icon_uri = try_inline_icon(site_icon_sources[idx].as_deref());
+    }
+
+    match serde_json::to_vec(&make_payload(&input_sources, &site_rows)) {
+        Ok(bytes) if bytes.len() <= crate::browser_ipc::MAX_IPC_FRAME_BYTES => bytes,
+        _ => base_bytes,
+    }
 }
 
 fn handle_browser_rpc(inner: &Arc<BridgeInner>, peer: &PeerIdentity, raw: &[u8]) -> Vec<u8> {
@@ -3749,7 +3771,7 @@ mod tests {
 
         let mut cfg = PersistedConfig::default();
         let mut icon_uris = Vec::new();
-        for idx in 0..14 {
+        for idx in 0..18 {
             let host = format!("site{idx:02}.example.com");
             cfg.rules.insert(format!("site:{host}"), en.into());
             let uri = site_icons::save_site_icon_png(&dir, &host, &b64).expect("save site icon");
@@ -3805,7 +3827,7 @@ mod tests {
         assert_eq!(res["ok"], true);
 
         let rows = res["data"]["site_rows"].as_array().expect("site_rows");
-        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.len(), 18);
         let mut inlined_count = 0usize;
         let mut null_count = 0usize;
         for row in rows {
@@ -3828,6 +3850,141 @@ mod tests {
                 .as_str()
                 .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sites_rpc_budgets_whole_frame_including_input_source_icons() {
+        let chrome = "com.google.Chrome";
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let dir = std::env::temp_dir().join(format!("si-lib-s3-3-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut site_png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        site_png.resize(24 * 1024, 0x42);
+        let site_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &site_png);
+
+        let mut ime_png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        ime_png.resize(100 * 1024, 0x55);
+        let ime_path_en = dir.join("ime-en.png");
+        let ime_path_zh = dir.join("ime-zh.png");
+        std::fs::write(&ime_path_en, &ime_png).expect("write ime en png");
+        std::fs::write(&ime_path_zh, &ime_png).expect("write ime zh png");
+        let ime_uri_en = site_icons::path_to_file_uri(&ime_path_en);
+        let ime_uri_zh = site_icons::path_to_file_uri(&ime_path_zh);
+
+        let mut cfg = PersistedConfig::default();
+        let mut icon_uris = Vec::new();
+        for idx in 0..14 {
+            let host = format!("site{idx:02}.example.com");
+            cfg.rules.insert(format!("site:{host}"), en.into());
+            let uri = site_icons::save_site_icon_png(&dir, &host, &site_b64).expect("save site icon");
+            icon_uris.push((host, uri));
+        }
+        let active_host = icon_uris.last().expect("last host").0.clone();
+
+        let backend = Arc::new(EventBackend::new(
+            Some(en.into()),
+            Some(app_entry(chrome, "Chrome", 0)),
+        ));
+        let engine = Arc::new(Mutex::new(SwitchEngine::new(cfg, None)));
+        {
+            let mut eng = engine.lock().expect("engine lock");
+            eng.sync_input_sources(
+                vec![
+                    InputSource {
+                        id: en.into(),
+                        name: "ABC".into(),
+                        short_label: "EN".into(),
+                        is_current: true,
+                        icon_uri: Some(ime_uri_en),
+                    },
+                    InputSource {
+                        id: zh.into(),
+                        name: "Pinyin".into(),
+                        short_label: "中".into(),
+                        is_current: false,
+                        icon_uri: Some(ime_uri_zh),
+                    },
+                ],
+                Some(en.into()),
+            );
+            for (host, uri) in &icon_uris {
+                eng.set_site_icon_uri(host, uri.clone());
+            }
+            eng.on_app_activated(app_entry(chrome, "Chrome", 0), 1_000);
+            eng.on_browser_site_changed(
+                test_site_event(chrome, "inst1", 1, 1_050, 1, true, Some(true), Some(&active_host)),
+                None,
+                1_050,
+            );
+        }
+        let sync = SyncCoordinator::new(
+            Arc::clone(&engine),
+            None,
+            "test".into(),
+            Arc::new(MemorySecretStore::new()),
+            true,
+        );
+        let inner = Arc::new(BridgeInner {
+            engine,
+            backend,
+            browser_ipc: None,
+            storage: None,
+            stats_dirty: Arc::new(AtomicBool::new(false)),
+            last_key_at: Arc::new(Mutex::new(None)),
+            sync,
+        });
+        let peer = PeerIdentity {
+            browser_app_id: chrome.to_owned(),
+            browser_pid: None,
+        };
+
+        let raw = handle_browser_rpc(
+            &inner,
+            &peer,
+            br#"{"req_id":100,"rpc":"get_sites_snapshot"}"#,
+        );
+        assert!(raw.len() <= crate::browser_ipc::MAX_IPC_FRAME_BYTES);
+        assert!(crate::browser_ipc::write_ipc_frame(&mut Vec::new(), &raw).is_ok());
+
+        let res: serde_json::Value = serde_json::from_slice(&raw).expect("parse rpc json");
+        assert_eq!(res["ok"], true);
+
+        let sources = res["data"]["input_sources"].as_array().expect("input_sources");
+        assert_eq!(sources.len(), 2);
+        for source in sources {
+            assert!(
+                source["icon_uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
+            );
+        }
+
+        let rows = res["data"]["site_rows"].as_array().expect("site_rows");
+        assert_eq!(rows.len(), 14);
+        let active_row = rows
+            .iter()
+            .find(|r| r["id"] == format!("site:{active_host}"))
+            .expect("active row");
+        assert!(
+            active_row["icon_uri"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
+        );
+        let null_count = rows.iter().filter(|r| r["icon_uri"].is_null()).count();
+        let inlined_count = rows
+            .iter()
+            .filter(|r| {
+                r["icon_uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
+            })
+            .count();
+        assert!(inlined_count > 0 && null_count > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

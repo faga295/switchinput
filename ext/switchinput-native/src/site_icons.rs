@@ -103,7 +103,7 @@ pub fn load_cached_site_icon_uri(cache_dir: &Path, canonical_host: &str) -> Opti
 }
 
 fn is_uri_path_unencoded(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b'@')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'-' | b'_' | b'.' | b'~' | b'@')
 }
 
 fn percent_encode_uri_path(path: &str) -> String {
@@ -150,49 +150,67 @@ fn percent_decode_uri_path(input: &str) -> Option<String> {
 }
 
 pub(crate) fn path_to_file_uri_str(raw_path: &str) -> String {
-    let normalized = raw_path.replace('\\', "/");
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = &normalized[..2];
-        let rest = &normalized[2..];
-        if rest.starts_with('/') {
-            return format!("file:///{drive}{}", percent_encode_uri_path(rest));
-        }
-        return format!("file:///{drive}/{}", percent_encode_uri_path(rest));
-    }
-    if normalized.starts_with('/') {
-        format!("file://{}", percent_encode_uri_path(&normalized))
+    let stripped = if let Some(rest) = raw_path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw_path.strip_prefix("//?/UNC/"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw_path
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw_path.strip_prefix("//?/"))
+    {
+        rest.to_owned()
     } else {
-        format!("file:///{}", percent_encode_uri_path(&normalized))
-    }
+        raw_path.to_owned()
+    };
+    let slashed = stripped.replace('\\', "/");
+    let (prefix, remainder) = if let Some(unc_rest) = slashed.strip_prefix("//") {
+        ("file://", unc_rest)
+    } else if let Some(abs_rest) = slashed.strip_prefix('/') {
+        ("file:///", abs_rest)
+    } else {
+        ("file:///", slashed.as_str())
+    };
+    format!("{prefix}{}", percent_encode_uri_path(remainder))
 }
 
-fn path_to_file_uri(path: &Path) -> String {
+pub(crate) fn path_to_file_uri(path: &Path) -> String {
     path_to_file_uri_str(&path.to_string_lossy())
 }
 
-fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    if !uri
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let rest = &uri[7..];
     if rest.is_empty() {
         return None;
     }
-    let rest = if rest.len() >= "localhost/".len()
-        && rest[.."localhost/".len()].eq_ignore_ascii_case("localhost/")
+    let rest = if rest
+        .get(.."localhost/".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
     {
         &rest["localhost".len()..]
     } else {
         rest
     };
-    let decoded = percent_decode_uri_path(rest)?;
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
-        return Some(PathBuf::from(&decoded[1..]));
+    if rest.starts_with('/') {
+        let decoded = percent_decode_uri_path(rest)?;
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Some(PathBuf::from(&decoded[1..]));
+        }
+        return Some(PathBuf::from(decoded));
     }
-    Some(PathBuf::from(decoded))
+    let decoded = percent_decode_uri_path(rest)?;
+    Some(PathBuf::from(format!("//{decoded}")))
 }
 
 /// Converts a local cached `file://` PNG URI into a `data:image/png;base64,...` URI
@@ -344,5 +362,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir.parent().expect("parent"));
+    }
+
+    #[test]
+    fn rfc8089_file_uri_codec_round_trips_unc_verbatim_and_localhost() {
+        let unc = r"\\server\share\icon.png";
+        let unc_uri = path_to_file_uri_str(unc);
+        assert_eq!(unc_uri, "file://server/share/icon.png");
+        assert_eq!(
+            file_uri_to_path(&unc_uri),
+            Some(PathBuf::from("//server/share/icon.png"))
+        );
+
+        let verbatim_unc = r"\\?\UNC\server\share\my icon.png";
+        let verbatim_unc_uri = path_to_file_uri_str(verbatim_unc);
+        assert_eq!(verbatim_unc_uri, "file://server/share/my%20icon.png");
+        assert_eq!(
+            file_uri_to_path(&verbatim_unc_uri),
+            Some(PathBuf::from("//server/share/my icon.png"))
+        );
+
+        let verbatim_drive = r"\\?\C:\Users\my user\a.png";
+        let verbatim_drive_uri = path_to_file_uri_str(verbatim_drive);
+        assert_eq!(verbatim_drive_uri, "file:///C:/Users/my%20user/a.png");
+        assert_eq!(
+            file_uri_to_path(&verbatim_drive_uri),
+            Some(PathBuf::from("C:/Users/my user/a.png"))
+        );
+
+        assert_eq!(
+            file_uri_to_path("file://localhost/tmp/a%20b.png"),
+            Some(PathBuf::from("/tmp/a b.png"))
+        );
+        assert_eq!(
+            file_uri_to_path("FILE://localhost/tmp/a%20b.png"),
+            Some(PathBuf::from("/tmp/a b.png"))
+        );
+        assert_eq!(file_uri_to_path("file://"), None);
+        assert_eq!(file_uri_to_path("https://example.com/a.png"), None);
     }
 }

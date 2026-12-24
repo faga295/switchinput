@@ -60,36 +60,7 @@ pub fn canonical_windows_app_id(raw_path: &str) -> Option<String> {
 }
 
 pub fn windows_path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let stripped = raw
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .unwrap_or_else(|| {
-            raw.strip_prefix(r"\\?\")
-                .unwrap_or(raw.as_ref())
-                .to_owned()
-        });
-    let slashed = stripped.replace('\\', "/");
-    let (prefix, remainder) = if let Some(unc_rest) = slashed.strip_prefix("//") {
-        ("file://", unc_rest)
-    } else if let Some(abs_rest) = slashed.strip_prefix('/') {
-        ("file:///", abs_rest)
-    } else {
-        ("file:///", slashed.as_str())
-    };
-
-    let mut uri = String::with_capacity(prefix.len() + remainder.len() + 16);
-    uri.push_str(prefix);
-    for byte in remainder.as_bytes() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'/' | b':' | b'-' | b'_' | b'.' | b'~' | b'@');
-        if keep {
-            uri.push(*byte as char);
-        } else {
-            uri.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    uri
+    crate::site_icons::path_to_file_uri(path)
 }
 
 pub fn parse_icon_location(raw: &str) -> Option<(String, i32)> {
@@ -618,6 +589,19 @@ mod tests {
         assert_eq!(
             windows_path_to_file_uri(&unc),
             "file://server/share/icon.png"
+        );
+        let verbatim_unc = PathBuf::from(r"\\?\UNC\server\share\my icon.png");
+        assert_eq!(
+            windows_path_to_file_uri(&verbatim_unc),
+            crate::site_icons::path_to_file_uri_str(r"\\?\UNC\server\share\my icon.png")
+        );
+        assert_eq!(
+            crate::site_icons::file_uri_to_path(&windows_path_to_file_uri(&verbatim_unc)),
+            Some(PathBuf::from("//server/share/my icon.png"))
+        );
+        assert_eq!(
+            windows_path_to_file_uri(&PathBuf::from(r"\\?\C:\Users\my user\a.png")),
+            crate::site_icons::path_to_file_uri_str(r"\\?\C:\Users\my user\a.png")
         );
     }
 

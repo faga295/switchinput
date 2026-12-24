@@ -63,7 +63,7 @@ struct BrowserInstanceState {
     conn_id: u64,
     live: BrowserFocusSnapshot,
     live_changed_at_ms: u64,
-    live_received_at_ms: u64,
+    live_changed_ts: u64,
     resume: BrowserFocusSnapshot,
     unknown_focus_since_ms: Option<u64>,
     last_ts: u64,
@@ -993,13 +993,14 @@ impl SwitchEngine {
             .filter(|(_, state)| {
                 state.stale_until_ms.is_none()
                     && state.live.window_focused
-                    && state.live_received_at_ms >= prev_visit_entered_at_ms
-                    && now_ms.saturating_sub(state.live_received_at_ms) <= PRE_ACTIVATION_REORDER_MS
+                    && state.live_changed_at_ms >= prev_visit_entered_at_ms
+                    && state.live_changed_ts >= prev_visit_entered_at_ms
+                    && now_ms.saturating_sub(state.live_changed_at_ms) <= PRE_ACTIVATION_REORDER_MS
             })
             .max_by(|(left_id, left), (right_id, right)| {
-                left.live_received_at_ms
-                    .cmp(&right.live_received_at_ms)
-                    .then_with(|| left.last_ts.cmp(&right.last_ts))
+                left.live_changed_at_ms
+                    .cmp(&right.live_changed_at_ms)
+                    .then_with(|| left.live_changed_ts.cmp(&right.live_changed_ts))
                     .then_with(|| left.last_seq.cmp(&right.last_seq))
                     .then_with(|| left_id.cmp(right_id))
             })
@@ -1023,6 +1024,34 @@ impl SwitchEngine {
         (browser_app_id.to_owned(), None, snapshot.tab_id)
     }
 
+    fn is_resume_promotion_eligible(
+        state: &BrowserInstanceState,
+        visit_entered_at_ms: u64,
+        single_window: bool,
+    ) -> bool {
+        if state.live == state.resume {
+            return false;
+        }
+        if state.live_changed_at_ms >= visit_entered_at_ms {
+            return true;
+        }
+        single_window && state.live.window_focused
+    }
+
+    fn can_promote_browser_resume(
+        &self,
+        browser_app_id: &str,
+        visit_entered_at_ms: u64,
+        state: &BrowserInstanceState,
+    ) -> bool {
+        let (instance_count, window_count) = self.total_browser_windows(browser_app_id);
+        Self::is_resume_promotion_eligible(
+            state,
+            visit_entered_at_ms,
+            instance_count == 1 && window_count <= 1,
+        )
+    }
+
     fn promote_browser_resumes(&mut self, now_ms: u64) -> bool {
         if self.is_self_app_active() {
             return false;
@@ -1034,13 +1063,14 @@ impl SwitchEngine {
         else {
             return false;
         };
+        let (instance_count, window_count) = self.total_browser_windows(&active_browser);
+        let single_window = instance_count == 1 && window_count <= 1;
         let Some(instances) = self.browser_states.get_mut(&active_browser) else {
             return false;
         };
         let mut promoted = false;
         for state in instances.values_mut() {
-            let pre_visit_change = state.live_changed_at_ms < visit_entered_at_ms;
-            if state.live != state.resume && (!pre_visit_change || state.live.window_focused) {
+            if Self::is_resume_promotion_eligible(state, visit_entered_at_ms, single_window) {
                 let stable_since = state.live_changed_at_ms.max(visit_entered_at_ms);
                 if now_ms.saturating_sub(stable_since) >= RESUME_STABLE_MS {
                     state.resume = state.live.clone();
@@ -1317,10 +1347,10 @@ impl SwitchEngine {
             existing.last_ts = event.ts;
             existing.last_seq = event.seq;
             existing.stale_until_ms = None;
-            existing.live_received_at_ms = now_ms;
             existing.live = next_snapshot.clone();
-            if live_changed {
+            if live_changed || was_stale {
                 existing.live_changed_at_ms = now_ms;
+                existing.live_changed_ts = event.ts;
             }
             if next_snapshot.window_focused && next_snapshot.page_focused.is_none() {
                 if existing.unknown_focus_since_ms.is_none() {
@@ -1339,7 +1369,7 @@ impl SwitchEngine {
                     conn_id: event.conn_id,
                     live: next_snapshot.clone(),
                     live_changed_at_ms: now_ms,
-                    live_received_at_ms: now_ms,
+                    live_changed_ts: event.ts,
                     resume: next_snapshot.clone(),
                     unknown_focus_since_ms,
                     last_ts: event.ts,
@@ -1604,8 +1634,7 @@ impl SwitchEngine {
                 }
                 if let Some((active_id, entered_at)) = active_browser
                     && active_id == browser_id.as_str()
-                    && state.live != state.resume
-                    && (state.live_changed_at_ms >= entered_at || state.live.window_focused)
+                    && self.can_promote_browser_resume(browser_id, entered_at, state)
                 {
                     consider(
                         state
@@ -6772,5 +6801,149 @@ mod tests {
             1_200,
         );
         assert_eq!(engine.active_browser_site_context(), (None, None, None));
+    }
+
+    #[test]
+    fn multi_window_browser_resolving_fallback_is_not_overturned_by_pre_visit_live_snapshot() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let vscode = "com.microsoft.VSCode";
+
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+
+        // Two browser instances: inst1 starts on an unfocused non-site tab so resume != live later.
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst1", 1, 900, 1, Some(1), 1, false, Some(false), None),
+            None,
+            900,
+        );
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst2", 1, 950, 2, Some(2), 1, false, Some(false), None),
+            None,
+            950,
+        );
+        engine.on_app_activated(app(vscode, "VS Code"), 1_000);
+
+        // inst1 reports focused feishu.cn 100ms before Chrome activation (outside reorder window).
+        engine.on_browser_site_changed(
+            site_event(
+                chrome,
+                "inst1",
+                2,
+                1_100,
+                1,
+                Some(1),
+                1,
+                true,
+                Some(true),
+                Some("feishu.cn"),
+            ),
+            None,
+            1_100,
+        );
+
+        let enter = engine.on_app_activated(app(chrome, "Chrome"), 1_200);
+        assert_eq!(enter.target_input, None);
+        assert_eq!(engine.next_deadline_ms(), Some(1_250));
+
+        let fallback = engine
+            .poll_deadlines(1_250)
+            .expect("BrowserResolving must fall back to Chrome rule at +50ms");
+        assert_eq!(fallback.target_input.as_deref(), Some(en));
+        assert_eq!(engine.next_deadline_ms(), None);
+        assert!(engine.poll_deadlines(1_350).is_none());
+
+        let snap = engine.snapshot(
+            permission(),
+            true,
+            SyncRuntimeState::Idle,
+            None,
+            None,
+            SyncSecretsPresence::default(),
+        );
+        assert_eq!(snap.active_target_id.as_deref(), Some(chrome));
+    }
+
+    #[test]
+    fn multi_window_unchanged_stale_frame_does_not_bypass_browser_resolving() {
+        let en = "com.apple.keylayout.ABC";
+        let zh = "com.apple.inputmethod.SCIM.ITABC";
+        let chrome = "com.google.Chrome";
+        let vscode = "com.microsoft.VSCode";
+
+        let mut engine = SwitchEngine::new(PersistedConfig::default(), None);
+        engine.sync_input_sources(sample_sources(), Some(en.into()));
+        engine.set_rule(chrome, Some(en.into()));
+        engine.set_rule("site:feishu.cn", Some(zh.into()));
+
+        engine.on_browser_site_changed(
+            site_event(
+                chrome,
+                "inst1",
+                1,
+                1_000,
+                1,
+                Some(1),
+                1,
+                true,
+                Some(true),
+                Some("feishu.cn"),
+            ),
+            None,
+            1_000,
+        );
+        engine.on_browser_site_changed(
+            site_event(chrome, "inst2", 1, 1_010, 2, Some(2), 1, false, Some(false), None),
+            None,
+            1_010,
+        );
+        engine.on_app_activated(app(vscode, "VS Code"), 1_050);
+
+        // Identical frame with old ts=1000 arrives just before Chrome reactivation.
+        engine.on_browser_site_changed(
+            site_event(
+                chrome,
+                "inst1",
+                2,
+                1_000,
+                1,
+                Some(1),
+                1,
+                true,
+                Some(true),
+                Some("feishu.cn"),
+            ),
+            None,
+            1_190,
+        );
+        let enter_old_ts = engine.on_app_activated(app(chrome, "Chrome"), 1_200);
+        assert_eq!(enter_old_ts.target_input, None);
+        assert!(engine.browser_resolving.is_some());
+
+        // Leave again and send an unchanged frame with fresh ts=1390 -> still must enter BrowserResolving.
+        engine.on_app_activated(app(vscode, "VS Code"), 1_250);
+        engine.on_browser_site_changed(
+            site_event(
+                chrome,
+                "inst1",
+                3,
+                1_390,
+                1,
+                Some(1),
+                1,
+                true,
+                Some(true),
+                Some("feishu.cn"),
+            ),
+            None,
+            1_390,
+        );
+        let enter_fresh_ts = engine.on_app_activated(app(chrome, "Chrome"), 1_400);
+        assert_eq!(enter_fresh_ts.target_input, None);
+        assert!(engine.browser_resolving.is_some());
     }
 }
