@@ -4,7 +4,6 @@ import {
   Alert,
   AlertDescription,
   Button,
-  Card,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -928,12 +927,10 @@ export function SwitchInputView(props: SwitchInputViewProps) {
           testID="sites-view"
           style={{
             flex: 1,
-            paddingHorizontal: 14,
-            paddingBottom: 14,
-            gap: 10,
           }}
         >
-          <Card class="flex-1 py-0 gap-0 overflow-hidden">
+          <Separator />
+          <View class="flex-1 bg-background overflow-hidden">
             {!props.snapshot().browser_extension?.connected ? (
               <View>
                 <View
@@ -1007,29 +1004,29 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                 </EmptyHeader>
               </Empty>
             ) : null}
-          </Card>
+          </View>
         </View>
       ) : (
         <View
           style={{
             flex: 1,
-            paddingHorizontal: 14,
-            paddingBottom: 14,
-            gap: 10,
           }}
         >
           {permissionUnsupported() ? (
-            <Alert testID="permission-banner" icon="triangle-alert">
-              <AlertDescription
-                description={
-                  permission().message ||
-                  "Grant Input Monitoring and Accessibility permissions to enable automatic switching and typing habit recording."
-                }
-              />
-            </Alert>
+            <View style={{ paddingHorizontal: 14, paddingBottom: 10 }}>
+              <Alert testID="permission-banner" icon="triangle-alert">
+                <AlertDescription
+                  description={
+                    permission().message ||
+                    "Grant Input Monitoring and Accessibility permissions to enable automatic switching and typing habit recording."
+                  }
+                />
+              </Alert>
+            </View>
           ) : null}
 
-          <Card class="flex-1 py-0 gap-0 overflow-hidden">
+          <Separator />
+          <View class="flex-1 bg-background overflow-hidden">
             {currentSiteDisplay()
               ? renderCurrentSiteStrip(currentSiteDisplay()!)
               : null}
@@ -1060,7 +1057,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                 </EmptyHeader>
               </Empty>
             ) : null}
-          </Card>
+          </View>
         </View>
       )}
     </View>
