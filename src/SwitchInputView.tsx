@@ -279,6 +279,9 @@ export function SwitchInputView(props: SwitchInputViewProps) {
     return props.snapshot().pending_recommend_count;
   });
 
+  const hasQuery = computed(() => query().length > 0);
+  const hasPendingApply = computed(() => pendingApplyCount() > 0);
+
   const isSitesModeActive = computed(
     () => viewMode() === "sites",
   );
@@ -314,13 +317,6 @@ export function SwitchInputView(props: SwitchInputViewProps) {
     if (syncPageOpen()) return "sync";
     if (viewMode() === "sites") return "sites";
     return "apps";
-  });
-  const activeSurfaceOrder = computed(() => {
-    const surface = activeSurface();
-    if (surface === "gate") return -1;
-    if (surface === "apps") return 0;
-    if (surface === "sites") return 1;
-    return 2;
   });
 
   const renderInputTiles = (
@@ -826,7 +822,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                 onFocus={() => searchFocused.set(true)}
                 onBlur={() => searchFocused.set(false)}
               />
-              {query().length > 0 ? (
+              {hasQuery() ? (
                 <InputGroupAddon align="inline-end" class="py-0 pr-1.5">
                   <LiquidPopIn fromScale={0.45} fromX={-6}>
                     <InputGroupButton
@@ -890,7 +886,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                 />
               )}
             </LiquidButton>
-            {pendingApplyCount() > 0 ? (
+            {hasPendingApply() ? (
               <LiquidPopIn fromScale={0.86}>
                 <LiquidButton
                   testID="apply-recommended-btn"
@@ -909,7 +905,6 @@ export function SwitchInputView(props: SwitchInputViewProps) {
 
       <LiquidTransition
         value={activeSurface()}
-        order={activeSurfaceOrder()}
         duration={210}
         class={gateRequired() ? undefined : "bg-background"}
         style={{ flex: 1 }}

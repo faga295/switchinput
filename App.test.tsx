@@ -12,6 +12,7 @@ import {
   LIQUID_OPTICAL_TRANSITION_SHADER,
   LIQUID_SPRINGS,
   LIQUID_TRANSITION_CONFIG,
+  createLiquidHoverPress,
 } from "./src/liquidGlass";
 import {
   MACOS_POPOVER_SIZE,
@@ -1708,13 +1709,125 @@ test("exports liquid glass spring and transition presets", () => {
   expect(LIQUID_SPRINGS.pop).toEqual({ stiffness: 380, damping: 24, mass: 1 });
 
   expect(LIQUID_TRANSITION_CONFIG.defaultDurationMs).toBeGreaterThan(0);
-  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("struct Uniforms");
-  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("uniforms.direction");
+  expect("exitShiftPx" in LIQUID_TRANSITION_CONFIG).toBe(false);
+  expect("enterShiftPx" in LIQUID_TRANSITION_CONFIG).toBe(false);
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).not.toContain("struct Uniforms");
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).not.toContain("uniforms.direction");
   expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("fn premul(");
   expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("fn unpremul(");
   expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("fn shade(uv: vec2f) -> vec4f");
   expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("sample_from(");
   expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("sample_to(");
+});
+
+test("createLiquidHoverPress exposes matching scale and transform ops and reset", () => {
+  const hoverPress = createLiquidHoverPress({ hoverScale: () => 1.05 });
+  expect(hoverPress.style.scale).toEqual([1, 1]);
+  expect(Array.isArray(hoverPress.style.transform)).toBe(true);
+  expect((hoverPress.style.transform as unknown[]).length).toBe(2);
+  expect(typeof hoverPress.reset).toBe("function");
+  expect(() => {
+    hoverPress.onMouseEnter();
+    hoverPress.reset(true);
+    hoverPress.onMouseLeave();
+  }).not.toThrow();
+});
+
+test("keeps LiquidPopIn controls mounted when query or pending apply count stays positive", async () => {
+  const app = await open("./src/TestEntry.tsx", {
+    ...DESKTOP_OPTS,
+    clock: {},
+  });
+  await app.clock!.fastForward(300);
+
+  expect(app.texts()).toContain("Apply (2)");
+  expect(app.viewStyle("id:apply-recommended-btn")?.effectiveOpacity).toBe(1);
+  const applyCountsBefore = app.workCounts();
+
+  await app.press("id:input-tile-com.tencent.xinWeChat-com.apple.inputmethod.SCIM.ITABC");
+  const applyCountsAfter = app.workCounts();
+
+  expect(app.shows("id:apply-recommended-btn")).toBe(true);
+  expect(app.texts()).toContain("Apply (1)");
+  expect(app.viewStyle("id:apply-recommended-btn")?.effectiveOpacity).toBe(1);
+  expect(applyCountsAfter.mountItems - applyCountsBefore.mountItems).toBeLessThan(80);
+  expect(applyCountsAfter.ops - applyCountsBefore.ops).toBeLessThan(115);
+
+  await app.type("id:app-search-input", "v");
+  await app.clock!.fastForward(300);
+  expect(app.shows("id:clear-search-btn")).toBe(true);
+  expect(app.viewStyle("id:clear-search-btn")?.effectiveOpacity).toBe(1);
+  const searchCountsBefore = app.workCounts();
+
+  await app.type("id:app-search-input", "s");
+  const searchCountsAfter = app.workCounts();
+
+  expect(app.shows("id:clear-search-btn")).toBe(true);
+  expect(app.viewStyle("id:clear-search-btn")?.effectiveOpacity).toBe(1);
+  expect(searchCountsAfter.mountItems - searchCountsBefore.mountItems).toBe(0);
+});
+
+test("preserves LiquidSegmentedControl buttons across unrelated snapshot updates", async () => {
+  const app = await open("./src/TestPopoverEntry.tsx", {
+    ...POPOVER_OPTS,
+    clock: {},
+  });
+  await app.press("id:sync-settings-btn");
+  await app.clock!.fastForward(300);
+  expect(app.shows("id:sync-backend-segmented")).toBe(true);
+  await app.hover("id:sync-backend-webdav");
+
+  const countsBefore = app.workCounts();
+  await app.press("id:test-toggle-syncing");
+  const countsAfter = app.workCounts();
+
+  expect(app.shows("id:sync-backend-webdav")).toBe(true);
+  expect(app.shows("id:sync-backend-s3")).toBe(true);
+  expect(app.shows("id:sync-backend-github")).toBe(true);
+  expect(app.shows("id:sync-backend-azure")).toBe(true);
+  expect(countsAfter.ops - countsBefore.ops).toBeLessThan(40);
+});
+
+test("unlocks LiquidButton reactively and handles rapid transitions and backend switches without error", async () => {
+  const gateApp = await open("./src/TestGateEntry.tsx", {
+    ...DESKTOP_OPTS,
+    clock: {},
+  });
+  expect(gateApp.enabled("id:allow-input-monitoring-btn")).toBe(false);
+  await gateApp.press("id:allow-accessibility-btn");
+  expect(gateApp.enabled("id:allow-input-monitoring-btn")).toBe(true);
+  await gateApp.dragAndHold("id:allow-input-monitoring-btn", { x: 0, y: 0 }, { hold: 0 });
+  await gateApp.drop();
+
+  const popoverApp = await open("./src/TestPopoverEntry.tsx", {
+    ...POPOVER_OPTS,
+    clock: {},
+  });
+  await popoverApp.press("id:test-seed-disconnected-site");
+  await popoverApp.press("id:sites-toggle-btn");
+  await popoverApp.clock!.runFor(80);
+  await popoverApp.press("id:sites-toggle-btn");
+  await popoverApp.clock!.fastForward(300);
+  expect(popoverApp.shows("id:sites-view")).toBe(false);
+  expect(popoverApp.shows("id:app-search-input")).toBe(true);
+
+  await popoverApp.press("id:sync-settings-btn");
+  await popoverApp.clock!.runFor(80);
+  await popoverApp.press("id:sync-back-btn");
+  await popoverApp.clock!.fastForward(300);
+  expect(popoverApp.shows("id:sync-page")).toBe(false);
+  expect(popoverApp.shows("id:app-search-input")).toBe(true);
+
+  await popoverApp.press("id:sync-settings-btn");
+  await popoverApp.clock!.fastForward(300);
+  await popoverApp.press("id:sync-backend-webdav");
+  await popoverApp.press("id:sync-save-btn");
+  expect(popoverApp.shows("id:sync-error-banner")).toBe(true);
+
+  await popoverApp.press("id:sync-backend-github");
+  expect(popoverApp.shows("id:sync-error-banner")).toBe(false);
+  expect(popoverApp.shows("id:sync-github-repo")).toBe(true);
+  expect(popoverApp.shows("id:sync-webdav-url")).toBe(false);
 });
 
 test("preserves interactive controls across liquid transitions, segmented switches, and validation shake", async () => {

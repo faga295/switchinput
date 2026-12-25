@@ -30,11 +30,9 @@ export const LIQUID_SPRINGS = {
 
 export const LIQUID_TRANSITION_CONFIG = {
   defaultDurationMs: 210,
-  exitShiftPx: 10,
-  enterShiftPx: 12,
-  scaleDelta: 0.012,
-  maxBlurPx: 2.0,
-  enterBlurPx: 1.8,
+  scaleDelta: 0.014,
+  maxBlurPx: 2.2,
+  enterBlurPx: 2.0,
 } as const;
 
 function wgslFloat(value: number): string {
@@ -42,10 +40,6 @@ function wgslFloat(value: number): string {
 }
 
 export const LIQUID_OPTICAL_TRANSITION_SHADER = `
-struct Uniforms {
-  direction: f32,
-}
-
 fn easeOutQuint(value: f32) -> f32 {
   let inv = 1.0 - clamp(value, 0.0, 1.0);
   return 1.0 - inv * inv * inv * inv * inv;
@@ -111,18 +105,15 @@ fn sampleToBlurPremul(uv: vec2f, radiusPx: f32, size: vec2f) -> vec4f {
 fn shade(uv: vec2f) -> vec4f {
   let progress = clamp(nsh.progress, 0.0, 1.0);
   let size = max(nsh.size, vec2f(1.0));
-  let dir = select(-1.0, 1.0, uniforms.direction >= 0.0);
   let eased = easeOutQuint(progress);
   let bell = sin(progress * 3.14159265);
 
   let scaleFrom = 1.0 - ${wgslFloat(LIQUID_TRANSITION_CONFIG.scaleDelta)} * eased;
-  let shiftFrom = vec2f((${wgslFloat(LIQUID_TRANSITION_CONFIG.exitShiftPx)} * dir * eased) / size.x, 0.0);
-  let uvFrom = (uv - vec2f(0.5)) / scaleFrom + vec2f(0.5) + shiftFrom;
+  let uvFrom = (uv - vec2f(0.5)) / scaleFrom + vec2f(0.5);
   let blurFrom = ${wgslFloat(LIQUID_TRANSITION_CONFIG.maxBlurPx)} * bell;
 
   let scaleTo = ${wgslFloat(1 - LIQUID_TRANSITION_CONFIG.scaleDelta)} + ${wgslFloat(LIQUID_TRANSITION_CONFIG.scaleDelta)} * eased;
-  let shiftTo = vec2f((-${wgslFloat(LIQUID_TRANSITION_CONFIG.enterShiftPx)} * dir * (1.0 - eased)) / size.x, 0.0);
-  let uvTo = (uv - vec2f(0.5)) / scaleTo + vec2f(0.5) + shiftTo;
+  let uvTo = (uv - vec2f(0.5)) / scaleTo + vec2f(0.5);
   let blurTo = ${wgslFloat(LIQUID_TRANSITION_CONFIG.enterBlurPx)} * (1.0 - eased);
 
   let blendFactor = easeOutCubic(progress);
@@ -138,14 +129,19 @@ const BUTTON_TRANSITION_STYLE: ViewStyle = {
 };
 
 export interface LiquidHoverPressOptions {
-  hoverScale?: number;
+  hoverScale?: number | (() => number | undefined);
 }
 
 export function createLiquidHoverPress(options?: LiquidHoverPressOptions) {
-  const hoverScale = options?.hoverScale ?? 1.04;
+  const resolveHoverScale = () => {
+    const option = options?.hoverScale;
+    const value = typeof option === "function" ? option() : option;
+    return value ?? 1.04;
+  };
   const scaleX = createAnimatedValue(1);
   const scaleY = createAnimatedValue(1);
   let activeAnimation: CompositeAnimation | null = null;
+  let isElevated = false;
 
   const stopActive = () => {
     activeAnimation?.stop();
@@ -161,18 +157,11 @@ export function createLiquidHoverPress(options?: LiquidHoverPressOptions) {
     void activeAnimation.start();
   };
 
-  const onMouseEnter = () => {
-    if (reduceMotion()) {
-      stopActive();
-      scaleX.set(1);
-      scaleY.set(1);
-      return;
-    }
-    springTo(hoverScale);
-  };
-
-  const onMouseLeave = () => {
-    if (reduceMotion()) {
+  const reset = (immediate: boolean) => {
+    const needsReset = isElevated || activeAnimation !== null;
+    isElevated = false;
+    if (!needsReset) return;
+    if (immediate || reduceMotion()) {
       stopActive();
       scaleX.set(1);
       scaleY.set(1);
@@ -181,14 +170,30 @@ export function createLiquidHoverPress(options?: LiquidHoverPressOptions) {
     springTo(1);
   };
 
+  const onMouseEnter = () => {
+    if (reduceMotion()) {
+      reset(true);
+      return;
+    }
+    isElevated = true;
+    springTo(resolveHoverScale());
+  };
+
+  const onMouseLeave = () => {
+    if (!isElevated) return;
+    reset(reduceMotion());
+  };
+
   cleanup(stopActive);
 
   return {
     style: {
+      scale: [1, 1],
       transform: [{ scaleX }, { scaleY }],
     } as ViewStyle,
     onMouseEnter,
     onMouseLeave,
+    reset,
   };
 }
 
@@ -199,14 +204,23 @@ export interface LiquidButtonProps extends ButtonProps {
 
 export function LiquidButton(props: LiquidButtonProps) {
   const hoverPress = createLiquidHoverPress({
-    hoverScale: props.hoverScale,
+    hoverScale: () => props.hoverScale,
   });
-  const pressScale = props.pressScale ?? 1.08;
-  const pressScaleY = 1 + (pressScale - 1) * 0.72;
-  const activeScaleStyle: ViewStyle | undefined =
-    props.disabled || reduceMotion()
-      ? undefined
-      : { scale: [pressScale, pressScaleY] };
+  const activeScaleStyle = computed<ViewStyle | undefined>(() => {
+    if (props.disabled || reduceMotion()) {
+      return undefined;
+    }
+    const pressScale = props.pressScale ?? 1.08;
+    const pressScaleY = 1 + (pressScale - 1) * 0.72;
+    return { scale: [pressScale, pressScaleY] };
+  });
+
+  effect(() => {
+    const reduced = reduceMotion();
+    if (props.disabled || reduced) {
+      hoverPress.reset(reduced);
+    }
+  });
 
   return (
     <Button
@@ -232,10 +246,10 @@ export function LiquidButton(props: LiquidButtonProps) {
           : [BUTTON_TRANSITION_STYLE, hoverPress.style, props.style]
       }
       activeStyle={
-        activeScaleStyle
+        activeScaleStyle()
           ? props.activeStyle
-            ? [activeScaleStyle, props.activeStyle]
-            : activeScaleStyle
+            ? [activeScaleStyle()!, props.activeStyle]
+            : activeScaleStyle()
           : props.activeStyle
       }
       onMouseEnter={(event) => {
@@ -243,7 +257,7 @@ export function LiquidButton(props: LiquidButtonProps) {
         props.onMouseEnter?.(event);
       }}
       onMouseLeave={(event) => {
-        if (!props.disabled) hoverPress.onMouseLeave();
+        hoverPress.onMouseLeave();
         props.onMouseLeave?.(event);
       }}
       onPress={props.onPress}
@@ -339,8 +353,6 @@ export function createInputShake() {
 
 export interface LiquidTransitionProps {
   value: string | number | boolean;
-  order?: number;
-  direction?: 1 | -1;
   duration?: number;
   style?: StyleProp<ViewStyle>;
   class?: string;
@@ -348,23 +360,6 @@ export interface LiquidTransitionProps {
 }
 
 export function LiquidTransition(props: LiquidTransitionProps) {
-  let previousOrder: number | undefined;
-  let currentDirection: 1 | -1 = 1;
-
-  const resolvedDirection = computed<1 | -1>(() => {
-    if (props.direction !== undefined) {
-      return props.direction;
-    }
-    const nextOrder = props.order;
-    if (nextOrder !== undefined) {
-      if (previousOrder !== undefined && nextOrder !== previousOrder) {
-        currentDirection = nextOrder > previousOrder ? 1 : -1;
-      }
-      previousOrder = nextOrder;
-    }
-    return currentDirection;
-  });
-
   return (
     <ShaderTransition
       value={props.value}
@@ -373,7 +368,6 @@ export function LiquidTransition(props: LiquidTransitionProps) {
           ? LIQUID_OPTICAL_TRANSITION_SHADER
           : undefined
       }
-      uniforms={{ direction: resolvedDirection() }}
       fallback={reduceMotion() ? "none" : "fade"}
       duration={props.duration ?? LIQUID_TRANSITION_CONFIG.defaultDurationMs}
       style={props.style}
@@ -393,7 +387,7 @@ interface MeasuredRect {
 
 export interface LiquidSegmentedItem<T extends string> {
   value: T;
-  label: string;
+  label: string | (() => string);
   testID?: string;
 }
 
@@ -586,7 +580,7 @@ export function LiquidSegmentedControl<T extends string>(
                 : "h-6 px-2 rounded-md bg-transparent text-neutral-600 hover:bg-white/70 hover:text-neutral-900 cursor-default"
             }
             style={{ cursor: "default" }}
-            label={item.label}
+            label={typeof item.label === "function" ? item.label() : item.label}
             onPress={() => props.onSelect(item.value)}
           />
         );

@@ -1,4 +1,4 @@
-import { LayoutAnimation, Text, View, platform, reduceMotion, signal } from "nsh";
+import { Text, View, computed, platform, signal } from "nsh";
 import { Input, ScrollArea, Separator } from "nsh-shadcn";
 import {
   LiquidButton,
@@ -6,6 +6,7 @@ import {
   LiquidSegmentedControl,
   LiquidTransition,
   createInputShake,
+  type LiquidSegmentedItem,
 } from "./liquidGlass";
 import { resetSyncDraftState, type SyncDraftState } from "./popover";
 import type {
@@ -356,9 +357,6 @@ export function SyncPage(props: SyncPageProps) {
 
   const selectBackend = (backend: SyncBackendKind) => {
     if (selectedBackend() !== backend) {
-      if (!reduceMotion()) {
-        LayoutAnimation.configureNext(LayoutAnimation.Presets.spring);
-      }
       selectedBackend.set(backend);
       localError.set(null);
     }
@@ -500,6 +498,14 @@ export function SyncPage(props: SyncPageProps) {
   };
 
   const errorMessage = () => localError();
+  const hasErrorMessage = computed(() => Boolean(errorMessage()));
+  const backendItems: readonly LiquidSegmentedItem<SyncBackendKind>[] =
+    BACKEND_ORDER.map((backend) => ({
+      value: backend,
+      testID: `sync-backend-${backend}`,
+      label: () =>
+        `${BACKEND_META[backend].label}${isCurrentBackend(backend) ? " · 使用中" : ""}`,
+    }));
 
   const submitLabel = () => {
     const active = activeBackend();
@@ -849,33 +855,31 @@ export function SyncPage(props: SyncPageProps) {
           }}
         >
           {isEnabled() && snapshot.last_error ? (
-            <LiquidPopIn fromY={8} fromScale={0.97}>
-              <View
-                testID="sync-error-banner"
+            <View
+              testID="sync-error-banner"
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 7,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderRadius: 8,
+                backgroundColor: "#fef2f2",
+                borderWidth: 1,
+                borderColor: "#fecaca",
+              }}
+            >
+              <Text
                 style={{
-                  flexDirection: "row",
-                  alignItems: "flex-start",
-                  gap: 7,
-                  paddingHorizontal: 10,
-                  paddingVertical: 8,
-                  borderRadius: 8,
-                  backgroundColor: "#fef2f2",
-                  borderWidth: 1,
-                  borderColor: "#fecaca",
+                  flex: 1,
+                  fontSize: 11.5,
+                  lineHeight: 16,
+                  color: "#991b1b",
                 }}
               >
-                <Text
-                  style={{
-                    flex: 1,
-                    fontSize: 11.5,
-                    lineHeight: 16,
-                    color: "#991b1b",
-                  }}
-                >
-                  {snapshot.last_error}
-                </Text>
-              </View>
-            </LiquidPopIn>
+                {snapshot.last_error}
+              </Text>
+            </View>
           ) : null}
 
           {active ? (
@@ -1020,7 +1024,6 @@ export function SyncPage(props: SyncPageProps) {
 
       <LiquidTransition
         value={formOpen() ? "form" : "summary"}
-        order={formOpen() ? 1 : 0}
         duration={210}
         style={{ flex: 1 }}
       >
@@ -1042,11 +1045,7 @@ export function SyncPage(props: SyncPageProps) {
                   <View style={{ gap: 4 }}>
                     <LiquidSegmentedControl<SyncBackendKind>
                       testID="sync-backend-segmented"
-                      items={BACKEND_ORDER.map((backend) => ({
-                        value: backend,
-                        testID: `sync-backend-${backend}`,
-                        label: `${BACKEND_META[backend].label}${isCurrentBackend(backend) ? " · 使用中" : ""}`,
-                      }))}
+                      items={backendItems}
                       value={() => selectedBackend()}
                       onSelect={selectBackend}
                     />
@@ -1079,7 +1078,7 @@ export function SyncPage(props: SyncPageProps) {
             </ScrollArea>
 
             <Separator />
-            {errorMessage() ? (
+            {hasErrorMessage() ? (
               <LiquidPopIn fromY={8} fromScale={0.97}>
                 <View
                   testID="sync-error-banner"
