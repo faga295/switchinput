@@ -9,6 +9,11 @@ import {
   pollPermissionSnapshot,
 } from "./src/controller";
 import {
+  LIQUID_OPTICAL_TRANSITION_SHADER,
+  LIQUID_SPRINGS,
+  LIQUID_TRANSITION_CONFIG,
+} from "./src/liquidGlass";
+import {
   MACOS_POPOVER_SIZE,
   buildVisibleSiteRows,
   createSyncDraftState,
@@ -1691,5 +1696,50 @@ test("opens sites view when disconnected if saved site rules exist", async () =>
 
   await app.press("id:sites-toggle-btn");
   expect(app.shows("id:sites-view")).toBe(false);
+  expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
+});
+
+test("exports liquid glass spring and transition presets", () => {
+  expect(LIQUID_SPRINGS.hoverX).toEqual({ stiffness: 289, damping: 14.3, mass: 1 });
+  expect(LIQUID_SPRINGS.hoverY).toEqual({ stiffness: 144, damping: 8.2, mass: 1 });
+  expect(LIQUID_SPRINGS.lensMove).toEqual({ stiffness: 380, damping: 28, mass: 1 });
+  expect(LIQUID_SPRINGS.lensSwellX).toEqual({ stiffness: 340, damping: 22, mass: 1 });
+  expect(LIQUID_SPRINGS.lensSwellY).toEqual({ stiffness: 240, damping: 18, mass: 1 });
+  expect(LIQUID_SPRINGS.pop).toEqual({ stiffness: 380, damping: 24, mass: 1 });
+
+  expect(LIQUID_TRANSITION_CONFIG.defaultDurationMs).toBeGreaterThan(0);
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("struct Uniforms");
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("uniforms.direction");
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("fn premul(");
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("fn unpremul(");
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("fn shade(uv: vec2f) -> vec4f");
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("sample_from(");
+  expect(LIQUID_OPTICAL_TRANSITION_SHADER).toContain("sample_to(");
+});
+
+test("preserves interactive controls across liquid transitions, segmented switches, and validation shake", async () => {
+  const app = await open("./src/TestEntry.tsx", DESKTOP_OPTS);
+
+  expect(app.shows("id:app-search-input")).toBe(true);
+  expect(app.accessibility("id:sync-settings-btn")?.label).toBe("Cross-device sync");
+
+  await app.press("id:sync-settings-btn");
+  expect(app.shows("id:sync-page")).toBe(true);
+  expect(app.shows("id:sync-backend-segmented")).toBe(true);
+  expect(app.accessibility("id:sync-back-btn")?.label).toBe("返回");
+
+  await app.press("id:sync-backend-webdav");
+  expect(app.shows("id:sync-webdav-url")).toBe(true);
+  await app.press("id:sync-save-btn");
+  expect(app.shows("id:sync-error-banner")).toBe(true);
+  expect(app.shows("id:sync-form")).toBe(true);
+
+  await app.press("id:sync-backend-github");
+  expect(app.shows("id:sync-github-repo")).toBe(true);
+  expect(app.shows("id:sync-error-banner")).toBe(false);
+
+  await app.press("id:sync-back-btn");
+  expect(app.shows("id:sync-page")).toBe(false);
+  expect(app.shows("id:app-search-input")).toBe(true);
   expect(app.shows("id:app-row-com.microsoft.VSCode")).toBe(true);
 });

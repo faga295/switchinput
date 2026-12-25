@@ -1,9 +1,8 @@
-import { Image, Text, View, computed, platform, signal } from "nsh";
+import { Image, Text, View, computed, platform, reduceMotion, signal } from "nsh";
 import type { ViewStyle } from "nsh";
 import {
   Alert,
   AlertDescription,
-  Button,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -19,6 +18,7 @@ import {
 } from "nsh-shadcn";
 import { currentWindow, isAvailable as desktopAvailable } from "nsh/desktop";
 import { PermissionGate, needsPermissionGate } from "./PermissionGate";
+import { LiquidButton, LiquidPopIn, LiquidTransition } from "./liquidGlass";
 import {
   CLOUD_ICON_URI,
   GLOBE_ICON_URI,
@@ -309,6 +309,19 @@ export function SwitchInputView(props: SwitchInputViewProps) {
   const permissionUnsupported = computed(
     () => !props.snapshot().permission.supported,
   );
+  const activeSurface = computed<"gate" | "sync" | "sites" | "apps">(() => {
+    if (gateRequired()) return "gate";
+    if (syncPageOpen()) return "sync";
+    if (viewMode() === "sites") return "sites";
+    return "apps";
+  });
+  const activeSurfaceOrder = computed(() => {
+    const surface = activeSurface();
+    if (surface === "gate") return -1;
+    if (surface === "apps") return 0;
+    if (surface === "sites") return 1;
+    return 2;
+  });
 
   const renderInputTiles = (
     rowId: string,
@@ -344,10 +357,12 @@ export function SwitchInputView(props: SwitchInputViewProps) {
         const glyph = badgeGlyph(source.id, source.short_label);
         const isSingleChar = [...glyph].length === 1;
         return (
-          <Button
+          <LiquidButton
             testID={`input-tile-${rowId}-${source.id}`}
             variant="ghost"
             size="icon-sm"
+            hoverScale={1.07}
+            pressScale={1.12}
             class="w-7 h-7 rounded-md bg-transparent hover:bg-neutral-100 cursor-default"
             style={{ cursor: "default" }}
             accessibilityLabel={`${getRow()?.name ?? rowId} · ${source.name} (${stateText()})`}
@@ -372,9 +387,16 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                   height: 20,
                   paddingHorizontal: isSingleChar ? 0 : 4,
                   borderRadius: 5,
+                  borderCurve: "continuous",
                   backgroundColor: iconFill(),
                   alignItems: "center",
                   justifyContent: "center",
+                  transitionProperty: reduceMotion()
+                    ? undefined
+                    : "background-color",
+                  transitionTimingFunction: reduceMotion()
+                    ? undefined
+                    : "spring(256, 19.2)",
                 }}
               >
                 <Text
@@ -390,7 +412,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                 </Text>
               </View>
             )}
-          </Button>
+          </LiquidButton>
         );
       })}
     </View>
@@ -758,7 +780,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
         }}
       >
         {gateRequired() ? null : syncPageOpen() ? (
-          <Button
+          <LiquidButton
             testID="sync-back-btn"
             variant="ghost"
             size="xs"
@@ -774,6 +796,13 @@ export function SwitchInputView(props: SwitchInputViewProps) {
             style={{
               flexDirection: "row",
               alignItems: "center",
+              borderCurve: "continuous",
+              transitionProperty: reduceMotion()
+                ? undefined
+                : "border-color, box-shadow",
+              transitionTimingFunction: reduceMotion()
+                ? undefined
+                : "spring(256, 19.2)",
             }}
             class={
               searchFocused()
@@ -799,15 +828,17 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               />
               {query().length > 0 ? (
                 <InputGroupAddon align="inline-end" class="py-0 pr-1.5">
-                  <InputGroupButton
-                    testID="clear-search-btn"
-                    size="icon-xs"
-                    icon="x"
-                    class="cursor-default"
-                    style={{ cursor: "default" }}
-                    accessibilityLabel="Clear search"
-                    onPress={() => query.set("")}
-                  />
+                  <LiquidPopIn fromScale={0.45} fromX={-6}>
+                    <InputGroupButton
+                      testID="clear-search-btn"
+                      size="icon-xs"
+                      icon="x"
+                      class="cursor-default"
+                      style={{ cursor: "default" }}
+                      accessibilityLabel="Clear search"
+                      onPress={() => query.set("")}
+                    />
+                  </LiquidPopIn>
                 </InputGroupAddon>
               ) : null}
             </InputGroup>
@@ -822,7 +853,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
               gap: 6,
             }}
           >
-            <Button
+            <LiquidButton
               testID="sites-toggle-btn"
               variant="ghost"
               size="icon-sm"
@@ -839,8 +870,8 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                 src={GLOBE_ICON_URI}
                 style={{ width: 15, height: 15, tintColor: "#171717" }}
               />
-            </Button>
-            <Button
+            </LiquidButton>
+            <LiquidButton
               testID="sync-settings-btn"
               variant="ghost"
               size="icon-sm"
@@ -858,175 +889,185 @@ export function SwitchInputView(props: SwitchInputViewProps) {
                   style={{ width: 15, height: 15, tintColor: "#171717" }}
                 />
               )}
-            </Button>
+            </LiquidButton>
             {pendingApplyCount() > 0 ? (
-              <Button
-                testID="apply-recommended-btn"
-                variant="default"
-                size="xs"
-                class="h-7 px-2.5 text-xs cursor-default"
-                style={{ cursor: "default" }}
-                label={`Apply (${pendingApplyCount()})`}
-                onPress={handleApplyRecommended}
-              />
+              <LiquidPopIn fromScale={0.86}>
+                <LiquidButton
+                  testID="apply-recommended-btn"
+                  variant="default"
+                  size="xs"
+                  class="h-7 px-2.5 text-xs cursor-default"
+                  style={{ cursor: "default" }}
+                  label={`Apply (${pendingApplyCount()})`}
+                  onPress={handleApplyRecommended}
+                />
+              </LiquidPopIn>
             ) : null}
           </View>
         )}
       </View>
 
-      {gateRequired() ? (
-        <PermissionGate
-          controller={props.controller}
-          snapshot={props.snapshot}
-          onSnapshotChange={props.onSnapshotChange}
-          inputMonitoringRequested={props.uiState?.inputMonitoringRequested}
-        />
-      ) : syncPageOpen() ? (
-        <SyncPage
-          controller={props.controller}
-          snapshot={props.snapshot}
-          onSnapshotChange={props.onSnapshotChange}
-          onClose={closeSyncPage}
-          draftState={props.uiState?.syncDraft}
-        />
-      ) : viewMode() === "sites" ? (
-        <View
-          testID="sites-view"
-          style={{
-            flex: 1,
-          }}
-        >
-          <Separator />
-          <View class="flex-1 bg-background overflow-hidden">
-            {!props.snapshot().browser_extension?.connected ? (
-              <View>
-                <View
-                  testID="sites-disconnected-strip"
-                  class="bg-muted/40"
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    paddingHorizontal: 14,
-                    paddingVertical: 7,
-                    gap: 8,
-                  }}
-                >
-                  <Text
-                    class="text-muted-foreground"
+      <LiquidTransition
+        value={activeSurface()}
+        order={activeSurfaceOrder()}
+        duration={210}
+        class={gateRequired() ? undefined : "bg-background"}
+        style={{ flex: 1 }}
+      >
+        {gateRequired() ? (
+          <PermissionGate
+            controller={props.controller}
+            snapshot={props.snapshot}
+            onSnapshotChange={props.onSnapshotChange}
+            inputMonitoringRequested={props.uiState?.inputMonitoringRequested}
+          />
+        ) : syncPageOpen() ? (
+          <SyncPage
+            controller={props.controller}
+            snapshot={props.snapshot}
+            onSnapshotChange={props.onSnapshotChange}
+            onClose={closeSyncPage}
+            draftState={props.uiState?.syncDraft}
+          />
+        ) : viewMode() === "sites" ? (
+          <View
+            testID="sites-view"
+            style={{
+              flex: 1,
+            }}
+          >
+            <Separator />
+            <View class="flex-1 bg-background overflow-hidden">
+              {!props.snapshot().browser_extension?.connected ? (
+                <View>
+                  <View
+                    testID="sites-disconnected-strip"
+                    class="bg-muted/40"
                     style={{
-                      fontSize: 11.5,
-                      lineHeight: 16,
-                      numberOfLines: 1,
-                      textOverflow: "ellipsis",
-                      flex: 1,
-                      minWidth: 0,
-                      overflow: "hidden",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingHorizontal: 14,
+                      paddingVertical: 7,
+                      gap: 8,
                     }}
                   >
-                    Browser extension disconnected
-                  </Text>
-                  <Button
-                    testID="sites-install-extension-btn"
-                    variant="ghost"
-                    size="xs"
-                    class="h-6 px-2 text-xs text-neutral-700 hover:bg-neutral-200/70 cursor-default"
-                    style={{ cursor: "default" }}
-                    label="Install extension"
-                    onPress={handleOpenInstallGuide}
-                  />
-                </View>
-                <Separator />
-              </View>
-            ) : null}
-            <ScrollArea
-              class="flex-1"
-              style={{ display: isSitesEmpty() ? "none" : "flex" }}
-            >
-              <View>
-                {visibleSiteRows().map((site, index) =>
-                  renderSiteRow(site, index),
-                )}
-              </View>
-            </ScrollArea>
-            {isSitesEmpty() ? (
-              <Empty class="flex-1">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <Image
-                      src={GLOBE_ICON_URI}
-                      style={{ width: 20, height: 20, tintColor: "#737373" }}
+                    <Text
+                      class="text-muted-foreground"
+                      style={{
+                        fontSize: 11.5,
+                        lineHeight: 16,
+                        numberOfLines: 1,
+                        textOverflow: "ellipsis",
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: "hidden",
+                      }}
+                    >
+                      Browser extension disconnected
+                    </Text>
+                    <LiquidButton
+                      testID="sites-install-extension-btn"
+                      variant="ghost"
+                      size="xs"
+                      class="h-6 px-2 text-xs text-neutral-700 hover:bg-neutral-200/70 cursor-default"
+                      style={{ cursor: "default" }}
+                      label="Install extension"
+                      onPress={handleOpenInstallGuide}
                     />
-                  </EmptyMedia>
-                  <EmptyTitle
-                    title={query().trim() ? "No matching sites" : "No sites yet"}
-                  />
-                  <EmptyDescription
-                    description={
-                      query().trim()
-                        ? "Try a different keyword or clear the search."
-                        : "Visit websites with the browser extension enabled to configure them here."
-                    }
-                  />
-                </EmptyHeader>
-              </Empty>
-            ) : null}
-          </View>
-        </View>
-      ) : (
-        <View
-          style={{
-            flex: 1,
-          }}
-        >
-          {permissionUnsupported() ? (
-            <View style={{ paddingHorizontal: 14, paddingBottom: 10 }}>
-              <Alert testID="permission-banner" icon="triangle-alert">
-                <AlertDescription
-                  description={
-                    permission().message ||
-                    "Grant Input Monitoring and Accessibility permissions to enable automatic switching and typing habit recording."
-                  }
-                />
-              </Alert>
+                  </View>
+                  <Separator />
+                </View>
+              ) : null}
+              <ScrollArea
+                class="flex-1"
+                style={{ display: isSitesEmpty() ? "none" : "flex" }}
+              >
+                <View>
+                  {visibleSiteRows().map((site, index) =>
+                    renderSiteRow(site, index),
+                  )}
+                </View>
+              </ScrollArea>
+              {isSitesEmpty() ? (
+                <Empty class="flex-1">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <Image
+                        src={GLOBE_ICON_URI}
+                        style={{ width: 20, height: 20, tintColor: "#737373" }}
+                      />
+                    </EmptyMedia>
+                    <EmptyTitle
+                      title={query().trim() ? "No matching sites" : "No sites yet"}
+                    />
+                    <EmptyDescription
+                      description={
+                        query().trim()
+                          ? "Try a different keyword or clear the search."
+                          : "Visit websites with the browser extension enabled to configure them here."
+                      }
+                    />
+                  </EmptyHeader>
+                </Empty>
+              ) : null}
             </View>
-          ) : null}
-
-          <Separator />
-          <View class="flex-1 bg-background overflow-hidden">
-            {currentSiteDisplay()
-              ? renderCurrentSiteStrip(currentSiteDisplay()!)
-              : null}
-            <ScrollArea
-              class="flex-1"
-              style={{ display: isEmpty() ? "none" : "flex" }}
-            >
-              <View>
-                {filteredRowIds().map((rowId, index) =>
-                  renderRow(rowId, index),
-                )}
-              </View>
-            </ScrollArea>
-            {isEmpty() ? (
-              <Empty class="flex-1">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon" icon="search" />
-                  <EmptyTitle
-                    title={query().trim() ? "No matching apps" : "No apps yet"}
-                  />
-                  <EmptyDescription
+          </View>
+        ) : (
+          <View
+            style={{
+              flex: 1,
+            }}
+          >
+            {permissionUnsupported() ? (
+              <View style={{ paddingHorizontal: 14, paddingBottom: 10 }}>
+                <Alert testID="permission-banner" icon="triangle-alert">
+                  <AlertDescription
                     description={
-                      query().trim()
-                        ? "Try a different keyword or clear the search."
-                        : "Switch to any app and start typing to record its input source."
+                      permission().message ||
+                      "Grant Input Monitoring and Accessibility permissions to enable automatic switching and typing habit recording."
                     }
                   />
-                </EmptyHeader>
-              </Empty>
+                </Alert>
+              </View>
             ) : null}
+
+            <Separator />
+            <View class="flex-1 bg-background overflow-hidden">
+              {currentSiteDisplay()
+                ? renderCurrentSiteStrip(currentSiteDisplay()!)
+                : null}
+              <ScrollArea
+                class="flex-1"
+                style={{ display: isEmpty() ? "none" : "flex" }}
+              >
+                <View>
+                  {filteredRowIds().map((rowId, index) =>
+                    renderRow(rowId, index),
+                  )}
+                </View>
+              </ScrollArea>
+              {isEmpty() ? (
+                <Empty class="flex-1">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon" icon="search" />
+                    <EmptyTitle
+                      title={query().trim() ? "No matching apps" : "No apps yet"}
+                    />
+                    <EmptyDescription
+                      description={
+                        query().trim()
+                          ? "Try a different keyword or clear the search."
+                          : "Switch to any app and start typing to record its input source."
+                      }
+                    />
+                  </EmptyHeader>
+                </Empty>
+              ) : null}
+            </View>
           </View>
-        </View>
-      )}
+        )}
+      </LiquidTransition>
     </View>
   );
 
@@ -1035,7 +1076,7 @@ export function SwitchInputView(props: SwitchInputViewProps) {
       <View
         testID="popover-shell"
         class="flex-1 bg-background border border-border/80 overflow-hidden"
-        style={{ borderRadius: 12 }}
+        style={{ borderRadius: 12, borderCurve: "continuous" }}
       >
         {content}
       </View>

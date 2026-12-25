@@ -1,5 +1,12 @@
-import { Text, View, platform, signal } from "nsh";
-import { Button, Input, ScrollArea, Separator } from "nsh-shadcn";
+import { LayoutAnimation, Text, View, platform, reduceMotion, signal } from "nsh";
+import { Input, ScrollArea, Separator } from "nsh-shadcn";
+import {
+  LiquidButton,
+  LiquidPopIn,
+  LiquidSegmentedControl,
+  LiquidTransition,
+  createInputShake,
+} from "./liquidGlass";
 import { resetSyncDraftState, type SyncDraftState } from "./popover";
 import type {
   AppSnapshot,
@@ -183,6 +190,7 @@ export function SyncPage(props: SyncPageProps) {
     draft?.azureUrl ?? signal(initialSettings.azure.container_url);
   const azureFolder = draft?.azureFolder ?? signal(initialSettings.azure.folder);
   const azureSecret = draft?.azureSecret ?? signal("");
+  const formShake = createInputShake();
 
   const sync = () => props.snapshot().sync;
 
@@ -348,6 +356,9 @@ export function SyncPage(props: SyncPageProps) {
 
   const selectBackend = (backend: SyncBackendKind) => {
     if (selectedBackend() !== backend) {
+      if (!reduceMotion()) {
+        LayoutAnimation.configureNext(LayoutAnimation.Presets.spring);
+      }
       selectedBackend.set(backend);
       localError.set(null);
     }
@@ -416,6 +427,7 @@ export function SyncPage(props: SyncPageProps) {
     const issue = validate(backend);
     if (issue) {
       localError.set(issue);
+      formShake.trigger();
       return;
     }
 
@@ -469,6 +481,7 @@ export function SyncPage(props: SyncPageProps) {
     props.onSnapshotChange(result.snapshot);
     if (!result.ok) {
       localError.set(result.error ?? "保存配置失败。");
+      formShake.trigger();
       return;
     }
     localError.set(null);
@@ -836,31 +849,33 @@ export function SyncPage(props: SyncPageProps) {
           }}
         >
           {isEnabled() && snapshot.last_error ? (
-            <View
-              testID="sync-error-banner"
-              style={{
-                flexDirection: "row",
-                alignItems: "flex-start",
-                gap: 7,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                borderRadius: 8,
-                backgroundColor: "#fef2f2",
-                borderWidth: 1,
-                borderColor: "#fecaca",
-              }}
-            >
-              <Text
+            <LiquidPopIn fromY={8} fromScale={0.97}>
+              <View
+                testID="sync-error-banner"
                 style={{
-                  flex: 1,
-                  fontSize: 11.5,
-                  lineHeight: 16,
-                  color: "#991b1b",
+                  flexDirection: "row",
+                  alignItems: "flex-start",
+                  gap: 7,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  backgroundColor: "#fef2f2",
+                  borderWidth: 1,
+                  borderColor: "#fecaca",
                 }}
               >
-                {snapshot.last_error}
-              </Text>
-            </View>
+                <Text
+                  style={{
+                    flex: 1,
+                    fontSize: 11.5,
+                    lineHeight: 16,
+                    color: "#991b1b",
+                  }}
+                >
+                  {snapshot.last_error}
+                </Text>
+              </View>
+            </LiquidPopIn>
           ) : null}
 
           {active ? (
@@ -990,7 +1005,7 @@ export function SyncPage(props: SyncPageProps) {
           </View>
         </View>
         {!formOpen() ? (
-          <Button
+          <LiquidButton
             testID={isEnabled() ? "sync-edit-btn" : "sync-setup-btn"}
             variant={isEnabled() ? "outline" : "default"}
             size="xs"
@@ -1003,163 +1018,150 @@ export function SyncPage(props: SyncPageProps) {
       </View>
       <Separator />
 
-      {!formOpen() ? (
-        renderSummary()
-      ) : (
-        <View testID="sync-form" style={{ flex: 1 }}>
-          <ScrollArea class="flex-1">
-            <View
-              style={{
-                paddingHorizontal: 18,
-                paddingTop: 14,
-                paddingBottom: 16,
-                gap: 12,
-              }}
-            >
-              {formRow(
-                "同步到",
-                <View style={{ gap: 4 }}>
-                  <View
-                    testID="sync-backend-segmented"
-                    style={{
-                      flexDirection: "row",
-                      flexWrap: "wrap",
-                      alignItems: "center",
-                      padding: 2,
-                      gap: 2,
-                      borderRadius: 8,
-                      backgroundColor: "#f0f0f2",
-                      alignSelf: "flex-start",
-                    }}
-                  >
-                    {BACKEND_ORDER.map((backend) => {
-                      const selected = () => selectedBackend() === backend;
-                      return (
-                        <Button
-                          testID={`sync-backend-${backend}`}
-                          variant="ghost"
-                          size="xs"
-                          class={
-                            selected()
-                              ? "h-6 px-2 rounded-md bg-white text-neutral-900 font-medium shadow-sm hover:bg-white cursor-default"
-                              : "h-6 px-2 rounded-md bg-transparent text-neutral-600 hover:bg-white/70 hover:text-neutral-900 cursor-default"
-                          }
-                          style={{ cursor: "default" }}
-                          label={`${BACKEND_META[backend].label}${isCurrentBackend(backend) ? " · 使用中" : ""}`}
-                          onPress={() => selectBackend(backend)}
-                        />
-                      );
-                    })}
-                  </View>
-                  {switchHint() ? (
-                    <Text
-                      testID="sync-switch-hint"
-                      style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}
-                    >
-                      {switchHint()}
-                    </Text>
-                  ) : null}
-                </View>,
-              )}
-
-              {selectedBackend() === "github"
-                ? renderGithubFields()
-                : selectedBackend() === "webdav"
-                  ? renderWebdavFields()
-                  : selectedBackend() === "s3"
-                    ? renderS3Fields()
-                    : renderAzureFields()}
-
-              {formRow(
-                "",
-                <Text style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}>
-                  改规则自动推送 · 启动与聚焦静默拉取
-                </Text>,
-              )}
-            </View>
-          </ScrollArea>
-
-          <Separator />
-          {errorMessage() ? (
-            <View
-              testID="sync-error-banner"
-              style={{
-                flexDirection: "row",
-                alignItems: "flex-start",
-                gap: 7,
-                paddingHorizontal: 18,
-                paddingVertical: 8,
-                backgroundColor: "#fef2f2",
-                borderBottomWidth: 1,
-                borderBottomColor: "#fecaca",
-              }}
-            >
-              <Text
+      <LiquidTransition
+        value={formOpen() ? "form" : "summary"}
+        order={formOpen() ? 1 : 0}
+        duration={210}
+        style={{ flex: 1 }}
+      >
+        {!formOpen() ? (
+          renderSummary()
+        ) : (
+          <View testID="sync-form" style={[{ flex: 1 }, formShake.style]}>
+            <ScrollArea class="flex-1">
+              <View
                 style={{
-                  flex: 1,
-                  fontSize: 11.5,
-                  lineHeight: 16,
-                  color: "#991b1b",
+                  paddingHorizontal: 18,
+                  paddingTop: 14,
+                  paddingBottom: 16,
+                  gap: 12,
                 }}
               >
-                {errorMessage()}
-              </Text>
-            </View>
-          ) : null}
-          <View
-            testID="sync-footer"
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              paddingHorizontal: 18,
-              paddingVertical: 10,
-              backgroundColor: "#fafafa",
-            }}
-          >
-            {isEnabled() ? (
-              <Button
-                testID="sync-disable-btn"
-                variant="ghost"
-                size="xs"
-                class="h-7 px-2 text-xs font-medium text-red-600 hover:bg-red-50 hover:text-red-700 cursor-default"
-                style={{ cursor: "default" }}
-                label="关闭同步"
-                onPress={handleDisable}
-              />
-            ) : (
-              <View />
-            )}
+                {formRow(
+                  "同步到",
+                  <View style={{ gap: 4 }}>
+                    <LiquidSegmentedControl<SyncBackendKind>
+                      testID="sync-backend-segmented"
+                      items={BACKEND_ORDER.map((backend) => ({
+                        value: backend,
+                        testID: `sync-backend-${backend}`,
+                        label: `${BACKEND_META[backend].label}${isCurrentBackend(backend) ? " · 使用中" : ""}`,
+                      }))}
+                      value={() => selectedBackend()}
+                      onSelect={selectBackend}
+                    />
+                    {switchHint() ? (
+                      <Text
+                        testID="sync-switch-hint"
+                        style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}
+                      >
+                        {switchHint()}
+                      </Text>
+                    ) : null}
+                  </View>,
+                )}
+
+                {selectedBackend() === "github"
+                  ? renderGithubFields()
+                  : selectedBackend() === "webdav"
+                    ? renderWebdavFields()
+                    : selectedBackend() === "s3"
+                      ? renderS3Fields()
+                      : renderAzureFields()}
+
+                {formRow(
+                  "",
+                  <Text style={{ fontSize: 11, color: "#8a8a91", lineHeight: 16 }}>
+                    改规则自动推送 · 启动与聚焦静默拉取
+                  </Text>,
+                )}
+              </View>
+            </ScrollArea>
+
+            <Separator />
+            {errorMessage() ? (
+              <LiquidPopIn fromY={8} fromScale={0.97}>
+                <View
+                  testID="sync-error-banner"
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "flex-start",
+                    gap: 7,
+                    paddingHorizontal: 18,
+                    paddingVertical: 8,
+                    backgroundColor: "#fef2f2",
+                    borderBottomWidth: 1,
+                    borderBottomColor: "#fecaca",
+                  }}
+                >
+                  <Text
+                    style={{
+                      flex: 1,
+                      fontSize: 11.5,
+                      lineHeight: 16,
+                      color: "#991b1b",
+                    }}
+                  >
+                    {errorMessage()}
+                  </Text>
+                </View>
+              </LiquidPopIn>
+            ) : null}
             <View
+              testID="sync-footer"
               style={{
                 flexDirection: "row",
                 alignItems: "center",
+                justifyContent: "space-between",
                 gap: 8,
+                paddingHorizontal: 18,
+                paddingVertical: 10,
+                backgroundColor: "#fafafa",
               }}
             >
-              <Button
-                testID="sync-cancel-btn"
-                variant="ghost"
-                size="xs"
-                class="h-7 px-2.5 text-xs font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 cursor-default"
-                style={{ cursor: "default" }}
-                label="取消"
-                onPress={handleCancel}
-              />
-              <Button
-                testID="sync-save-btn"
-                variant="default"
-                size="xs"
-                class="h-7 px-3 text-xs font-medium rounded-md cursor-default"
-                style={{ cursor: "default" }}
-                label={submitLabel()}
-                onPress={handleSave}
-              />
+              {isEnabled() ? (
+                <LiquidButton
+                  testID="sync-disable-btn"
+                  variant="ghost"
+                  size="xs"
+                  class="h-7 px-2 text-xs font-medium text-red-600 hover:bg-red-50 hover:text-red-700 cursor-default"
+                  style={{ cursor: "default" }}
+                  label="关闭同步"
+                  onPress={handleDisable}
+                />
+              ) : (
+                <View />
+              )}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <LiquidButton
+                  testID="sync-cancel-btn"
+                  variant="ghost"
+                  size="xs"
+                  class="h-7 px-2.5 text-xs font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 cursor-default"
+                  style={{ cursor: "default" }}
+                  label="取消"
+                  onPress={handleCancel}
+                />
+                <LiquidButton
+                  testID="sync-save-btn"
+                  variant="default"
+                  size="xs"
+                  class="h-7 px-3 text-xs font-medium rounded-md cursor-default"
+                  style={{ cursor: "default" }}
+                  label={submitLabel()}
+                  onPress={handleSave}
+                />
+              </View>
             </View>
           </View>
-        </View>
-      )}
+        )}
+      </LiquidTransition>
     </View>
   );
 }

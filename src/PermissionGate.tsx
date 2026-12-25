@@ -1,9 +1,10 @@
 import { Image, Text, View, computed, signal, type Signal } from "nsh";
-import { Badge, Button, Card, Separator } from "nsh-shadcn";
+import { Badge, Card, Separator } from "nsh-shadcn";
 import { Application, isAvailable as desktopAvailable } from "nsh/desktop";
 import accessibilityIcon from "../assets/permission-accessibility.svg";
 import inputMonitoringIcon from "../assets/permission-input-monitoring.svg";
 import { needsPermissionGate } from "./controller";
+import { LiquidButton, LiquidPopIn } from "./liquidGlass";
 import type { AppSnapshot, SwitchInputController } from "./types";
 
 export { needsPermissionGate };
@@ -61,7 +62,7 @@ export function PermissionGate(props: PermissionGateProps) {
         </Text>
       </View>
 
-      <Card class="py-0 gap-0 overflow-hidden">
+      <Card class="py-0 gap-0 overflow-hidden" style={{ borderCurve: "continuous" }}>
         <View
           testID="permission-row-accessibility"
           style={{
@@ -95,16 +96,18 @@ export function PermissionGate(props: PermissionGateProps) {
             </View>
           </View>
           {accessibilityGranted() ? (
-            <Badge
-              testID="permission-granted-accessibility"
-              variant="outline"
-              icon="check"
-              label="Allowed"
-              class="h-6 px-2.5 rounded-md bg-emerald-50 border-emerald-200 text-emerald-700 font-medium"
-              style={{ cursor: "default" }}
-            />
+            <LiquidPopIn fromScale={0.82}>
+              <Badge
+                testID="permission-granted-accessibility"
+                variant="outline"
+                icon="check"
+                label="Allowed"
+                class="h-6 px-2.5 rounded-md bg-emerald-50 border-emerald-200 text-emerald-700 font-medium"
+                style={{ cursor: "default" }}
+              />
+            </LiquidPopIn>
           ) : (
-            <Button
+            <LiquidButton
               testID="allow-accessibility-btn"
               size="xs"
               variant="default"
@@ -154,16 +157,18 @@ export function PermissionGate(props: PermissionGateProps) {
             </View>
           </View>
           {inputMonitoringGranted() ? (
-            <Badge
-              testID="permission-granted-input-monitoring"
-              variant="outline"
-              icon="check"
-              label="Allowed"
-              class="h-6 px-2.5 rounded-md bg-emerald-50 border-emerald-200 text-emerald-700 font-medium"
-              style={{ cursor: "default" }}
-            />
+            <LiquidPopIn fromScale={0.82}>
+              <Badge
+                testID="permission-granted-input-monitoring"
+                variant="outline"
+                icon="check"
+                label="Allowed"
+                class="h-6 px-2.5 rounded-md bg-emerald-50 border-emerald-200 text-emerald-700 font-medium"
+                style={{ cursor: "default" }}
+              />
+            </LiquidPopIn>
           ) : (
-            <Button
+            <LiquidButton
               testID="allow-input-monitoring-btn"
               size="xs"
               variant="default"
@@ -182,7 +187,7 @@ export function PermissionGate(props: PermissionGateProps) {
       </Text>
       {inputMonitoringRequested() && !inputMonitoringGranted() ? (
         <View style={{ marginTop: 10, alignItems: "flex-start" }}>
-          <Button
+          <LiquidButton
             testID="relaunch-app-btn"
             size="xs"
             variant="outline"

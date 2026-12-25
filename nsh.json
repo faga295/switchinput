@@ -11,6 +11,6 @@
     "switchinput-native": {
       "path": "ext/switchinput-native"
     },
-    "nsh-shadcn": "=0.1.2"
+    "nsh-shadcn": "=0.1.6"
   }
 }
