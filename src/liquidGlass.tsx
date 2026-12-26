@@ -18,6 +18,7 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button, type ButtonProps } from "nsh-shadcn";
+import type { PopoverShadowInset } from "./popover";
 
 export const LIQUID_SPRINGS = {
   hoverX: { stiffness: 289, damping: 14.3, mass: 1 },
@@ -43,7 +44,7 @@ export const LIQUID_POPOVER_CURTAIN_CONFIG = {
   fromClipBottomPercent: 76,
   borderRadius: 12,
   shadow:
-    "0 18px 40px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08)",
+    "0 13px 16px -4px rgba(15, 23, 42, 0.15), 0 4px 6px -2px rgba(15, 23, 42, 0.08)",
 } as const;
 
 const CURTAIN_EASING = Easing.bezier(0.19, 1, 0.22, 1);
@@ -452,6 +453,43 @@ export function LiquidPopoverCurtain(props: LiquidPopoverCurtainProps) {
           {props.children}
         </View>
       </View>
+    </View>
+  );
+}
+
+export interface LiquidPopoverFrameProps {
+  inset: PopoverShadowInset;
+  onDismiss: () => void;
+  children?: JSX.Element;
+}
+
+export function LiquidPopoverFrame(props: LiquidPopoverFrameProps) {
+  return (
+    <View
+      testID="popover-frame"
+      style={{
+        flex: 1,
+        position: "relative",
+        paddingTop: props.inset.top,
+        paddingRight: props.inset.right,
+        paddingBottom: props.inset.bottom,
+        paddingLeft: props.inset.left,
+      }}
+    >
+      <View
+        testID="popover-backdrop"
+        focusable={false}
+        accessible={false}
+        style={{
+          position: "absolute",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+        }}
+        onPress={props.onDismiss}
+      />
+      <LiquidPopoverCurtain>{props.children}</LiquidPopoverCurtain>
     </View>
   );
 }

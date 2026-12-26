@@ -28,7 +28,7 @@ import {
   resetSyncDraftState,
   resolveInheritedParentDomain,
   resolvePopoverOrigin,
-  resolvePopoverWindowOrigin,
+  resolvePopoverWindowLayout,
   resolveSitesToggleTarget,
   shouldShowCurrentSiteStrip,
   shouldIgnoreTrayClickAfterBlur,
@@ -45,6 +45,12 @@ const POPOVER_OPTS = {
   platform: "macos" as const,
   width: MACOS_POPOVER_SIZE.width,
   height: MACOS_POPOVER_SIZE.height,
+};
+const POPOVER_CURTAIN_OPTS = {
+  platform: "macos" as const,
+  width: MACOS_POPOVER_WINDOW_SIZE.width,
+  height: MACOS_POPOVER_WINDOW_SIZE.height,
+  clock: {},
 };
 
 const EXPECTED_DEMO_ORDER = [
@@ -1076,26 +1082,120 @@ test("resolvePopoverOrigin anchors below tray icon, clamps to edges, and handles
   ).toEqual({ x: 1010, y: 31 });
 });
 
-test("POPOVER_SHADOW_INSET, MACOS_POPOVER_WINDOW_SIZE, and resolvePopoverWindowOrigin keep card aligned", () => {
+test("POPOVER_SHADOW_INSET, MACOS_POPOVER_WINDOW_SIZE, and resolvePopoverWindowLayout keep card aligned and clamped", () => {
+  const primaryDisplay = {
+    id: "0000000000000001",
+    bounds: { origin: { x: 0, y: 0 }, size: { width: 1440, height: 900 } },
+    visibleBounds: { origin: { x: 0, y: 25 }, size: { width: 1440, height: 875 } },
+    primary: true,
+    name: "Built-in",
+    scaleFactor: 2,
+    cutouts: [],
+  };
+  const secondaryDisplay = {
+    id: "0000000000000002",
+    bounds: { origin: { x: 1440, y: 0 }, size: { width: 1920, height: 1080 } },
+    visibleBounds: { origin: { x: 1440, y: 25 }, size: { width: 1920, height: 1055 } },
+    primary: false,
+    name: "External",
+    scaleFactor: 2,
+    cutouts: [],
+  };
+  const shortDisplay = {
+    id: "0000000000000003",
+    bounds: { origin: { x: 0, y: 0 }, size: { width: 1440, height: 600 } },
+    visibleBounds: { origin: { x: 0, y: 25 }, size: { width: 1440, height: 575 } },
+    primary: true,
+    name: "Short",
+    scaleFactor: 2,
+    cutouts: [],
+  };
+
   expect(POPOVER_SHADOW_INSET).toEqual({
     top: POPOVER_GAP,
-    right: 24,
-    bottom: 36,
-    left: 24,
+    right: 28,
+    bottom: 40,
+    left: 28,
   });
   expect(MACOS_POPOVER_WINDOW_SIZE).toEqual({
-    width: MACOS_POPOVER_SIZE.width + 48,
-    height: MACOS_POPOVER_SIZE.height + POPOVER_GAP + 36,
+    width: MACOS_POPOVER_SIZE.width + 56,
+    height: MACOS_POPOVER_SIZE.height + POPOVER_GAP + 40,
   });
-  expect(resolvePopoverWindowOrigin(null)).toBeNull();
+  expect(
+    resolvePopoverWindowLayout({
+      anchorBounds: null,
+      displays: [],
+      size: MACOS_POPOVER_SIZE,
+    }),
+  ).toBeNull();
 
-  const visibleOriginY = 25;
-  const cardOrigin = { x: 704, y: visibleOriginY + POPOVER_GAP };
-  const windowOrigin = resolvePopoverWindowOrigin(cardOrigin);
-  expect(windowOrigin).toEqual({
-    x: cardOrigin.x - POPOVER_SHADOW_INSET.left,
-    y: visibleOriginY,
+  const centered = resolvePopoverWindowLayout({
+    anchorBounds: { origin: { x: 900, y: 0 }, size: { width: 28, height: 24 } },
+    displays: [primaryDisplay],
+    size: MACOS_POPOVER_SIZE,
   });
+  expect(centered).not.toBeNull();
+  expect(centered!.inset).toEqual({ top: 6, right: 28, bottom: 40, left: 28 });
+  expect(centered!.windowBounds.origin.x + centered!.inset.left).toBe(centered!.cardOrigin.x);
+  expect(centered!.windowBounds.origin.y + centered!.inset.top).toBe(centered!.cardOrigin.y);
+  expect(centered!.windowBounds.origin.x).toBeGreaterThanOrEqual(primaryDisplay.visibleBounds.origin.x);
+  expect(centered!.windowBounds.origin.y).toBeGreaterThanOrEqual(primaryDisplay.visibleBounds.origin.y);
+  expect(centered!.windowBounds.origin.x + centered!.windowBounds.size.width).toBeLessThanOrEqual(
+    primaryDisplay.visibleBounds.origin.x + primaryDisplay.visibleBounds.size.width,
+  );
+  expect(centered!.windowBounds.origin.y + centered!.windowBounds.size.height).toBeLessThanOrEqual(
+    primaryDisplay.visibleBounds.origin.y + primaryDisplay.visibleBounds.size.height,
+  );
+
+  const rightFallback = resolvePopoverWindowLayout({
+    anchorBounds: null,
+    displays: [primaryDisplay],
+    size: MACOS_POPOVER_SIZE,
+  });
+  expect(rightFallback).not.toBeNull();
+  expect(rightFallback!.cardOrigin).toEqual({ x: 1010, y: 31 });
+  expect(rightFallback!.inset.right).toBe(10);
+  expect(rightFallback!.windowBounds.origin.x + rightFallback!.windowBounds.size.width).toBeLessThanOrEqual(
+    primaryDisplay.visibleBounds.origin.x + primaryDisplay.visibleBounds.size.width,
+  );
+  expect(rightFallback!.windowBounds.size.width - rightFallback!.inset.left - rightFallback!.inset.right).toBe(
+    MACOS_POPOVER_SIZE.width,
+  );
+
+  const leftEdge = resolvePopoverWindowLayout({
+    anchorBounds: { origin: { x: 0, y: 0 }, size: { width: 28, height: 24 } },
+    displays: [primaryDisplay],
+    size: MACOS_POPOVER_SIZE,
+  });
+  expect(leftEdge).not.toBeNull();
+  expect(leftEdge!.cardOrigin.x).toBe(10);
+  expect(leftEdge!.inset.left).toBe(10);
+  expect(leftEdge!.windowBounds.origin.x).toBeGreaterThanOrEqual(primaryDisplay.visibleBounds.origin.x);
+
+  const shortScreen = resolvePopoverWindowLayout({
+    anchorBounds: { origin: { x: 900, y: 0 }, size: { width: 28, height: 24 } },
+    displays: [shortDisplay],
+    size: MACOS_POPOVER_SIZE,
+  });
+  expect(shortScreen).not.toBeNull();
+  expect(shortScreen!.cardOrigin.y).toBe(31);
+  expect(shortScreen!.inset.bottom).toBe(9);
+  expect(shortScreen!.windowBounds.origin.y + shortScreen!.windowBounds.size.height).toBeLessThanOrEqual(
+    shortDisplay.visibleBounds.origin.y + shortDisplay.visibleBounds.size.height,
+  );
+  expect(shortScreen!.windowBounds.size.height - shortScreen!.inset.top - shortScreen!.inset.bottom).toBe(
+    MACOS_POPOVER_SIZE.height,
+  );
+
+  const secondaryLeftEdge = resolvePopoverWindowLayout({
+    anchorBounds: { origin: { x: 1440, y: 0 }, size: { width: 28, height: 24 } },
+    displays: [primaryDisplay, secondaryDisplay],
+    size: MACOS_POPOVER_SIZE,
+  });
+  expect(secondaryLeftEdge).not.toBeNull();
+  expect(secondaryLeftEdge!.windowBounds.origin.x).toBeGreaterThanOrEqual(
+    secondaryDisplay.visibleBounds.origin.x,
+  );
 });
 
 test("exports LIQUID_POPOVER_CURTAIN_CONFIG matching curtain unfold preset", () => {
@@ -1107,8 +1207,45 @@ test("exports LIQUID_POPOVER_CURTAIN_CONFIG matching curtain unfold preset", () 
     fromClipBottomPercent: 76,
     borderRadius: 12,
     shadow:
-      "0 18px 40px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08)",
+      "0 13px 16px -4px rgba(15, 23, 42, 0.15), 0 4px 6px -2px rgba(15, 23, 42, 0.08)",
   });
+});
+
+test("popover backdrop does not steal keyboard focus on Tab + Space/Enter", async () => {
+  const app = await open("./src/TestPopoverCurtainEntry.tsx", POPOVER_CURTAIN_OPTS);
+  await app.clock!.fastForward(300);
+
+  expect(app.shows("id:popover-shell")).toBe(true);
+  expect(app.shows("id:popover-dismissed-state")).toBe(false);
+
+  await app.keyboard.press("Tab");
+  await app.keyboard.press("Space");
+  expect(app.shows("id:popover-shell")).toBe(true);
+  expect(app.shows("id:popover-dismissed-state")).toBe(false);
+
+  await app.keyboard.press("Enter");
+  expect(app.shows("id:popover-shell")).toBe(true);
+  expect(app.shows("id:popover-dismissed-state")).toBe(false);
+});
+
+test("pressing transparent popover backdrop margin dismisses the popover", async () => {
+  const app = await open("./src/TestPopoverCurtainEntry.tsx", POPOVER_CURTAIN_OPTS);
+  await app.clock!.fastForward(300);
+
+  expect(app.shows("id:popover-shell")).toBe(true);
+  await app.press("id:popover-backdrop", { position: { x: 4, y: 4 } });
+  expect(app.shows("id:popover-dismissed-state")).toBe(true);
+  expect(app.shows("id:popover-shell")).toBe(false);
+});
+
+test("popover curtain renders immediately at full opacity with reducedMotion", async () => {
+  const app = await open("./src/TestPopoverCurtainEntry.tsx", {
+    ...POPOVER_CURTAIN_OPTS,
+    reducedMotion: true,
+  });
+
+  expect(app.shows("id:popover-shell")).toBe(true);
+  expect(app.viewStyle("id:popover-shell")?.effectiveOpacity).toBe(1);
 });
 
 test("shouldIgnoreTrayClickAfterBlur suppresses immediate reopen right after blur close", () => {

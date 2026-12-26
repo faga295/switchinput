@@ -1,4 +1,4 @@
-import { View, computed, effect, mount, platform, signal, type Bounds, type Point } from "nsh";
+import { computed, effect, mount, platform, signal, type Bounds } from "nsh";
 import {
   Application,
   Tray,
@@ -16,15 +16,15 @@ import {
   needsPermissionGate,
   pollPermissionSnapshot,
 } from "./src/controller";
-import { LiquidPopoverCurtain } from "./src/liquidGlass";
+import { LiquidPopoverFrame } from "./src/liquidGlass";
 import {
   MACOS_POPOVER_SIZE,
   MACOS_POPOVER_WINDOW_SIZE,
   POPOVER_SHADOW_INSET,
   createSwitchInputUiState,
-  resolvePopoverOrigin,
-  resolvePopoverWindowOrigin,
+  resolvePopoverWindowLayout,
   shouldIgnoreTrayClickAfterBlur,
+  type PopoverWindowLayout,
 } from "./src/popover";
 import { SwitchInputView } from "./src/SwitchInputView";
 
@@ -41,7 +41,7 @@ function App() {
   const gateRequired = computed(() => needsPermissionGate(snapshot().permission));
   const applySnapshot = createGateAwareSnapshotSetter(controller, snapshot, gateRequired);
   const lastTrayBounds = signal<Bounds | null>(null);
-  const popoverOrigin = signal<Point | null>(null);
+  const popoverLayout = signal<PopoverWindowLayout | null>(null);
   let lastBlurClosedAt: number | null = null;
 
   if (desktopAvailable) {
@@ -51,34 +51,35 @@ function App() {
       .catch(() => {});
   }
 
-  const resolveCurrentPopoverOrigin = (anchorBounds?: Bounds | null): Point | null => {
+  const resolveCurrentPopoverLayout = (
+    anchorBounds?: Bounds | null,
+  ): PopoverWindowLayout | null => {
     if (anchorBounds) {
       lastTrayBounds.set(anchorBounds);
     }
-    const cardOrigin = resolvePopoverOrigin({
+    const layout = resolvePopoverWindowLayout({
       anchorBounds: anchorBounds ?? lastTrayBounds(),
       displays: displays(),
       size: MACOS_POPOVER_SIZE,
     });
-    const origin = resolvePopoverWindowOrigin(cardOrigin);
-    popoverOrigin.set(origin);
-    return origin;
+    popoverLayout.set(layout);
+    return layout;
   };
 
   const applyPopoverPlacement = (win: WindowRef) => {
-    const origin = popoverOrigin() ?? resolveCurrentPopoverOrigin();
-    if (origin) {
-      win.setBounds({ origin });
+    const layout = popoverLayout() ?? resolveCurrentPopoverLayout();
+    if (layout) {
+      win.setBounds(layout.windowBounds);
     }
     win.focus();
   };
 
   const openMainWindow = (anchorBounds?: Bounds | null) => {
     if (isMacPopover) {
-      const origin = resolveCurrentPopoverOrigin(anchorBounds);
+      const layout = resolveCurrentPopoverLayout(anchorBounds);
       const existing = Window.get("main");
-      if (existing && origin) {
-        existing.setBounds({ origin });
+      if (existing && layout) {
+        existing.setBounds(layout.windowBounds);
       }
     }
     windowOpen.set(true);
@@ -229,8 +230,8 @@ function App() {
         kind="popup"
         title="SwitchInput"
         frame="none"
-        defaultSize={MACOS_POPOVER_WINDOW_SIZE}
-        defaultPosition={popoverOrigin() ?? "center"}
+        defaultSize={popoverLayout()?.windowBounds.size ?? MACOS_POPOVER_WINDOW_SIZE}
+        defaultPosition={popoverLayout()?.windowBounds.origin ?? "center"}
         movable={false}
         resizable={false}
         minimizable={false}
@@ -256,36 +257,18 @@ function App() {
           }
         }}
       >
-        <View
-          style={{
-            flex: 1,
-            position: "relative",
-            paddingTop: POPOVER_SHADOW_INSET.top,
-            paddingRight: POPOVER_SHADOW_INSET.right,
-            paddingBottom: POPOVER_SHADOW_INSET.bottom,
-            paddingLeft: POPOVER_SHADOW_INSET.left,
-          }}
+        <LiquidPopoverFrame
+          inset={popoverLayout()?.inset ?? POPOVER_SHADOW_INSET}
+          onDismiss={() => windowOpen.set(false)}
         >
-          <View
-            style={{
-              position: "absolute",
-              top: 0,
-              right: 0,
-              bottom: 0,
-              left: 0,
-            }}
-            onPress={() => windowOpen.set(false)}
+          <SwitchInputView
+            controller={controller}
+            snapshot={() => snapshot()}
+            onSnapshotChange={applySnapshot}
+            popoverMode={true}
+            uiState={uiState}
           />
-          <LiquidPopoverCurtain>
-            <SwitchInputView
-              controller={controller}
-              snapshot={() => snapshot()}
-              onSnapshotChange={applySnapshot}
-              popoverMode={true}
-              uiState={uiState}
-            />
-          </LiquidPopoverCurtain>
-        </View>
+        </LiquidPopoverFrame>
       </Window>
     );
   }

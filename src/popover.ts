@@ -9,11 +9,19 @@ import type {
 export const MACOS_POPOVER_SIZE: Size = { width: 420, height: 560 };
 export const POPOVER_GAP = 6;
 export const POPOVER_SCREEN_MARGIN = 10;
+
+export interface PopoverShadowInset {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
 export const POPOVER_SHADOW_INSET = {
   top: POPOVER_GAP,
-  right: 24,
-  bottom: 36,
-  left: 24,
+  right: 28,
+  bottom: 40,
+  left: 28,
 } as const;
 export const MACOS_POPOVER_WINDOW_SIZE: Size = {
   width:
@@ -301,13 +309,66 @@ export function resolvePopoverOrigin(
   };
 }
 
-export function resolvePopoverWindowOrigin(
-  cardOrigin: Point | null,
-): Point | null {
+export interface PopoverWindowLayout {
+  cardOrigin: Point;
+  windowBounds: Bounds;
+  inset: PopoverShadowInset;
+}
+
+export function resolvePopoverWindowLayout(
+  options: ResolvePopoverOriginOptions,
+): PopoverWindowLayout | null {
+  const target = pickTargetDisplay(options.anchorBounds, options.displays);
+  if (!target) return null;
+
+  const cardOrigin = resolvePopoverOrigin(options);
   if (!cardOrigin) return null;
+
+  const visible = target.display.visibleBounds;
+  const cardLeft = cardOrigin.x;
+  const cardTop = cardOrigin.y;
+  const cardRight = cardOrigin.x + options.size.width;
+  const cardBottom = cardOrigin.y + options.size.height;
+
+  const winLeft = Math.min(
+    cardLeft,
+    Math.round(Math.max(visible.origin.x, cardLeft - POPOVER_SHADOW_INSET.left)),
+  );
+  const winTop = Math.min(
+    cardTop,
+    Math.round(Math.max(visible.origin.y, cardTop - POPOVER_SHADOW_INSET.top)),
+  );
+  const winRight = Math.max(
+    cardRight,
+    Math.round(
+      Math.min(
+        visible.origin.x + visible.size.width,
+        cardRight + POPOVER_SHADOW_INSET.right,
+      ),
+    ),
+  );
+  const winBottom = Math.max(
+    cardBottom,
+    Math.round(
+      Math.min(
+        visible.origin.y + visible.size.height,
+        cardBottom + POPOVER_SHADOW_INSET.bottom,
+      ),
+    ),
+  );
+
   return {
-    x: cardOrigin.x - POPOVER_SHADOW_INSET.left,
-    y: cardOrigin.y - POPOVER_SHADOW_INSET.top,
+    cardOrigin,
+    windowBounds: {
+      origin: { x: winLeft, y: winTop },
+      size: { width: winRight - winLeft, height: winBottom - winTop },
+    },
+    inset: {
+      top: cardTop - winTop,
+      right: winRight - cardRight,
+      bottom: winBottom - cardBottom,
+      left: cardLeft - winLeft,
+    },
   };
 }
 
