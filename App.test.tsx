@@ -10,12 +10,16 @@ import {
 } from "./src/controller";
 import {
   LIQUID_OPTICAL_TRANSITION_SHADER,
+  LIQUID_POPOVER_CURTAIN_CONFIG,
   LIQUID_SPRINGS,
   LIQUID_TRANSITION_CONFIG,
   createLiquidHoverPress,
 } from "./src/liquidGlass";
 import {
   MACOS_POPOVER_SIZE,
+  MACOS_POPOVER_WINDOW_SIZE,
+  POPOVER_GAP,
+  POPOVER_SHADOW_INSET,
   buildVisibleSiteRows,
   createSyncDraftState,
   filterAppRows,
@@ -24,6 +28,7 @@ import {
   resetSyncDraftState,
   resolveInheritedParentDomain,
   resolvePopoverOrigin,
+  resolvePopoverWindowOrigin,
   resolveSitesToggleTarget,
   shouldShowCurrentSiteStrip,
   shouldIgnoreTrayClickAfterBlur,
@@ -1069,6 +1074,41 @@ test("resolvePopoverOrigin anchors below tray icon, clamps to edges, and handles
       size: MACOS_POPOVER_SIZE,
     }),
   ).toEqual({ x: 1010, y: 31 });
+});
+
+test("POPOVER_SHADOW_INSET, MACOS_POPOVER_WINDOW_SIZE, and resolvePopoverWindowOrigin keep card aligned", () => {
+  expect(POPOVER_SHADOW_INSET).toEqual({
+    top: POPOVER_GAP,
+    right: 24,
+    bottom: 36,
+    left: 24,
+  });
+  expect(MACOS_POPOVER_WINDOW_SIZE).toEqual({
+    width: MACOS_POPOVER_SIZE.width + 48,
+    height: MACOS_POPOVER_SIZE.height + POPOVER_GAP + 36,
+  });
+  expect(resolvePopoverWindowOrigin(null)).toBeNull();
+
+  const visibleOriginY = 25;
+  const cardOrigin = { x: 704, y: visibleOriginY + POPOVER_GAP };
+  const windowOrigin = resolvePopoverWindowOrigin(cardOrigin);
+  expect(windowOrigin).toEqual({
+    x: cardOrigin.x - POPOVER_SHADOW_INSET.left,
+    y: visibleOriginY,
+  });
+});
+
+test("exports LIQUID_POPOVER_CURTAIN_CONFIG matching curtain unfold preset", () => {
+  expect(LIQUID_POPOVER_CURTAIN_CONFIG).toEqual({
+    unfoldDurationMs: 220,
+    opacityDurationMs: 110,
+    fromTranslateY: -6,
+    fromShadowScaleY: 0.24,
+    fromClipBottomPercent: 76,
+    borderRadius: 12,
+    shadow:
+      "0 18px 40px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08)",
+  });
 });
 
 test("shouldIgnoreTrayClickAfterBlur suppresses immediate reopen right after blur close", () => {

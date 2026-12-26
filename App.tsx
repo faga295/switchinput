@@ -1,4 +1,4 @@
-import { computed, effect, mount, platform, signal, type Bounds, type Point } from "nsh";
+import { View, computed, effect, mount, platform, signal, type Bounds, type Point } from "nsh";
 import {
   Application,
   Tray,
@@ -16,10 +16,14 @@ import {
   needsPermissionGate,
   pollPermissionSnapshot,
 } from "./src/controller";
+import { LiquidPopoverCurtain } from "./src/liquidGlass";
 import {
   MACOS_POPOVER_SIZE,
+  MACOS_POPOVER_WINDOW_SIZE,
+  POPOVER_SHADOW_INSET,
   createSwitchInputUiState,
   resolvePopoverOrigin,
+  resolvePopoverWindowOrigin,
   shouldIgnoreTrayClickAfterBlur,
 } from "./src/popover";
 import { SwitchInputView } from "./src/SwitchInputView";
@@ -51,11 +55,12 @@ function App() {
     if (anchorBounds) {
       lastTrayBounds.set(anchorBounds);
     }
-    const origin = resolvePopoverOrigin({
+    const cardOrigin = resolvePopoverOrigin({
       anchorBounds: anchorBounds ?? lastTrayBounds(),
       displays: displays(),
       size: MACOS_POPOVER_SIZE,
     });
+    const origin = resolvePopoverWindowOrigin(cardOrigin);
     popoverOrigin.set(origin);
     return origin;
   };
@@ -224,7 +229,7 @@ function App() {
         kind="popup"
         title="SwitchInput"
         frame="none"
-        defaultSize={MACOS_POPOVER_SIZE}
+        defaultSize={MACOS_POPOVER_WINDOW_SIZE}
         defaultPosition={popoverOrigin() ?? "center"}
         movable={false}
         resizable={false}
@@ -236,7 +241,7 @@ function App() {
         taskbar={false}
         workspaces="all"
         transparent={true}
-        shadow={true}
+        shadow={false}
         open={windowOpen()}
         ref={applyPopoverPlacement}
         onOpenChange={({ open, reason }) => {
@@ -251,13 +256,36 @@ function App() {
           }
         }}
       >
-        <SwitchInputView
-          controller={controller}
-          snapshot={() => snapshot()}
-          onSnapshotChange={applySnapshot}
-          popoverMode={true}
-          uiState={uiState}
-        />
+        <View
+          style={{
+            flex: 1,
+            position: "relative",
+            paddingTop: POPOVER_SHADOW_INSET.top,
+            paddingRight: POPOVER_SHADOW_INSET.right,
+            paddingBottom: POPOVER_SHADOW_INSET.bottom,
+            paddingLeft: POPOVER_SHADOW_INSET.left,
+          }}
+        >
+          <View
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+            }}
+            onPress={() => windowOpen.set(false)}
+          />
+          <LiquidPopoverCurtain>
+            <SwitchInputView
+              controller={controller}
+              snapshot={() => snapshot()}
+              onSnapshotChange={applySnapshot}
+              popoverMode={true}
+              uiState={uiState}
+            />
+          </LiquidPopoverCurtain>
+        </View>
       </Window>
     );
   }

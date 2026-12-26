@@ -9,6 +9,22 @@ import type {
 export const MACOS_POPOVER_SIZE: Size = { width: 420, height: 560 };
 export const POPOVER_GAP = 6;
 export const POPOVER_SCREEN_MARGIN = 10;
+export const POPOVER_SHADOW_INSET = {
+  top: POPOVER_GAP,
+  right: 24,
+  bottom: 36,
+  left: 24,
+} as const;
+export const MACOS_POPOVER_WINDOW_SIZE: Size = {
+  width:
+    MACOS_POPOVER_SIZE.width +
+    POPOVER_SHADOW_INSET.left +
+    POPOVER_SHADOW_INSET.right,
+  height:
+    MACOS_POPOVER_SIZE.height +
+    POPOVER_SHADOW_INSET.top +
+    POPOVER_SHADOW_INSET.bottom,
+};
 export const BLUR_TOGGLE_SUPPRESS_MS = 260;
 
 export const GLOBE_ICON_URI =
@@ -282,6 +298,16 @@ export function resolvePopoverOrigin(
   return {
     x: Math.round(clamp(rawX, minX, maxX)),
     y: Math.round(clamp(rawY, minY, maxY)),
+  };
+}
+
+export function resolvePopoverWindowOrigin(
+  cardOrigin: Point | null,
+): Point | null {
+  if (!cardOrigin) return null;
+  return {
+    x: cardOrigin.x - POPOVER_SHADOW_INSET.left,
+    y: cardOrigin.y - POPOVER_SHADOW_INSET.top,
   };
 }
 

@@ -35,6 +35,47 @@ export const LIQUID_TRANSITION_CONFIG = {
   enterBlurPx: 2.0,
 } as const;
 
+export const LIQUID_POPOVER_CURTAIN_CONFIG = {
+  unfoldDurationMs: 220,
+  opacityDurationMs: 110,
+  fromTranslateY: -6,
+  fromShadowScaleY: 0.24,
+  fromClipBottomPercent: 76,
+  borderRadius: 12,
+  shadow:
+    "0 18px 40px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08)",
+} as const;
+
+const CURTAIN_EASING = Easing.bezier(0.19, 1, 0.22, 1);
+const CURTAIN_CSS_EASING = "cubic-bezier(0.19, 1, 0.22, 1)";
+
+function scheduleTwoFrames(callback: () => void): () => void {
+  if (typeof requestAnimationFrame !== "function") {
+    callback();
+    return () => {};
+  }
+
+  let firstFrame: number | undefined;
+  let secondFrame: number | undefined;
+  let cancelled = false;
+
+  firstFrame = requestAnimationFrame(() => {
+    if (cancelled) return;
+    secondFrame = requestAnimationFrame(() => {
+      if (cancelled) return;
+      callback();
+    });
+  });
+
+  return () => {
+    cancelled = true;
+    if (typeof cancelAnimationFrame === "function") {
+      if (firstFrame !== undefined) cancelAnimationFrame(firstFrame);
+      if (secondFrame !== undefined) cancelAnimationFrame(secondFrame);
+    }
+  };
+}
+
 function wgslFloat(value: number): string {
   return Number.isInteger(value) ? `${value}.0` : `${value}`;
 }
@@ -316,6 +357,101 @@ export function LiquidPopIn(props: LiquidPopInProps) {
       ]}
     >
       {props.children}
+    </View>
+  );
+}
+
+export interface LiquidPopoverCurtainProps {
+  style?: StyleProp<ViewStyle>;
+  children?: JSX.Element;
+}
+
+export function LiquidPopoverCurtain(props: LiquidPopoverCurtainProps) {
+  const reduced = reduceMotion();
+  const opacity = createAnimatedValue(reduced ? 1 : 0);
+  const translateY = createAnimatedValue(
+    reduced ? 0 : LIQUID_POPOVER_CURTAIN_CONFIG.fromTranslateY,
+  );
+  const shadowScaleY = createAnimatedValue(
+    reduced ? 1 : LIQUID_POPOVER_CURTAIN_CONFIG.fromShadowScaleY,
+  );
+  const unfolded = signal(reduced);
+
+  if (!reduced) {
+    const entrance: CompositeAnimation = Animated.parallel([
+      Animated.timing(opacity, {
+        toValue: 1,
+        duration: LIQUID_POPOVER_CURTAIN_CONFIG.opacityDurationMs,
+        easing: Easing.out(Easing.quad),
+      }),
+      Animated.timing(translateY, {
+        toValue: 0,
+        duration: LIQUID_POPOVER_CURTAIN_CONFIG.unfoldDurationMs,
+        easing: CURTAIN_EASING,
+      }),
+      Animated.timing(shadowScaleY, {
+        toValue: 1,
+        duration: LIQUID_POPOVER_CURTAIN_CONFIG.unfoldDurationMs,
+        easing: CURTAIN_EASING,
+      }),
+    ]);
+    void entrance.start();
+    const cancelFrames = scheduleTwoFrames(() => unfolded.set(true));
+    cleanup(() => {
+      entrance.stop();
+      cancelFrames();
+    });
+  }
+
+  const radius = LIQUID_POPOVER_CURTAIN_CONFIG.borderRadius;
+
+  return (
+    <View
+      testID="popover-curtain"
+      style={[{ position: "relative", flex: 1 }, props.style]}
+    >
+      <View
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          borderRadius: radius,
+          borderCurve: "continuous",
+          backgroundColor: "#ffffff",
+          boxShadow: LIQUID_POPOVER_CURTAIN_CONFIG.shadow,
+          pointerEvents: "none",
+          transformOrigin: "50% 0%",
+          opacity,
+          transform: [{ scaleY: shadowScaleY }],
+        }}
+      />
+      <View
+        style={{
+          flex: 1,
+          borderRadius: radius,
+          borderCurve: "continuous",
+          clipPath: unfolded()
+            ? `inset(0px 0px 0px 0px round ${radius}px)`
+            : `inset(0px 0px ${LIQUID_POPOVER_CURTAIN_CONFIG.fromClipBottomPercent}% 0px round ${radius}px)`,
+          transitionProperty: reduced ? undefined : "clip-path",
+          transitionDuration: reduced
+            ? undefined
+            : LIQUID_POPOVER_CURTAIN_CONFIG.unfoldDurationMs,
+          transitionTimingFunction: reduced ? undefined : CURTAIN_CSS_EASING,
+        }}
+      >
+        <View
+          style={{
+            flex: 1,
+            opacity,
+            transform: [{ translateY }],
+          }}
+        >
+          {props.children}
+        </View>
+      </View>
     </View>
   );
 }
